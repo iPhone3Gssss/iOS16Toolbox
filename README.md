@@ -4,7 +4,7 @@ iPhone 13 Pro · iOS 16.6.1 · Dopamine 3.0.13（rootless）适配的整合插�
 一个插件、一个设置入口，每个功能一个独立开关。
 
 - 包名：`com.zengyong.ios16toolbox`
-- 版本：1.2.10
+- 版本：1.2.11
 - 架构：`iphoneos-arm64`（arm64 + arm64e 双切片，rootless 路径 `/var/jb`）
 - 依赖：无第三方运行时依赖（不链接 CydiaSubstrate / libhooker，只用系统库）
 - 下载：<https://github.com/iPhone3Gssss/iOS16Toolbox> → `packages/` 目录，或见文末「版本与下载」
@@ -13,6 +13,42 @@ iPhone 13 Pro · iOS 16.6.1 · Dopamine 3.0.13（rootless）适配的整合插�
 > Safari 禁用网址自动补全的实现原理单独写在下面「一·五」一节。
 
 ---
+
+## 0-00000000. 1.2.11 修了什么（只挂一次 `viewDidLoad`，外加一份只读自检）
+
+1.2.10 把 1.2.9 的改动全部撤回后，错位依然 100% 复现 —— 这反过来确认了一件事：
+**问题确实在「最近使用按几个槽位排版」，而不是值、不是集合、也不是动画。**
+1.2.9 的方向没错，错在手段（把 hook 挂到了每次布局都跑的 `viewWillLayoutSubviews` 上）。
+
+这一版只做两件事：
+
+| # | 做法 | 为什么安全 |
+|---|---|---|
+| 1 | 挂 `-[SBFloatingDockSuggestionsViewController viewDidLoad]`，在**原实现前后各纠正一次** `_numberOfRecents` 这类槽位 ivar | `viewDidLoad` 每个 VC 只跑一次，不在排版热路径上；只写「存在且类型是整数」的 ivar（写前读一次、写后记前后值） |
+| 2 | Dock 出现时把建议模型 / 建议视图控制器的 **ivar 清单**（名字、类型、当前值）打一行到日志 | 纯只读，每个类最多打一次 |
+
+第 1 条同时修好了一个一直没被发现的漏洞：`gTBDockVC` 以前只在 VC 的 init hook 里赋值，
+可那条 init 在 16.6.1 上从来没被调用过 —— 也就是说**改设置时同步槽位那一步其实一直是空转**。
+现在从 `viewDidLoad` 拿到 VC，改设置就能真的同步。
+
+### 怎么看这一版是否命中
+
+日志里会出现这样一行（只出现一次）：
+
+```
+dock | 建议视图控制器 SBFloatingDockSuggestionsViewController 的 ivar：_numberOfRecents(Q)=3 ... 
+```
+
+紧接着是：
+
+```
+dock |   视图槽位（加载视图前）：_numberOfRecents 3 → 1
+```
+
+- **两行都有** → 槽位确实从 3 改成了 1，错位应当消失；
+- **只有 ivar 那一行** → 里面没有 `_numberOfRecents`，说明真正的字段叫别的名字。把那一行发我，
+  下一版直接照着改（不再猜）；
+- **两行都没有** → 这个类在 16.6.1 上不叫这个名字，那就只剩「改设置时同步」这条路可走。
 
 ## 0-0000000. 1.2.10 修了什么（1.2.9 的安全模式是我造成的，那些 hook 全部撤回）
 
@@ -905,7 +941,7 @@ MobileSafari（沙盒内，任何 App 都能调 notify_get_state）
 
 ## 二、安装
 
-1. 用 Sileo / Zebra 打开 `com.zengyong.ios16toolbox_1.2.10_iphoneos-arm64.deb` → 安装；
+1. 用 Sileo / Zebra 打开 `com.zengyong.ios16toolbox_1.2.11_iphoneos-arm64.deb` → 安装；
    或者 Filza 里点开 deb → 用 Sileo 打开。
 2. 安装完成后**注销一次桌面**（Sileo 会提示「重启 SpringBoard」，或打开 Dopamine 点「注销」）。
 3. 打开 `设置` → 最下方出现 **「iOS16 工具箱」**，逐项打开开关。
@@ -1133,12 +1169,12 @@ drwxr-xr-x  /var/jb/Library/PreferenceLoader/Preferences
 所有安装包都在 [`packages/`](packages/) 目录里，点文件名即可下载（也可以在 Sileo 里
 添加本地源 / 直接「用 Sileo 打开」下载下来的 deb）。
 
-**推荐装最新版 1.2.10** —— 撤回 1.2.9 造成安全模式的全部改动，并把「最近使用」的接管面
-收窄到只改容量本身。
+**推荐装最新版 1.2.11** —— 只挂一次 `viewDidLoad` 纠正 recents 槽位，并附带一份只读 ivar 自检。
 
 | 版本 | 大小 | 说明 |
 |---|---|---|
-| **[1.2.10](packages/com.zengyong.ios16toolbox_1.2.10_iphoneos-arm64.deb)** | 182892 B | **推荐**。撤回布局链上的三处 hook 与全类扫描；`dockViewDidBecomeVisible` 加只装一次守卫；recent getter 只改白名单里的容量名字 |
+| **[1.2.11](packages/com.zengyong.ios16toolbox_1.2.11_iphoneos-arm64.deb)** | 184798 B | **推荐**。`viewDidLoad` 前后各纠正一次槽位 ivar；Dock 出现时打印 ivar 清单（只读）；修好「改设置时同步槽位一直空转」 |
+| [1.2.10](packages/com.zengyong.ios16toolbox_1.2.10_iphoneos-arm64.deb) | 182892 B | 撤回 1.2.9 的布局链 hook（**仍错位**，仅存档） |
 | [1.2.9](packages/com.zengyong.ios16toolbox_1.2.9_iphoneos-arm64.deb) | 184460 B | **会导致安全模式，请勿安装**（仅存档） |
 | [1.2.8](packages/com.zengyong.ios16toolbox_1.2.8_iphoneos-arm64.deb) | 182402 B | 对照 FloatingDockXVI 在 init 注入容量（**视图侧没装上**，仅存档） |
 | [1.2.7](packages/com.zengyong.ios16toolbox_1.2.7_iphoneos-arm64.deb) | 187012 B | 摘掉飞行中的图标动画（**仍会错位**，仅存档） |
@@ -1156,8 +1192,8 @@ drwxr-xr-x  /var/jb/Library/PreferenceLoader/Preferences
 ### 校验下载到的包
 
 ```bash
-shasum -a 256 com.zengyong.ios16toolbox_1.2.10_iphoneos-arm64.deb
-# b2dab439a49b7e5e1740ef3c0a6efb53d964020e4e7b5052fab8767f7442644f
+shasum -a 256 com.zengyong.ios16toolbox_1.2.11_iphoneos-arm64.deb
+# a29ce039b9c3f345accfdea3ca280500d4d129339720828525d652263d4fdc6a
 ```
 
 在 iPhone 上可以用 Filza 长按文件 → 属性查看大小，或直接用 Sileo 安装

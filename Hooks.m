@@ -1076,6 +1076,43 @@ static long long TBReadMaxSuggestionsIvar(id model) {
     return TBReadIntegerIvar(model, "_maxSuggestions");
 }
 
+// ---- 1.2.11：只读自检 ----
+//
+// 「槽位 3 却只显示 1 个」这个猜测已经连着几版没被证实，因为没人知道系统
+// 到底把「按几个槽位排版」存在哪个字段里。与其继续猜，不如把对象的 ivar
+// 原样打印一次 —— 名字、类型、当前值全在日志里，下一轮直接对着改。
+//
+// 这段**只读**：不改任何值、不装在布局热路径上（只在 Dock 出现 / 视图加载
+// 这种一次性时机调用），每个类最多打一次。
+static void TBDockDumpIvarsOnce(id obj, NSString *tag) {
+    if (!obj) return;
+    static NSMutableSet *seen = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ seen = [NSMutableSet set]; });
+
+    NSString *cls = NSStringFromClass([obj class]);
+    @synchronized (seen) {
+        if (cls.length == 0 || [seen containsObject:cls] || seen.count >= 6) return;
+        [seen addObject:cls];
+    }
+
+    @try {
+        unsigned int n = 0;
+        Ivar *ivars = class_copyIvarList(object_getClass(obj), &n);
+        if (!ivars) return;
+        NSMutableString *out = [NSMutableString string];
+        for (unsigned int i = 0; i < n && i < 20; i++) {
+            const char *nm = ivar_getName(ivars[i]);
+            const char *tp = ivar_getTypeEncoding(ivars[i]);
+            if (!nm) continue;
+            long long v = TBReadIntegerIvar(obj, nm);   // 非整数类型会返回 -1
+            [out appendFormat:@"%s(%s)=%lld ", nm, tp ? tp : "?", v];
+        }
+        free(ivars);
+        TBLog(@"dock", @"%@ %@ 的 ivar：%@", tag, cls, out);
+    } @catch (__unused NSException *e) {}
+}
+
 // 最近一次见到的建议模型。开关变更时要靠它立刻重建，否则
 // 「系统在启动时把 2 写进 ivar，之后只读 ivar」这种情况会一直显示 2 个 ——
 // 这正是「选 3 还是 2 个」的成因。
@@ -1178,6 +1215,56 @@ static id tb_suggVCInit(id self, SEL _cmd, unsigned long long recents,
     return tb_orig_suggVCInit(self, _cmd, recents, a1, a2, a3, a4, a5);
 }
 
+// 把视图控制器的「槽位数」按白名单纠正一遍。返回纠正了几个。
+// 只写「存在且类型是整数」的 ivar；每处改动都记一行日志（带前后值）。
+static int TBDockFixVCSlots(id self, NSString *tag) {
+    if (!self) return 0;
+    NSInteger want = TBRecentCountNow();
+    static const char *names[] = { "_numberOfRecents", "_maxRecents", "_recentCount" };
+    int fixed = 0;
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        long long now = TBReadIntegerIvar(self, names[i]);
+        if (now < 0) continue;                       // 没有这个 ivar
+        if (now == (long long)want) continue;        // 已经是目标值
+        TBWriteIntegerIvar(self, names[i], (unsigned long long)want);
+        TBLog(@"dock", @"  视图槽位（%@）：%s %lld → %ld", tag, names[i], now, (long)want);
+        fixed++;
+    }
+    return fixed;
+}
+
+// ---- 1.2.11：recents 视图加载前后各纠正一次槽位 ----
+//
+// 1.2.8 的 VC init hook 在 16.6.1 上没有被调用过（日志里一行「建议视图创建」
+// 都没有），那条路走不通。改挂 -viewDidLoad：
+//   · 每个 VC 只调用一次，**不在排版热路径上** —— 1.2.9 用的
+//     viewWillLayoutSubviews 是每次布局都写 ivar，那才是真正的雷；
+//   · 原实现前后各纠正一次：前面那次影响「读槽位数去建视图」的代码，
+//     后面那次兜住「原实现自己把它重置回系统值」的情况。
+//
+// 白名单只放三个最可能的名字。一个都没有就不写 —— 同一次调用里的
+// ivar 清单会告诉我们它到底叫什么，下一轮照着改就行，不用再猜。
+static void (*tb_orig_suggVCViewDidLoad)(id, SEL);
+static void tb_suggVCViewDidLoad(id self, SEL _cmd) {
+    BOOL on = TBFloatingDockGateOn();
+
+    if (on) {
+        @try {
+            gTBDockVC = self;
+            TBDockDumpIvarsOnce(self, @"建议视图控制器");
+            TBDockFixVCSlots(self, @"加载视图前");
+        } @catch (__unused NSException *e) {}
+    }
+
+    if (tb_orig_suggVCViewDidLoad) tb_orig_suggVCViewDidLoad(self, _cmd);
+
+    if (on) {
+        @try {
+            TBDockFixVCSlots(self, @"加载视图后");
+        } @catch (__unused NSException *e) {}
+    }
+}
+
 // Dock 出现：只观测，一行都不改。
 // 1.2.8 起容量在 init 时就定死了，这里不需要再写 ivar、也不需要摘动画。
 static void (*tb_orig_dockDidBecomeVisible)(id, SEL);
@@ -1193,6 +1280,7 @@ static void tb_dockDidBecomeVisible(id self, SEL _cmd) {
     if (tb_orig_dockDidBecomeVisible) tb_orig_dockDidBecomeVisible(self, _cmd);
 
     if (!on) return;
+    TBDockDumpIvarsOnce(self, @"建议模型");
     TBLog(@"dock", @"Dock 出现：容量 %ld（maxSuggestions 现存 %lld）",
           (long)TBRecentCountProvider(), TBReadMaxSuggestionsIvar(self));
     TBLogDockCounts(self, @"Dock 出现");
@@ -1231,7 +1319,7 @@ static void TBDockApplyNow(NSString *reason) {
         }
         long long before = TBReadMaxSuggestionsIvar(model);
         if (model) TBDockApplyMaxSuggestionsIvar(model);
-        if (vc) TBWriteIntegerIvar(vc, "_numberOfRecents", (unsigned long long)want);
+        if (vc) TBDockFixVCSlots(vc, reason);
         TBLog(@"dock", @"%@：目标 %ld 个（读到 %ld · 通道 %d），maxSuggestions %lld → %lld",
               reason, (long)want, (long)TBInteger(kRecentCount, -1), TBPreferencesChannel(),
               before, TBReadMaxSuggestionsIvar(model));
@@ -1443,6 +1531,26 @@ void TBIInstallSpringBoardHooks(void) {
         TB_TRY_HOOK(cls, "SBRootFolderWithDock", "supportsDock", 2, tb_rootFolderWithDockSupportsDock, &tb_orig_rootFolderWithDockSupportsDock, NO);
         TB_TRY_HOOK(cls, "SBFloatingDockIconListView", "maxIcons", 2, tb_floatingDockMaxIcons, &tb_orig_floatingDockMaxIcons, YES);
         TB_TRY_HOOK(cls, "SBFloatingDockView", "maximumInterIconSpacing", 2, tb_floatingDockSpacing, &tb_orig_floatingDockSpacing, NO);
+
+        // ★ 1.2.11：recents 视图的槽位数。
+        //   只在 -viewDidLoad 里纠正一次，不碰排版、不在布局链上加东西。
+        //   类不存在或方法装不上就跳过 —— getter 与 init 注入仍然兜底。
+        {
+            Class suggVC = objc_getClass("SBFloatingDockSuggestionsViewController");
+            if (suggVC) {
+                total++;
+                if (TBInstallHook(suggVC, "viewDidLoad", 2, (IMP)tb_suggVCViewDidLoad,
+                                  (IMP *)&tb_orig_suggVCViewDidLoad, NO)) {
+                    attached++;
+                    TBLog(@"dock", @"  SBFloatingDockSuggestionsViewController 已接管：viewDidLoad 纠正槽位");
+                } else {
+                    TBLog(@"dock", @"  SBFloatingDockSuggestionsViewController 在，但 viewDidLoad 装不上");
+                }
+            } else {
+                TBLog(@"dock", @"  没有 SBFloatingDockSuggestionsViewController（Dock 视图类名可能不同）");
+            }
+        }
+
         // 1.2.6：不再接管 SBFloatingDockView 的 layoutSubviews（1.2.5 的旋转补偿）。
         //
         // ★ 1.2.10：**这里只留「改动值」的 hook，绝不再往布局链上加东西。**
