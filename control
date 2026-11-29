@@ -1,8 +1,8 @@
 Package: com.zengyong.ios16toolbox
 Name: iOS16 Toolbox
-Version: 1.2.9
+Version: 1.2.10
 Architecture: iphoneos-arm64
-Description: 整合型小工具：禁用 App 资源库、隐藏桌面底部手势横条、控制中心真实关闭 Wi-Fi/蓝牙、透明 Dock、iPad 风格浮动 Dock、禁用 Safari 地址栏网址自动补全（保留密码填充，1.2.4 修正 Safari 诊断回传、1.2.5~1.2.9 修正旋转回桌面时 Dock 最近使用图标错位与闪烁、日志乱码。1.2.8 在建议模型创建时注入容量，1.2.9 补齐视图侧：recents 图标列表容量与布局槽位都跟随所选数量）、Safari 注入探针与一键重启 Safari、浮动 Dock 最近使用主页内联可选 关闭/1/2/3，诊断日志（可复制/分享/导出文件）、隐藏"未知部件"提示并显示真实电池健康。
+Description: 整合型小工具：禁用 App 资源库、隐藏桌面底部手势横条、控制中心真实关闭 Wi-Fi/蓝牙、透明 Dock、iPad 风格浮动 Dock、禁用 Safari 地址栏网址自动补全（保留密码填充，1.2.4 修正 Safari 诊断回传、1.2.5~1.2.10 修正旋转回桌面时 Dock 最近使用图标错位与闪烁、日志乱码。1.2.10 起把「最近使用」的接管面收窄到只改容量本身，不再触碰布局链）、Safari 注入探针与一键重启 Safari、浮动 Dock 最近使用主页内联可选 关闭/1/2/3，诊断日志（可复制/分享/导出文件）、隐藏"未知部件"提示并显示真实电池健康。
 Maintainer: zengyong
 Author: zengyong
 Section: Tweaks

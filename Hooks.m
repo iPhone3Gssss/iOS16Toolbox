@@ -942,15 +942,41 @@ static BOOL TBDockGateResolver(NSString *key) {
 }
 
 
-// 名字里带 recent 的无参 getter：布尔 → YES，整数 → 用户选的数量。
-// 只处理无参方法，且按返回类型分流，不会误伤 setter。
+// 「名字里带 recent」只是一道粗筛，还必须再确认它**就是决定显示几个**的那一个。
+// 1.2.10：见下面 TBHookRecentGetters 的说明 —— 这是安全模式与错位的共同教训。
+static BOOL TBRecentNameIsCapacity(NSString *lower) {
+    static NSSet<NSString *> *allow = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        allow = [NSSet setWithArray:@[ @"maxsuggestions", @"_maxsuggestions",
+                                       @"maxrecents", @"_maxrecents",
+                                       @"numberofrecents", @"_numberofrecents",
+                                       @"maxrecentcount", @"_maxrecentcount" ]];
+    });
+    return [allow containsObject:lower];
+}
+
+static BOOL TBRecentNameIsEnabledFlag(NSString *lower) {
+    return [lower isEqualToString:@"recentsenabled"] ||
+           [lower isEqualToString:@"_recentsenabled"] ||
+           [lower isEqualToString:@"isrecentsenabled"];
+}
+
+// 名字里带 recent 的无参 getter：
+//   · 白名单中的「容量 / 开关」→ 用户选的数量 / YES；
+//   · 其余一律**原样返回**，只在日志里记一笔名字，方便下一轮定位。
 //
-// ★ 1.2.8：返回对象（@）的那一类（currentDisplayItems /
-//   currentRecentDisplayItems）**不再接管**。
-//   这两个 getter 是 Dock 布局时反复查询的输入；1.2.6 的日志里它们
-//   一次都没需要裁剪（`集合 …` 一行都没有），说明数量上限本来就由
-//   maxSuggestions 管住了。既然如此，多一层「换个集合并返回」只会在
-//   过渡动画中间给系统塞不同身份的集合，弊大于利 —— 干脆整段删掉。
+// ★ 1.2.10 —— 这里以前是「凡名字带 recent 的整数 getter 全改成用户选的数量」。
+//   这是两个 bug 的共同来源：
+//     · 错位：这些类上有 recent 字样、含义却完全不同的 getter（列偏移、
+//       间距、可见条数、索引…），被强行改成 1 之后，Dock 排版就按错的
+//       数字去摆。FloatingDockXVI 只改 maxSuggestions 一个名字，从来不错位，
+//       差别就在这里。
+//     · 安全模式：作用面越宽，越容易碰到某个返回值类型/语义不兼容的方法。
+//   现在只改真正决定「显示几个」的那几个名字，作用面和 FloatingDockXVI 对齐。
+//
+// 1.2.8：返回对象（@）的那一类（currentDisplayItems /
+//   currentRecentDisplayItems）不接管 —— 日志证明它们从来不需要裁剪。
 static NSInteger TBHookRecentGetters(Class cls, BOOL asClassMethod) {
     if (!cls) return 0;
     Class target = asClassMethod ? object_getClass((id)cls) : cls;
@@ -974,11 +1000,18 @@ static NSInteger TBHookRecentGetters(Class cls, BOOL asClassMethod) {
         char ret = types[0];
 
         if (ret == 'c' || ret == 'B' || ret == 'b') {
+            if (!TBRecentNameIsEnabledFlag(name)) continue;
             // 实时值：选「关闭」时要真的返回 NO，所以不能用 Forced 版本
             if (TBHookBoolGetterLive(cls, sel_getName(sel), asClassMethod,
                                      TBRecentEnabledProvider, kFloatingDock)) hooked++;
         } else if (ret == 'q' || ret == 'Q' || ret == 'i' || ret == 'I' ||
                    ret == 'l' || ret == 'L' || ret == 's' || ret == 'S') {
+            if (!TBRecentNameIsCapacity(name)) {
+                // 只记一行，不动它的返回值。
+                TBLog(@"dock", @"  recent getter 原样返回：%s -%s",
+                      class_getName(cls), sel_getName(sel));
+                continue;
+            }
             if (TBHookIntegerGetterLive(cls, sel_getName(sel), asClassMethod,
                                         TBRecentCountProvider, kFloatingDock)) hooked++;
         } else if (ret == '@') {
@@ -1228,100 +1261,6 @@ static void TBOnDockPrefChanged(CFNotificationCenterRef center,
     }
 }
 
-// ---- 1.2.9：recents 列表自己的「容量」也要跟着数量走 ----
-//
-// 1.2.8 的真机日志把问题缩小到一层：
-//
-//   18:10:23.624  建议模型创建：容量 3 → 1        ← 模型侧注入成功
-//   （整份日志里没有「建议视图创建」这一行）        ← 视图侧那一刀没装上
-//
-// 于是模型的「最多给 1 条」生效了，但**排版的槽位**还是系统默认的 3。
-// 平时只显示 1 个看不出差别；一旦横竖屏切换要重算布局，系统先按 3 个槽位
-// 定位置、再按 1 个收回来 —— 这就是最后那一下错位。
-//
-// 1.2.9 不再依赖「视图控制器某个固定 init 名字」（16.6.1 上它没匹配上），
-// 改为直接在**图标列表**这一层定容量，两条路同时走：
-//   ① -[SBIconListView maximumIconCount]：recents 那个列表直接返回目标数量；
-//   ② 若 SBFloatingDockSuggestionsViewController 存在，就在它每次布局前把
-//      _numberOfRecents 改对（不依赖 init，任何版本都能纠正）。
-// 两处都只在「类名确实是 recents 那一块」时动手，固定 Dock / 桌面 / 文件夹
-// 一律原样返回。
-static void TBLogMaxIconClassOnce(NSString *name, unsigned long long value) {
-    static NSMutableSet *seen = nil;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ seen = [NSMutableSet set]; });
-    @synchronized (seen) {
-        if (seen.count >= 8 || [seen containsObject:name]) return;
-        [seen addObject:name];
-    }
-    TBLog(@"dock", @"maximumIconCount：%@ = %llu", name, value);
-}
-
-static unsigned long long (*tb_orig_maximumIconCount)(id, SEL);
-static unsigned long long tb_maximumIconCount(id self, SEL _cmd) {
-    unsigned long long orig = tb_orig_maximumIconCount ? tb_orig_maximumIconCount(self, _cmd) : 0;
-    if (!TBFloatingDockGateOn()) return orig;
-
-    @try {
-        NSString *name = NSStringFromClass([self class]);
-        // 先把「名字里带 Suggest」的列表全部记一遍（只记一次 / 每个类）：
-        // 这是确认 recents 列表真实类名的唯一手段，即使下面没命中也能看到。
-        if (![name containsString:@"Suggest"]) return orig;
-        TBLogMaxIconClassOnce(name, orig);
-
-        // 固定 Dock 的列表是 SBFloatingDockIconListView（名字里没有 Suggest），
-        // 桌面 / 文件夹的列表也不含 Dock —— 这个组合只命中 recents 那一块。
-        BOOL isRecentsList = [name containsString:@"Dock"];
-        if (!isRecentsList) return orig;
-
-        NSInteger want = TBRecentCountProvider();
-        if (want > 0 && (unsigned long long)want != orig) {
-            TBLogThrottled(@"dock", @"maxicon", 5.0,
-                           @"容量：%@ 最多 %llu → %ld 个", name, orig, (long)want);
-            return (unsigned long long)want;
-        }
-    } @catch (__unused NSException *e) {}
-    return orig;
-}
-
-// recents 视图控制器每次布局前，把它的「槽位数」纠正成目标数量。
-// 这是「init 没装上」时的活口：只要是这个类，不管它是怎么被创建的都能改对。
-static void (*tb_orig_suggVCLayout)(id, SEL);
-static void tb_suggVCLayout(id self, SEL _cmd) {
-    if (TBFloatingDockGateOn()) {
-        @try {
-            NSInteger want = TBRecentCountProvider();
-            long long now = TBReadIntegerIvar(self, "_numberOfRecents");
-            if (now >= 0 && now != (long long)want) {
-                TBWriteIntegerIvar(self, "_numberOfRecents", (unsigned long long)want);
-                TBLogThrottled(@"dock", @"vcrecents", 5.0,
-                               @"视图槽位：_numberOfRecents %lld → %ld", now, (long)want);
-            }
-            gTBDockVC = self;
-        } @catch (__unused NSException *e) {}
-    }
-    if (tb_orig_suggVCLayout) tb_orig_suggVCLayout(self, _cmd);
-}
-
-// 纯观测：Dock 的布局配置到底是「1 行 × 几列」。不改任何值。
-// 这一行是下一轮判断的依据 —— 如果 recents 的配置是 1×3 而我们改的是 1，日志会对不上。
-static unsigned long long (*tb_orig_portraitColumns)(id, SEL);
-static unsigned long long tb_portraitColumns(id self, SEL _cmd) {
-    unsigned long long orig = tb_orig_portraitColumns ? tb_orig_portraitColumns(self, _cmd) : 0;
-    if (!TBFloatingDockGateOn()) return orig;
-    @try {
-        SEL rowsSel = sel_registerName("numberOfPortraitRows");
-        if ([self respondsToSelector:rowsSel]) {
-            unsigned long long rows = ((unsigned long long (*)(id, SEL))objc_msgSend)(self, rowsSel);
-            if (rows == 1) {
-                TBLogThrottled(@"dock", @"portraitcols", 4.0,
-                               @"Dock 布局：竖屏 %llu 行 × %llu 列", rows, orig);
-            }
-        }
-    } @catch (__unused NSException *e) {}
-    return orig;
-}
-
 // 是否已经接管到「数量」那一个 getter：没接管到就要靠类名扫描去补。
 static BOOL gTBDockGotMax = NO;
 
@@ -1374,9 +1313,20 @@ static NSInteger TBDockRecentAttach(Class cls) {
     }
 
     // ③ 观测点：Dock 出现时写一行日志。只读，不改任何东西。
+    //
+    // ★ 1.2.10：必须「只装一次」。
+    //   这个函数只有一个原始实现指针（tb_orig_dockDidBecomeVisible）。如果
+    //   对第二个类再装一次，指针会被第二步覆盖成「已经是我们自己的 IMP」，
+    //   第一个类的调用就会走进自己的 hook —— 无限递归 → 栈溢出 → 安全模式。
+    //   1.2.9 的无条件全类扫描正好给了它这个机会，这条守卫是那次事故的补丁。
     if (clsName && strstr(clsName, "Suggestions")) {
-        if (TBInstallHook(cls, "dockViewDidBecomeVisible", 2, (IMP)tb_dockDidBecomeVisible,
-                          (IMP *)&tb_orig_dockDidBecomeVisible, NO)) hooked++;
+        static BOOL installedVisible = NO;
+        if (!installedVisible &&
+            TBInstallHook(cls, "dockViewDidBecomeVisible", 2, (IMP)tb_dockDidBecomeVisible,
+                          (IMP *)&tb_orig_dockDidBecomeVisible, NO)) {
+            installedVisible = YES;
+            hooked++;
+        }
     }
 
     hooked += TBHookRecentGetters(cls, NO);
@@ -1494,29 +1444,18 @@ void TBIInstallSpringBoardHooks(void) {
         TB_TRY_HOOK(cls, "SBFloatingDockIconListView", "maxIcons", 2, tb_floatingDockMaxIcons, &tb_orig_floatingDockMaxIcons, YES);
         TB_TRY_HOOK(cls, "SBFloatingDockView", "maximumInterIconSpacing", 2, tb_floatingDockSpacing, &tb_orig_floatingDockSpacing, NO);
         // 1.2.6：不再接管 SBFloatingDockView 的 layoutSubviews（1.2.5 的旋转补偿）。
-
-        // ★ 1.2.9：recents 列表的容量 / 槽位（1.2.8 的日志证明 init 那一刀没装上）
-        TB_TRY_HOOK(cls, "SBIconListView", "maximumIconCount", 2,
-                    tb_maximumIconCount, &tb_orig_maximumIconCount, NO);
-        // 纯观测：Dock 的竖屏布局到底是几行几列（不改值）
-        TB_TRY_HOOK(cls, "SBIconListGridLayoutConfiguration", "numberOfPortraitColumns", 2,
-                    tb_portraitColumns, &tb_orig_portraitColumns, NO);
-
-        Class suggVC = objc_getClass("SBFloatingDockSuggestionsViewController");
-        if (suggVC) {
-            total++;
-            if (TBInstallHook(suggVC, "viewWillLayoutSubviews", 2, (IMP)tb_suggVCLayout,
-                              (IMP *)&tb_orig_suggVCLayout, NO)) {
-                attached++;
-                TBLog(@"dock", @"  SBFloatingDockSuggestionsViewController 已接管（每次布局前纠正槽位）");
-            } else {
-                TBLog(@"dock", @"  SBFloatingDockSuggestionsViewController 在，但 viewWillLayoutSubviews 装不上");
-            }
-        } else {
-            TBLog(@"dock", @"  SBFloatingDockSuggestionsViewController 不在进程里（靠 maximumIconCount 兜底）");
-        }
-
-        // 最近使用：recentsEnabled + maxSuggestions + 容量注入。
+        //
+        // ★ 1.2.10：**这里只留「改动值」的 hook，绝不再往布局链上加东西。**
+        //   1.2.9 曾在这里加了三条 —— SBIconListView 的 maximumIconCount、
+        //   SBIconListGridLayoutConfiguration 的 numberOfPortraitColumns、
+        //   SuggestionsViewController 的 viewWillLayoutSubviews —— 结果注销后
+        //   直接进安全模式。
+        //   原因很直接：前两个是 SpringBoard 排版的计算入口（桌面每一页、
+        //   每个文件夹、Dock、Spotlight 全都经过），第三个在布局前写 ivar；
+        //   三者都踩在 SpringBoard 启动与首次排版的关键路径上，任何一个签名
+        //   或返回值类型对不上就是一次硬崩。这个代价换不来那点收益，已整段移除。
+        //
+        // 最近使用：recentsEnabled + maxSuggestions + 容量注入（只在创建时注入）。
         // 用运行时按类名扫描，而不是把某一个类名写死：iOS 16.0~16.7 里
         // 这几个类的名字有过增删（SBFloatingDockSuggestionsModel /
         // SBDockSuggestionsIconListView …），名字对不上就等于没装。
@@ -1526,29 +1465,6 @@ void TBIInstallSpringBoardHooks(void) {
         dockHooked += TBDockRecentAttach(objc_getClass("SBFloatingDockController"));
         dockHooked += TBDockRecentAttach(objc_getClass("SBFloatingDockView"));
         dockHooked += TBDockRecentAttach(objc_getClass("SBFloatingDockIconListView"));
-
-        // ★ 1.2.9：**无条件**再按名字扫一遍。
-        //   1.2.8 的日志里「建议视图创建」一行都没有，很可能是
-        //   SBFloatingDockSuggestionsViewController 不在这 5 个写死的类名里，
-        //   以前「只有没拿到 maxSuggestions 才扫」的条件把它漏掉了。
-        //   TBInstallHook 自带「已装过就跳过」，重复扫描不会重复挂载。
-        {
-            unsigned int classCount = 0;
-            Class *classes = objc_copyClassList(&classCount);
-            if (classes) {
-                for (unsigned int i = 0; i < classCount && dockHooked < 40; i++) {
-                    const char *name = classes[i] ? class_getName(classes[i]) : NULL;
-                    if (!name) continue;
-                    if (!strstr(name, "FloatingDock") && !strstr(name, "DockSuggestion")) continue;
-                    // 只把 recents 相关的类名写进日志（固定的几个是已知的，不用刷屏）。
-                    if (strstr(name, "Suggest")) {
-                        TBLog(@"dock", @"  扫描到 %s", name);
-                    }
-                    dockHooked += TBDockRecentAttach(classes[i]);
-                }
-                free(classes);
-            }
-        }
         if (dockHooked > 0) attached += 1;
         TBLog(@"dock", @"浮动 Dock 已开：接管 %ld 项 · 数量 getter %@",
               (long)dockHooked, gTBDockGotMax ? @"已接管" : @"未找到（靠 init 注入与 ivar 兜底）");

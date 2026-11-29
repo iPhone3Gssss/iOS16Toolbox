@@ -4,7 +4,7 @@ iPhone 13 Pro · iOS 16.6.1 · Dopamine 3.0.13（rootless）适配的整合插�
 一个插件、一个设置入口，每个功能一个独立开关。
 
 - 包名：`com.zengyong.ios16toolbox`
-- 版本：1.2.9
+- 版本：1.2.10
 - 架构：`iphoneos-arm64`（arm64 + arm64e 双切片，rootless 路径 `/var/jb`）
 - 依赖：无第三方运行时依赖（不链接 CydiaSubstrate / libhooker，只用系统库）
 - 下载：<https://github.com/iPhone3Gssss/iOS16Toolbox> → `packages/` 目录，或见文末「版本与下载」
@@ -14,7 +14,46 @@ iPhone 13 Pro · iOS 16.6.1 · Dopamine 3.0.13（rootless）适配的整合插�
 
 ---
 
+## 0-0000000. 1.2.10 修了什么（1.2.9 的安全模式是我造成的，那些 hook 全部撤回）
+
+1.2.9 装完注销直接进安全模式。这一版把它造成的问题全部撤回，并且把「最近使用」
+的接管面收窄到只改容量本身。
+
+### 1.2.9 为什么会安全模式
+
+1.2.9 为了「总得有一刀生效」，在 SpringBoard 的**排版关键路径**上加了三处：
+
+| 加在哪 | 为什么危险 |
+|---|---|
+| `-[SBIconListView maximumIconCount]` | 桌面每一页、每个文件夹、Dock、Spotlight 的图标列表都是它的子类，构造与重排都要问它要容量。签名或返回类型只要有一处对不上，就是启动即崩 |
+| `-[SBIconListGridLayoutConfiguration numberOfPortraitColumns]` | 布局配置对象，排版时被高频调用；hook 里还额外 `objc_msgSend` 了 `numberOfPortraitRows`，等于在热路径上又插一层 |
+| `-[SBFloatingDockSuggestionsViewController viewWillLayoutSubviews]` | 在布局发生**之前**直接写 `_numberOfRecents` ivar。一旦这个 ivar 的含义或类型和名字不一致，就是写坏内存 |
+
+还有一处更隐蔽的：1.2.9 加了「无条件遍历所有类名」的安装逻辑。
+`dockViewDidBecomeVisible` 的原始实现只有一个全局指针（`tb_orig_dockDidBecomeVisible`），
+原来只会装到一个类上，所以没事；全类扫描之后，凡名字含 `Suggestions` 的类都会被尝试安装 ——
+**第二个类装上时会把指针覆盖成「已经是我们自己的 IMP」**，第一个类的调用于是走进自己的
+hook，无限递归 → 栈溢出 → SpringBoard 崩溃 → 安全模式。
+
+为一个「可能有用」的观测点把整个桌面排版链赌上，这个代价完全不该付。
+
+### 1.2.10 做了什么（只减不增）
+
+1. **撤回**上面三处 hook 与全类扫描，回到 1.2.8 已被真机验证「能正常进桌面」的 hook 集合；
+2. 给 `dockViewDidBecomeVisible` 加「只装一次」守卫，从机制上消灭上面那条递归风险；
+3. **收窄**「名字里带 recent 的 getter 一律改成所选数量」这条老规则 —— 这才是错位最可能的来源：
+   这些类上有 recent 字样、含义却不是容量的 getter（列偏移、间距、可见条数、索引…），
+   被强行改成 1 之后，Dock 就按错的数字去排版。现在只改
+   `maxSuggestions` / `_maxSuggestions` / `maxRecents` / `numberOfRecents` / `maxRecentCount`，
+   其余一律原样返回（只在诊断日志里记一行名字，方便下一轮定位）。
+
+对照组能说明问题：**FloatingDockXVI 只改 `maxSuggestions` 一个名字，从来不错位。**
+差别就在作用面。
+
 ## 0-000000. 1.2.9 修了什么（视图侧那一刀没装上 —— 改在图标列表层定容量）
+
+> **这一版会让 SpringBoard 进安全模式，已作废，请勿安装。** 原因是下面这些 hook 踩在
+> 桌面排版的关键路径上，详见 1.2.10 一节。
 
 1.2.8 的真机日志只有一句话有用：
 
@@ -866,7 +905,7 @@ MobileSafari（沙盒内，任何 App 都能调 notify_get_state）
 
 ## 二、安装
 
-1. 用 Sileo / Zebra 打开 `com.zengyong.ios16toolbox_1.2.9_iphoneos-arm64.deb` → 安装；
+1. 用 Sileo / Zebra 打开 `com.zengyong.ios16toolbox_1.2.10_iphoneos-arm64.deb` → 安装；
    或者 Filza 里点开 deb → 用 Sileo 打开。
 2. 安装完成后**注销一次桌面**（Sileo 会提示「重启 SpringBoard」，或打开 Dopamine 点「注销」）。
 3. 打开 `设置` → 最下方出现 **「iOS16 工具箱」**，逐项打开开关。
@@ -1094,11 +1133,13 @@ drwxr-xr-x  /var/jb/Library/PreferenceLoader/Preferences
 所有安装包都在 [`packages/`](packages/) 目录里，点文件名即可下载（也可以在 Sileo 里
 添加本地源 / 直接「用 Sileo 打开」下载下来的 deb）。
 
-**推荐装最新版 1.2.9** —— 补齐 1.2.8 没装上的视图侧容量（recents 槽位从 3 变 1）。
+**推荐装最新版 1.2.10** —— 撤回 1.2.9 造成安全模式的全部改动，并把「最近使用」的接管面
+收窄到只改容量本身。
 
 | 版本 | 大小 | 说明 |
 |---|---|---|
-| **[1.2.9](packages/com.zengyong.ios16toolbox_1.2.9_iphoneos-arm64.deb)** | 184460 B | **推荐**。无条件全类扫描 + `maximumIconCount` 定容量 + 布局前纠正 `_numberOfRecents` |
+| **[1.2.10](packages/com.zengyong.ios16toolbox_1.2.10_iphoneos-arm64.deb)** | 182892 B | **推荐**。撤回布局链上的三处 hook 与全类扫描；`dockViewDidBecomeVisible` 加只装一次守卫；recent getter 只改白名单里的容量名字 |
+| [1.2.9](packages/com.zengyong.ios16toolbox_1.2.9_iphoneos-arm64.deb) | 184460 B | **会导致安全模式，请勿安装**（仅存档） |
 | [1.2.8](packages/com.zengyong.ios16toolbox_1.2.8_iphoneos-arm64.deb) | 182402 B | 对照 FloatingDockXVI 在 init 注入容量（**视图侧没装上**，仅存档） |
 | [1.2.7](packages/com.zengyong.ios16toolbox_1.2.7_iphoneos-arm64.deb) | 187012 B | 摘掉飞行中的图标动画（**仍会错位**，仅存档） |
 | [1.2.6](packages/com.zengyong.ios16toolbox_1.2.6_iphoneos-arm64.deb) | 183564 B | 删掉 1.2.5 自己引入的强制补布局（那是「闪」的来源）；开关/数量改 0.6s 快照；修日志乱码 |
@@ -1115,8 +1156,8 @@ drwxr-xr-x  /var/jb/Library/PreferenceLoader/Preferences
 ### 校验下载到的包
 
 ```bash
-shasum -a 256 com.zengyong.ios16toolbox_1.2.9_iphoneos-arm64.deb
-# fe66f386c143b0b6fbc6a1b239e698035872f503a09fe197e2c10e76ef5afd9b
+shasum -a 256 com.zengyong.ios16toolbox_1.2.10_iphoneos-arm64.deb
+# b2dab439a49b7e5e1740ef3c0a6efb53d964020e4e7b5052fab8767f7442644f
 ```
 
 在 iPhone 上可以用 Filza 长按文件 → 属性查看大小，或直接用 Sileo 安装
