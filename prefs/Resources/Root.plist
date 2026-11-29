@@ -14,8 +14,8 @@
 			<key>id</key>
 			<string>versionFooter</string>
 			<key>footerText</key>
-			<string>版本 1.4.1 · 适用 iOS 16.0 – 16.6.1（Dopamine rootless）
-所有开关默认关闭，按需开启即可。改动会立即保存，标注「需注销」的项目需要重启一次桌面才会生效。</string>
+			<string>版本 1.5.0 · iOS 16.0 – 16.6.1（Dopamine rootless）
+改动立即保存；标「需注销」的项目需重启一次桌面。</string>
 		</dict>
 
 		<!-- ===== 桌面 ===== -->
@@ -124,7 +124,8 @@
 			<key>label</key>
 			<string>Safari</string>
 			<key>footerText</key>
-			<string>禁用后 Safari 不再主动建议填充网址与账号信息。改动后请彻底关闭 Safari 再打开。</string>
+			<string>地址栏不再把输入补全成「标题 — 网址」。密码、账户、信用卡填充不受影响。
+装好后请从后台彻底关闭 Safari 再打开一次（插件随进程加载）。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -132,11 +133,38 @@
 			<key>id</key>
 			<string>safariAutoFill</string>
 			<key>label</key>
-			<string>禁用网址自动填充</string>
+			<string>禁用网址自动补全</string>
 			<key>defaults</key>
 			<string>com.zengyong.ios16toolbox</string>
 			<key>key</key>
 			<string>DisableSafariAutoFill</string>
+			<key>default</key>
+			<false/>
+			<key>PostNotification</key>
+			<string>com.zengyong.ios16toolbox/changed</string>
+		</dict>
+
+		<!-- ===== 工作日闹钟 ===== -->
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>工作日闹钟（含调休）</string>
+			<key>footerText</key>
+			<string>在「时钟」里建一个闹钟，名称带上「工作日」（如「工作日 7:00」），回来打开开关即可。
+放假和周末自动关，调休上班日自动开。</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>id</key>
+			<string>workdayAlarm</string>
+			<key>label</key>
+			<string>按法定节假日自动开关</string>
+			<key>defaults</key>
+			<string>com.zengyong.ios16toolbox</string>
+			<key>key</key>
+			<string>WorkdayAlarm</string>
 			<key>default</key>
 			<false/>
 			<key>PostNotification</key>

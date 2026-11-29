@@ -4,13 +4,57 @@ iPhone 13 Pro · iOS 16.6.1 · Dopamine 3.0.13（rootless）适配的整合插�
 一个插件、一个设置入口，每个功能一个独立开关。
 
 - 包名：`com.zengyong.ios16toolbox`
-- 版本：1.4.1
+- 版本：1.5.0
 - 架构：`iphoneos-arm64`（arm64 + arm64e 双切片，rootless 路径 `/var/jb`）
 - 依赖：无第三方运行时依赖（不链接 CydiaSubstrate / libhooker，只用系统库）
 - 下载：<https://github.com/iPhone3Gssss/iOS16Toolbox> → `packages/` 目录，或见文末「版本与下载」
 
 > 本文档重点记两件事：**每个功能怎么实现的**、**每一版为什么改**。
 > Safari 禁用网址自动补全的实现原理单独写在下面「一·五」一节。
+
+---
+
+## 1.5.0：新增「工作日（含调休）闹钟」，删掉 Safari 探针与重启按钮
+
+### 新增：工作日闹钟
+
+iOS 26/27 的「工作日（含调休）」闹钟在 iOS 16 上不存在。这一版用插件补上，
+体验对齐：**设置一次，之后放假/周末自动不响，调休上班日照常响。**
+
+实现分两个进程，各自只做自己能做的事：
+
+| 环节 | 进程 | 做法 |
+| --- | --- | --- |
+| 取法定节假日数据 | `tbnetd`（root 守护） | 从 holiday-cn（每年国务院公告后更新，含调休补班日）下载当年 JSON，三个镜像依次尝试，写成本地缓存 |
+| 开关系统闹钟 | SpringBoard | 桌面自带 `com.apple.private.mobiletimerd` 权限，用 `MTAlarmManager` 把名称含「工作日」的闹钟按判定结果打开/关闭 |
+
+**为什么不用 hook：** 只读缓存字典 + 调一次私有接口，任何一步拿不到就放弃，
+既不 hook 布局也不注入 mobiletimerd —— 最坏情况是功能不生效，不是死机。
+
+**时序为什么要这样设计：** 手机整夜睡眠时定时器不会执行，所以不能指望
+「凌晨 0 点改闹钟」。这里的规则是「一旦今天的闹钟已经响过，就把状态切成
+明天」—— 于是无论白天、睡前还是凌晨执行，设置的都是「下一次该不该响」，
+一天里只要执行过一次就是对的（定时器每 30 分钟一次，另外每次改开关、
+每次点设置页「立即检查一次」都会立刻重算）。
+
+判定规则：有当天数据就按数据（放假=关、调休上班=开）；没有数据按周一到周五。
+
+### 删除：Safari 探针与「重启 Safari」
+
+不是只删掉两行按钮，而是整条链路一起删：
+
+- 设置页两行按钮、`TBRowRelaunchSafari` / `TBRowSafariProbe` 两个行标识与处理分支
+- `TB_NOTIFY_PROBE` / `TB_NOTIFY_RELAUNCH_SAFARI` 两个通知常量
+- `TBPostSafariProbe` / `TBAnswerSafariProbe` / `TBOnSafariProbe` / `TBOnSafariAlive`
+  以及 `gTBProbe*` 三个文件级静态变量、`TBAddDarwinObserver` 辅助函数
+- `tbnetd` 里结束 MobileSafari 的 `TBKillProcessNamed` / `TBOnRelaunchSafari` 及观察者
+- 诊断页「Safari 探针」一节改名为「Safari 注入」，指引改成「打开一次 Safari」
+
+保留的是「Safari 报告接管了几项 hook」这条诊断（走 `hooks/` 通道，与探针无关）。
+
+### 文案
+
+设置页与 `control` 的说明都改短了：每个分组一两句话，不再写排查步骤。
 
 ---
 

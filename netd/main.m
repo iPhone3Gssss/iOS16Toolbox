@@ -28,8 +28,7 @@
 #import <objc/message.h>
 #include <notify.h>
 #include <string.h>
-#include <signal.h>
-#include <sys/sysctl.h>
+#include <sys/stat.h>
 
 // 跨沙盒状态通道：Safari 读不到偏好文件，只能靠 Darwin notify 传。
 // 这个头两边共用，键名/位定义不会错位。
@@ -37,7 +36,6 @@
 
 #define TB_DOMAIN_STR   @"com.zengyong.ios16toolbox"
 #define TB_CHANGED_STR  "com.zengyong.ios16toolbox/changed"
-#define TB_RELAUNCH_SAFARI_STR "com.zengyong.ios16toolbox/relaunchsafari"
 #define TB_KEY_BLOCKED  @"BlockedApps"
 #define TB_STATUS_PATH  @"/var/mobile/Library/Preferences/com.zengyong.ios16toolbox.netd.plist"
 
@@ -344,55 +342,158 @@ static void TBSyncPolicies(NSMutableSet<NSString *> *applied) {
 }
 
 // ---------------------------------------------------------------------------
-// 结束 MobileSafari
+// 工作日（含调休）闹钟 —— 节假日数据
 //
-// 插件是随进程 dlopen 的：安装插件、或者改了 Safari 相关开关时，
-// Safari 那个常在后台挂着的进程还是旧的 —— 不重启它就永远不会加载新 dylib。
-// 这一点用户很难自己做到位（从后台卡片上滑，很多人只是回到桌面），
-// 所以给一个按钮，由本服务（root）直接结束它。
+// 桌面（SpringBoard）负责按数据开关系统闹钟，但它不该做「可能长时间阻塞的
+// 网络请求」；本服务本来就是常驻 root 守护，由它负责取数据。
 //
-// 不调用 killall：rootless 下 /usr/bin/killall 和 /var/jb/usr/bin/killall
-// 哪个存在不确定。用 sysctl 枚举进程、按进程名 kill，最省事也最可靠。
+// 数据源：holiday-cn（公开仓库，每年国务院公告后更新，含调休补班日）。
+// 三个镜像依次尝试，全失败就继续用上一次的缓存 —— 没有数据时桌面按
+// 「周一到周五」兜底，功能不会因此停摆。
+//
+// 缓存格式（桌面与设置页都读这一份）：
+//   { year: 2026, updated: 时间戳, count: 39,
+//     days: { "2026-01-01": 1(休息) / 0(上班调休) } }
 // ---------------------------------------------------------------------------
-static NSInteger TBKillProcessNamed(const char *name) {
-    if (!name || !name[0]) return 0;
+#define TB_WORKDAY_PREF   @"WorkdayAlarm"
+#define TB_HOLIDAY_PATH   @"/var/mobile/Library/Preferences/com.zengyong.ios16toolbox.holidays.plist"
+#define TB_PREFS_PATH     @"/var/mobile/Library/Preferences/com.zengyong.ios16toolbox.plist"
 
-    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
-    size_t size = 0;
-    if (sysctl(mib, 4, NULL, &size, NULL, 0) != 0 || size == 0) return 0;
-
-    struct kinfo_proc *procs = malloc(size);
-    if (!procs) return 0;
-
-    NSInteger killed = 0;
-    if (sysctl(mib, 4, procs, &size, NULL, 0) == 0) {
-        int count = (int)(size / sizeof(struct kinfo_proc));
-        for (int i = 0; i < count; i++) {
-            const char *comm = procs[i].kp_proc.p_comm;
-            if (!comm) continue;
-            if (strcmp(comm, name) != 0) continue;
-            pid_t pid = procs[i].kp_proc.p_pid;
-            if (pid <= 1) continue;
-            if (kill(pid, SIGKILL) == 0) killed++;
+static BOOL TBWorkdayPrefOn(void) {
+    @try {
+        NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:TB_PREFS_PATH];
+        id value = [prefs isKindOfClass:[NSDictionary class]] ? prefs[TB_WORKDAY_PREF] : nil;
+        if ([value isKindOfClass:[NSNumber class]]) return [value boolValue];
+        if ([value isKindOfClass:[NSString class]]) {
+            NSString *s = [(NSString *)value lowercaseString];
+            return [s isEqualToString:@"1"] || [s isEqualToString:@"yes"] || [s isEqualToString:@"true"];
         }
-    }
-    free(procs);
-    return killed;
+    } @catch (__unused NSException *e) {}
+    return NO;
 }
 
-static void TBOnRelaunchSafari(CFNotificationCenterRef center,
-                               void *observer,
-                               CFStringRef name,
-                               const void *object,
-                               CFDictionaryRef userInfo) {
+static NSInteger TBCurrentYearCN(void) {
     @try {
-        NSInteger n = TBKillProcessNamed("MobileSafari");
-        NSLog(@"[tbnetd] relaunch safari: killed %ld", (long)n);
-        // 顺带把 Safari 的日志转发一次，用户点完按钮回到诊断页就能看到最新内容。
-        TBRelaySafariLogs();
-        TBWriteStatus(0, 0, YES, n > 0 ? @"已结束 Safari（重新打开即可加载插件）"
-                                       : @"没找到正在运行的 Safari（它本来就没开）");
+        NSCalendar *cal = [[NSCalendar alloc] initWithCalendarIdentifier:NSCalendarIdentifierGregorian];
+        NSTimeZone *tz = [NSTimeZone timeZoneWithName:@"Asia/Shanghai"];
+        if (tz) cal.timeZone = tz;
+        return [cal component:NSCalendarUnitYear fromDate:[NSDate date]];
+    } @catch (__unused NSException *e) {
+        return 0;
+    }
+}
+
+static NSInteger TBHolidayCachedYear(void) {
+    @try {
+        NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:TB_HOLIDAY_PATH];
+        id y = [d isKindOfClass:[NSDictionary class]] ? d[@"year"] : nil;
+        if ([y isKindOfClass:[NSNumber class]]) return [y integerValue];
     } @catch (__unused NSException *e) {}
+    return 0;
+}
+
+// 同步 GET（调用方必须在后台线程）。超时自己控制，不依赖默认的 60 秒。
+static NSData *TBHTTPGet(NSString *urlString, NSTimeInterval timeout) {
+    NSURL *url = [NSURL URLWithString:urlString];
+    if (!url) return nil;
+
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
+    request.timeoutInterval = timeout;
+    request.cachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+    [request setValue:@"iOS16Toolbox" forHTTPHeaderField:@"User-Agent"];
+
+    __block NSData *result = nil;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    NSURLSessionDataTask *task = [[NSURLSession sharedSession]
+        dataTaskWithRequest:request
+        completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+            if ([data isKindOfClass:[NSData class]] && data.length > 0) result = data;
+            dispatch_semaphore_signal(sem);
+        }];
+    [task resume];
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW,
+                                               (int64_t)((timeout + 5.0) * NSEC_PER_SEC)));
+    return result;
+}
+
+// 解析并落盘。任何一步不符合预期就返回 NO，绝不留半份文件。
+static BOOL TBWorkdaySaveHolidayData(NSData *data) {
+    if (![data isKindOfClass:[NSData class]] || data.length == 0) return NO;
+
+    id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+    if (![json isKindOfClass:[NSDictionary class]]) return NO;
+
+    NSArray *days = json[@"days"];
+    if (![days isKindOfClass:[NSArray class]] || days.count == 0) return NO;
+
+    NSMutableDictionary *map = [NSMutableDictionary dictionary];
+    for (id item in days) {
+        if (![item isKindOfClass:[NSDictionary class]]) continue;
+        NSString *date = item[@"date"];
+        NSNumber *offDay = item[@"isOffDay"];
+        if (![date isKindOfClass:[NSString class]] || date.length != 10) continue;
+        if (![offDay isKindOfClass:[NSNumber class]]) continue;
+        map[date] = [offDay boolValue] ? @1 : @0;
+    }
+    if (map.count == 0) return NO;
+
+    NSInteger year = [json[@"year"] integerValue];
+    if (year <= 0) year = TBCurrentYearCN();
+
+    NSDictionary *out = @{ @"year": @(year),
+                           @"updated": @([[NSDate date] timeIntervalSince1970]),
+                           @"count": @(map.count),
+                           @"days": map };
+    BOOL ok = [out writeToFile:TB_HOLIDAY_PATH atomically:YES];
+    if (ok) chmod(TB_HOLIDAY_PATH.UTF8String, 0644);
+    return ok;
+}
+
+static void TBWorkdayRefreshIfNeeded(BOOL force) {
+    static double lastTry = 0;
+    static BOOL fetching = NO;
+
+    if (fetching) return;
+    if (!TBWorkdayPrefOn()) return;
+
+    NSInteger year = TBCurrentYearCN();
+    if (year <= 0) return;
+
+    // 已经有今年数据：7 天后再看一眼（国务院可能年中补发通知）；
+    // 还没有：每 6 小时试一次，别因为一次断网就永远不重试。
+    BOOL haveThisYear = (TBHolidayCachedYear() == year);
+    double now = CFAbsoluteTimeGetCurrent();
+    double interval = haveThisYear ? (7.0 * 86400.0) : (6.0 * 3600.0);
+    if (!force && lastTry > 0 && (now - lastTry) < interval) return;
+
+    lastTry = now;
+    fetching = YES;
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @autoreleasepool {
+            NSArray *urls = @[
+                [NSString stringWithFormat:
+                 @"https://raw.githubusercontent.com/NateScarlet/holiday-cn/master/%ld.json", (long)year],
+                [NSString stringWithFormat:
+                 @"https://cdn.jsdelivr.net/gh/NateScarlet/holiday-cn@master/%ld.json", (long)year],
+                [NSString stringWithFormat:
+                 @"https://fastly.jsdelivr.net/gh/NateScarlet/holiday-cn@master/%ld.json", (long)year],
+            ];
+
+            BOOL ok = NO;
+            for (NSString *url in urls) {
+                NSData *data = TBHTTPGet(url, 15.0);
+                if (!data) continue;
+                if (TBWorkdaySaveHolidayData(data)) {
+                    ok = YES;
+                    NSLog(@"[tbnetd] holiday data updated via %@", url);
+                    break;
+                }
+            }
+            if (!ok) NSLog(@"[tbnetd] holiday data unavailable, keep previous cache");
+            fetching = NO;
+        }
+    });
 }
 
 static void TBOnChanged(CFNotificationCenterRef center,
@@ -405,6 +506,8 @@ static void TBOnChanged(CFNotificationCenterRef center,
     TBSyncPolicies(applied);
     // 开关一变，立刻把新状态推给 Safari（不用等 30 秒心跳）。
     TBPublishToolboxState();
+    // 工作日闹钟刚打开时立刻取一次数据，不用等 6 小时的重试窗口。
+    TBWorkdayRefreshIfNeeded(YES);
 }
 
 int main(int argc, char *argv[]) {
@@ -444,14 +547,6 @@ int main(int argc, char *argv[]) {
                                         NULL,
                                         CFNotificationSuspensionBehaviorDeliverImmediately);
 
-        // 设置页「重启 Safari」按钮
-        CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
-                                        NULL,
-                                        TBOnRelaunchSafari,
-                                        CFSTR(TB_RELAUNCH_SAFARI_STR),
-                                        NULL,
-                                        CFNotificationSuspensionBehaviorDeliverImmediately);
-
         // 日志转发：把 Safari 写在自己沙盒 tmp 里的日志搬到共享路径。
         //
         // ★ 1.4.0：原来是单独的 3 秒定时器，每次都要遍历 /var/mobile/Containers
@@ -459,6 +554,9 @@ int main(int argc, char *argv[]) {
         //   份诊断日志。现在合并到下面的 30 秒心跳里（心跳本来就要跑），
         //   少一个定时器、少 10 倍 I/O；日志最多晚 30 秒出现，对排查没有影响。
         TBRelaySafariLogs();
+
+        // 工作日闹钟：启动时补一次数据（开关关着就什么都不做）。
+        TBWorkdayRefreshIfNeeded(NO);
 
         // 心跳：即使 Darwin 通知被系统丢掉，30 秒内也会重新对齐一次列表。
         CFRunLoopTimerRef timer = CFRunLoopTimerCreateWithHandler(
@@ -470,6 +568,7 @@ int main(int argc, char *argv[]) {
                 TBSyncPolicies(applied);
                 TBRelaySafariLogs();
                 TBPublishToolboxState();   // 状态自愈：就算某次通知丢了，30 秒内对齐
+                TBWorkdayRefreshIfNeeded(NO);   // 数据过期才真的联网
                 TBWriteStatus(applied.count, 0, TBLoadPolicyCache(), @"心跳");
             });
         CFRunLoopAddTimer(CFRunLoopGetCurrent(), timer, kCFRunLoopDefaultMode);

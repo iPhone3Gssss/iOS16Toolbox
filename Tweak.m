@@ -25,6 +25,9 @@ static void TBInitialize(void) {
         @try {
             if (TBIsSpringBoard()) {
                 TBIInstallSpringBoardHooks();
+                // 1.5.0：工作日（含调休）闹钟。只在桌面里跑 —— 只有它自带
+                // com.apple.private.mobiletimerd 权限，能安全地开关系统闹钟。
+                TBWorkdayStart();
             } else if (TBIsPreferences()) {
                 // 1.0.9 起：设置进程**总是**挂这个过滤 hook，不再用
                 // 「启动时开关是否打开」做前置条件。

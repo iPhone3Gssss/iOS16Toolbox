@@ -206,7 +206,7 @@ static NSString *TBLogReadTail(NSString *path, NSUInteger limit) {
     [out appendFormat:@"Safari 日志：%@\n  %@\n", TB_SAFARI_LOG, TBLogFileSummary(TB_SAFARI_LOG)];
     [out appendString:@"（Safari 日志缺失 ≠ 没注入。Safari 是沙盒进程，只能写自己容器的 tmp，\n"
                       @"  再由 tbnetd 转发；转发服务看不到容器时这里就永远是空的。\n"
-                      @"  判断有没有注入只看下面「Safari 探针」一节。）\n\n"];
+                      @"  判断有没有注入看下面「Safari 注入」一节。）\n\n"];
 
     [out appendString:@"--- hook 状态 ---\n"];
     @try {
@@ -234,10 +234,9 @@ static NSString *TBLogReadTail(NSString *path, NSUInteger limit) {
     }
     [out appendString:@"\n"];
 
-    // Safari 探针：这一段是 1.2.2 的核心诊断。
-    // 之前只能靠「Safari 日志文件在不在」判断注入，而 Safari 写不写得了盘本身
-    // 就不确定 —— 于是「没注入」和「注入了但写不进去」长得一模一样。
-    [out appendString:@"--- Safari 探针 ---\n"];
+    // Safari 注入情况：Safari 是沙盒进程写不了盘，它把「装了几项 hook」
+    // 用 Darwin 通知报给桌面，由桌面记进状态文件。
+    [out appendString:@"--- Safari 注入 ---\n"];
     @try {
         NSDictionary *status = [NSDictionary dictionaryWithContentsOfFile:TB_STATUS_LOG];
         if (![status isKindOfClass:[NSDictionary class]]) status = nil;
@@ -245,14 +244,13 @@ static NSString *TBLogReadTail(NSString *path, NSUInteger limit) {
         if ([alive isKindOfClass:[NSDictionary class]]) {
             NSDate *when = [NSDate dateWithTimeIntervalSince1970:[alive[@"time"] doubleValue]];
             NSInteger hooks = [alive[@"hooks"] integerValue];
-            [out appendFormat:@"有过回应：%@ · 接管 %ld 项\n", [formatter stringFromDate:when], (long)hooks];
+            [out appendFormat:@"有过记录：%@ · 接管 %ld 项\n", [formatter stringFromDate:when], (long)hooks];
             if (hooks == 0) {
                 [out appendString:@"→ 插件在 Safari 里活着，但一个补全类都没匹配上（类名不对）。\n"];
             }
         } else {
-            [out appendString:@"还没有收到过 Safari 的回应。\n"
-                            @"→ 到「Safari」分组点一次「Safari 探针」，3 秒后再刷新这一页。\n"
-                            @"→ 仍然没有 = Safari 进程没加载插件：先点「重启 Safari」。\n"];
+            [out appendString:@"还没有收到过 Safari 的注入记录。\n"
+                            @"→ 打开一次 Safari，随便进一个网页，再刷新这一页。\n"];
         }
 
         // 1.2.3：Safari 读到的开关（这一段是 v1.2.3 之前一直为空白的真正原因）
@@ -270,7 +268,7 @@ static NSString *TBLogReadTail(NSString *path, NSUInteger limit) {
                  [formatter stringFromDate:at]];
                 if ([[NSDate date] timeIntervalSinceDate:at] > 300) {
                     [out appendString:@"→ 这条记录已经超过 5 分钟没更新了，可能不是本次运行的结果：\n"
-                                    @"  到「Safari」分组点一次「Safari 探针」，再刷新这一页。\n"];
+                                    @"  切回 Safari 用一下，再刷新这一页。\n"];
                 }
             } else {
                 [out appendFormat:@"Safari 读到的开关：%@ · 通道 %d（%@）· 无时间戳（旧版本记录）\n",
@@ -292,7 +290,7 @@ static NSString *TBLogReadTail(NSString *path, NSUInteger limit) {
             }
         } else {
             [out appendString:@"Safari 读到的开关：还没有记录\n"
-                            @"→ 点一次「Safari 探针」，3 秒后刷新这一页。\n"];
+                            @"→ 切到 Safari 用一下，再刷新这一页。\n"];
         }
 
         // 1.2.3：分层接管数（原来只存在于 Safari 自己的日志里，拿不出来）

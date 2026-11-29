@@ -21,11 +21,10 @@
 // 不带 CFBundleShortVersionString，读不到就退到 1.1.0 —— 之前诊断页显示
 // 「插件版本 1.1.0」就是这么来的。改成一个唯一的编译期常量，主程序 / 设置页
 // / 诊断页都读它，不会再对不上。
-#define TB_VERSION_STRING @"1.4.1"
+#define TB_VERSION_STRING @"1.5.0"
 
-// 设置页要主动发出的两条 Darwin 通知（与 Toolbox.m 里的私有常量同一个名字）
-#define TB_NOTIFY_PROBE           @"com.zengyong.ios16toolbox/probe"
-#define TB_NOTIFY_RELAUNCH_SAFARI @"com.zengyong.ios16toolbox/relaunchsafari"
+// 设置页要主动发出的一条 Darwin 通知：让桌面立刻重算一次「今天要不要响」。
+#define TB_NOTIFY_WORKDAY_SYNC    @"com.zengyong.ios16toolbox/workdaysync"
 
 // ---- 偏好键（与设置界面一一对应）----
 #define kDisableAppLibrary  @"DisableAppLibrary"
@@ -37,6 +36,8 @@
 #define kHideUnknownPart    @"HideUnknownPart"
 // 1.0.8 新增
 #define kAntiThermal        @"AntiThermalDim"     // 禁止发热降亮度 / 抑制温控
+// 1.5.0 新增：工作日（含调休）闹钟总开关
+#define kWorkdayAlarm       @"WorkdayAlarm"
 // ★ 1.4.0：kFloatingDock / kRecentCount 已删除（浮动 Dock 与最近使用图标功能移除）。
 //   偏好 plist 里可能还留着旧值，但已经没有任何代码读它们，也不会影响系统。
 
@@ -101,17 +102,22 @@ FOUNDATION_EXPORT void TBNoteSafariPrefState(int channel, BOOL on);
 // layer: 0=取数据出口 1=地址栏反射 2=proxy/snapshot 3=关键字扫描
 FOUNDATION_EXPORT void TBNoteSafariLayerCount(int layer, NSInteger count);
 
-// ---- 1.2.2 新增：Safari 探针（唯一一种「不依赖写盘」的在场证明）----
-// 之前几轮全靠日志判断 Safari 有没有加载插件，而 Safari 是沙盒进程：
-// 日志能不能落到盘上本身就不确定，于是「没有日志」既可能是没注入，
-// 也可能是注入了但写不进去 —— 两种结论完全相反，却长得一模一样。
-// Darwin 通知不受沙盒限制（notify_post 任何 App 都能发），于是做一次往返：
-//   设置页点「Safari 探针」→ 广播 probe → 收到 probe 的进程回 alive。
-// 桌面负责把「有没有回应」写进主日志（桌面写盘一直是好的）。
-FOUNDATION_EXPORT void TBPostSafariProbe(void);       // 任何进程都能发
-FOUNDATION_EXPORT void TBAnswerSafariProbe(void);     // 被注入的进程收到 probe 后调用
-// Safari 装完 hook 后把「装了几项」报给桌面：0 项说明类名又对不上，
-// 不是开关的问题。
+// ---- 1.5.0 新增：工作日（含调休）闹钟 ----
+// 分工：
+//   · tbnetd（root、无沙盒）负责联网取国内法定节假日数据，写进下面的缓存文件；
+//   · 桌面（SpringBoard，自带 com.apple.private.mobiletimerd 权限）负责把
+//     「名称含『工作日』」的系统闹钟打开或关闭 —— 只有它才能跟 mobiletimerd 通信。
+// 桌面这一侧只做「读 plist 字典 + 比较字符串 + 一次 XPC」，不 hook 任何热路径。
+#define TB_HOLIDAY_PATH @"/var/mobile/Library/Preferences/com.zengyong.ios16toolbox.holidays.plist"
+#define TB_WORKDAY_STATUS_PATH @"/var/mobile/Library/Preferences/com.zengyong.ios16toolbox.workday.plist"
+
+FOUNDATION_EXPORT void TBWorkdayStart(void);          // 桌面启动时调用一次
+FOUNDATION_EXPORT void TBWorkdayApplyNow(BOOL force); // 立刻重算并应用
+FOUNDATION_EXPORT void TBWorkdayRecordStatus(NSString *todayKey, BOOL todayWorkday,
+                                            NSString *targetKey, BOOL targetWorkday,
+                                            BOOL alarmOn, NSInteger matched,
+                                            NSInteger changed, NSString *note);
+// Safari 装完 hook 后把「装了几项」报给桌面：0 项说明类名又对不上，不是开关的问题。
 FOUNDATION_EXPORT void TBNoteSafariHookCount(NSInteger count);
 
 // ---- 诊断日志 ----

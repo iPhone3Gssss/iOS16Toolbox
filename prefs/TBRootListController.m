@@ -66,8 +66,7 @@ extern char **environ;
 #define TBRowRefreshBatt @"tb_row_refreshbattery"
 #define TBRowNetworkApps @"tb_row_networkapps"
 #define TBRowLogs        @"tb_row_logs"
-#define TBRowRelaunchSafari @"tb_row_relaunchsafari"
-#define TBRowSafariProbe    @"tb_row_safariprobe"
+#define TBRowWorkdaySync @"tb_row_workdaysync"
 
 #pragma mark - 偏好读写（1.2.1 重写）
 
@@ -427,6 +426,7 @@ static BOOL TBReadBoolPref(NSString *key) {
 - (void)tbRespring:(id)sender;
 - (void)tb_applyBuiltSpecifiers;
 - (void)tb_registerLifecycleNotifications;
+- (NSString *)tb_workdaySummary;
 @end
 
 @implementation TBRootListController {
@@ -688,26 +688,14 @@ static void TBAppend(NSMutableArray *array, id object) {
             } @catch (__unused NSException *e) {}
             return;
         }
-        if ([identifier isEqualToString:TBRowRelaunchSafari]) {
+        if ([identifier isEqualToString:TBRowWorkdaySync]) {
             @try {
+                // 让桌面立刻重算一次「今天要不要响」，不用等它自己的定时器。
                 CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
-                                                     (__bridge CFStringRef)TB_NOTIFY_RELAUNCH_SAFARI,
+                                                     (__bridge CFStringRef)TB_NOTIFY_WORKDAY_SYNC,
                                                      NULL, NULL, true);
-                [self tb_alert:@"已让后台服务结束 Safari。\n\n请重新打开 Safari（先别急着输入），"
-                             @"再回到这里点「Safari 探针」确认插件是否进去了。"];
-            } @catch (__unused NSException *e) {}
-            return;
-        }
-        if ([identifier isEqualToString:TBRowSafariProbe]) {
-            @try {
-                CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
-                                                     (__bridge CFStringRef)TB_NOTIFY_PROBE,
-                                                     NULL, NULL, true);
-                [self tb_alert:@"探针已发出（等 3 秒）。\n\n"
-                             @"然后打开「诊断 → 诊断日志」点「刷新」，看主日志里这几行：\n"
-                             @"  ✔ Safari 探针有回应 → 插件已进入 Safari\n"
-                             @"  ✘ 没有回应 → Safari 没加载插件，先点「重启 Safari」\n"
-                             @"  Safari 报告已接管 N 项 → 插件在，看 N 是不是 0"];
+                [self tb_alert:@"已让桌面重新检查一次。\n\n"
+                             @"退出这一页再进来，就能看到最新的「今天」与闹钟状态。"];
             } @catch (__unused NSException *e) {}
             return;
         }
@@ -736,59 +724,95 @@ static void TBAppend(NSMutableArray *array, id object) {
     return TB_VERSION_STRING;
 }
 
+- (NSString *)tb_workdaySummary {
+    NSMutableString *out = [NSMutableString stringWithString:
+        @"在「时钟」里建一个闹钟，名称带上「工作日」（如「工作日 7:00」），"
+        @"回来打开开关即可。放假和周末自动关，调休上班日自动开。"];
+
+    // 桌面写下的判定结果
+    @try {
+        NSDictionary *status = [NSDictionary dictionaryWithContentsOfFile:
+                                @"/var/mobile/Library/Preferences/com.zengyong.ios16toolbox.workday.plist"];
+        if ([status isKindOfClass:[NSDictionary class]] && status.count) {
+            NSString *today = [status[@"today"] isKindOfClass:[NSString class]] ? status[@"today"] : nil;
+            NSString *target = [status[@"target"] isKindOfClass:[NSString class]] ? status[@"target"] : nil;
+            BOOL todayWorkday = [status[@"todayWorkday"] boolValue];
+            BOOL targetWorkday = [status[@"targetWorkday"] boolValue];
+            BOOL alarmOn = [status[@"alarmOn"] boolValue];
+            NSInteger matched = [status[@"matched"] integerValue];
+            NSString *note = [status[@"note"] isKindOfClass:[NSString class]] ? status[@"note"] : nil;
+
+            if (today.length) {
+                [out appendFormat:@"\n\n今天 %@：%@", today, todayWorkday ? @"工作日" : @"休息日"];
+            }
+            if (target.length) {
+                [out appendFormat:@"\n已就绪 %@：%@ · 闹钟%@",
+                 target, targetWorkday ? @"上班" : @"休息", alarmOn ? @"开启" : @"关闭"];
+            }
+            if (matched > 0) {
+                [out appendFormat:@"\n识别到 %ld 个「工作日」闹钟", (long)matched];
+            }
+            if (note.length) [out appendFormat:@"\n%@", note];
+        }
+    } @catch (__unused NSException *e) {}
+
+    // tbnetd 下载的节假日数据覆盖到哪一年
+    @try {
+        NSDictionary *table = [NSDictionary dictionaryWithContentsOfFile:
+                               @"/var/mobile/Library/Preferences/com.zengyong.ios16toolbox.holidays.plist"];
+        id days = [table isKindOfClass:[NSDictionary class]] ? table[@"days"] : nil;
+        if ([days isKindOfClass:[NSDictionary class]] && [days count]) {
+            id year = table[@"year"];
+            [out appendFormat:@"\n节假日数据：%@ 年 · %lu 天", year, (unsigned long)[days count]];
+        } else {
+            [out appendString:@"\n节假日数据：还没有（后台服务联网后自动获取）"];
+        }
+    } @catch (__unused NSException *e) {}
+
+    return out;
+}
+
 - (NSArray *)tb_buildSpecifiers {
     NSMutableArray *list = [NSMutableArray array];
 
     // ---------- 顶部信息 ----------
     NSString *headerFooter = [NSString stringWithFormat:
-        @"版本 %@ · 适用 iOS 16.0 – 16.6.1（Dopamine rootless）\n"
-        @"所有开关默认关闭，按需开启即可。改动会立即保存，"
-        @"标注「需注销」的项目需要重启一次桌面才会生效。", [self tb_version]];
+        @"版本 %@ · iOS 16.0 – 16.6.1（Dopamine rootless）\n"
+        @"改动立即保存；标「需注销」的项目需重启一次桌面。", [self tb_version]];
     TBAppend(list, [self tb_group:@"iOS16 工具箱" footer:headerFooter]);
 
     // ---------- 桌面 ----------
     // ★ 1.4.0：移除「iPad 风格浮动 Dock」与「最近使用图标」两个功能。
-    //   1.2.0~1.3.0 反复修不好「横屏回桌面时最近使用图标错位一下」，
-    //   用户决定放弃；桌面恢复系统原生 Dock，这里也不再提供对应开关。
     TBAppend(list, [self tb_group:@"桌面"
-                           footer:@"透明 Dock 拨动开关后回到桌面即可看到效果，不需要注销。"]);
+                           footer:@"透明 Dock 改完回到桌面即可看到，不用注销。"]);
     TBAppend(list, [self tb_switch:@"禁用 App 资源库" key:kDisableAppLibrary]);
     TBAppend(list, [self tb_switch:@"隐藏底部手势横条" key:kHideHomeBar]);
     TBAppend(list, [self tb_switch:@"透明 Dock" key:kTransparentDock]);
 
     // ---------- 控制中心 ----------
     TBAppend(list, [self tb_group:@"控制中心"
-                           footer:@"开启后，控制中心里的 Wi-Fi / 蓝牙按钮会真正断电"
-                                  @"（等同在设置里关闭），而不是原来的「只断开当前连接」。"
-                                  @"若系统限制了断电调用，按钮会退回普通行为，不会报错。"]);
+                           footer:@"开启后按钮会真正断电（等同在设置里关闭），"
+                                  @"而不是只断开当前连接。"]);
     TBAppend(list, [self tb_switch:@"真实关闭 Wi-Fi" key:kRealWiFi]);
     TBAppend(list, [self tb_switch:@"真实关闭蓝牙" key:kRealBluetooth]);
 
     // ---------- Safari ----------
     TBAppend(list, [self tb_group:@"Safari"
-                           footer:@"地址栏不再根据历史记录与书签把输入自动补全成"
-                                  @"「标题 — 网址」。账户、密码、通行密钥、信用卡的"
-                                  @"自动填充完全不受影响。\n"
-                                  @"★ 装好插件后请从后台**彻底关闭 Safari**（上滑卡片）再重新打开："
-                                  @"插件是随进程加载的，安装前就开着的 Safari 还在用旧进程，"
-                                  @"怎么改都不会生效。\n"
-                                  @"若仍然会补全，请打开下方「诊断 → 诊断日志」，"
-                                  @"里面能看到 Safari 进程是否被注入、接管了哪些方法、"
-                                  @"哪些方法真的被调用过；日志页可以复制，也会自动存成一个 txt。"]);
+                           footer:@"地址栏不再把输入补全成「标题 — 网址」。"
+                                  @"密码、账户、信用卡填充不受影响。\n"
+                                  @"装好后请从后台彻底关闭 Safari 再打开一次（插件随进程加载）。"]);
     TBAppend(list, [self tb_switch:@"禁用网址自动补全" key:kDisableAutoFill]);
-    // 两个诊断动作。为什么要做成按钮：Safari 的进程是常驻的，
-    // 装完插件不重启它就永远用旧进程跑（怎么改都不生效），
-    // 而「Safari 到底有没有加载插件」又不能只靠日志判断（沙盒写不了盘）。
-    TBAppend(list, [self tb_button:@"重启 Safari（装完插件必须点一次）" action:nil id:TBRowRelaunchSafari]);
-    TBAppend(list, [self tb_button:@"Safari 探针（检查插件是否进了 Safari）" action:nil id:TBRowSafariProbe]);
+
+    // ---------- 工作日闹钟（1.5.0 新增） ----------
+    TBAppend(list, [self tb_group:@"工作日闹钟（含调休）" footer:[self tb_workdaySummary]]);
+    TBAppend(list, [self tb_switch:@"按法定节假日自动开关" key:kWorkdayAlarm]);
+    TBAppend(list, [self tb_button:@"立即检查一次" action:nil id:TBRowWorkdaySync]);
 
     // ---------- App 联网控制（国行「无线数据」） ----------
     TBAppend(list, [self tb_group:@"App 联网控制"
                            footer:@"国行机型自带「设置 → 蜂窝网络 → 无线数据」，"
-                                  @"可以按 App 单独断网；美版/其它版本没有这个入口。"
-                                  @"这一项把这套能力补上：点进去给某个 App 关掉联网，"
-                                  @"它就无法使用蜂窝数据与 Wi-Fi。\n"
-                                  @"写入系统网络策略由自带权限的后台服务完成，约 2 秒生效。"]);
+                                  @"这里把同样的能力补到所有机型上："
+                                  @"给某个 App 关掉联网，它就断掉蜂窝与 Wi-Fi。"]);
     TBAppend(list, [self tb_button:@"选择要断网的 App" action:nil id:TBRowNetworkApps]);
 
     // ---------- 电池 ----------
@@ -801,33 +825,27 @@ static void TBAppend(NSMutableArray *array, id object) {
 
     // ---------- 性能 ----------
     TBAppend(list, [self tb_group:@"性能"
-                           footer:@"开启后，桌面会忽略系统的温度等级上报，"
-                                  @"因此「发热变暗」和「温控告警」都不会再出现，"
-                                  @"App 读到的热状态也会是「正常」。\n"
-                                  @"说明：CPU 频率的硬件级降频由内核与 thermalmonitord 决定，"
-                                  @"插件不修改任何系统文件，所以无法覆盖内核那层；"
-                                  @"这里能保证的是「不再因为温度主动压亮度 / 报警」。"
-                                  @"开关改动后建议注销一次桌面。"]);
+                           footer:@"开启后不再因发热压亮度、弹温控告警。"
+                                  @"CPU 的硬件降频由内核决定，插件不涉及。"
+                                  @"改完建议注销一次桌面。"]);
     TBAppend(list, [self tb_switch:@"禁止发热降亮度（温控抑制）" key:kAntiThermal]);
 
     // ---------- 维护 ----------
     TBAppend(list, [self tb_group:@"维护"
-                           footer:@"「注销桌面」只重启 SpringBoard，不会丢失数据，"
-                                  @"也不需要重新越狱。改了「禁用 App 资源库」后用它生效。"]);
+                           footer:@"「注销桌面」只重启 SpringBoard，不丢数据，也不用重新越狱。"
+                                  @"改了「禁用 App 资源库」后用它生效。"]);
     TBAppend(list, [self tb_button:@"注销桌面" action:@"tbRespring:" id:TBRowRespring]);
 
     // ---------- 诊断 ----------
     TBAppend(list, [self tb_group:@"诊断"
-                           footer:@"如果某项功能看起来没生效，先打开「诊断日志」："
-                                  @"里面记录了每个进程接管了哪些方法、哪些方法真的被调用过。\n"
-                                  @"日志可以一键复制或直接分享，不用连电脑。"]);
+                           footer:@"某项功能没生效时先看这里：记录了插件在每个进程里接管了什么。"
+                                  @"可复制、可分享，不用连电脑。"]);
     TBAppend(list, [self tb_button:@"诊断日志（可复制 / 分享）  ›" action:nil id:TBRowLogs]);
 
     // ---------- 页脚 ----------
     NSString *aboutFooter = [NSString stringWithFormat:
         @"%@\n"
-        @"只修改运行时显示与系统开关行为，不写入电池、不修改硬件信息。"
-        @"在 Sileo 里卸载插件即完全恢复原状。", TBHookStatusLine()];
+        @"只改运行时行为，不写入电池、不改硬件信息，Sileo 卸载即恢复。", TBHookStatusLine()];
     TBAppend(list, [self tb_group:nil footer:aboutFooter]);
 
     return list;

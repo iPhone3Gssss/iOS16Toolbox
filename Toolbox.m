@@ -13,6 +13,7 @@
 
 #include <notify.h>
 #include <string.h>
+#include <dlfcn.h>
 #include <sys/time.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -21,14 +22,10 @@
 #define TB_SAFARI_HIT @"com.zengyong.ios16toolbox/safarihit"
 // Safari 把「能不能读到开关、走哪条通道」也通过通知名报给桌面（它写不了盘）
 #define TB_SAFARI_DIAG_PREFIX @"com.zengyong.ios16toolbox/safaridiag/"
-// 探针：往返一次，「有没有回应」就是「Safari 进程到底有没有加载插件」的铁证。
-#define TB_SAFARI_PROBE   @"com.zengyong.ios16toolbox/probe"
-#define TB_SAFARI_ALIVE   @"com.zengyong.ios16toolbox/alive"
+// Safari 装了几项 hook（0~40 按通知名编码）
 #define TB_SAFARI_HOOKSP  @"com.zengyong.ios16toolbox/hooks/"
 // 1.2.3：分层接管数（Safari 写不了盘，「哪一层装到了什么」只能靠通知带出来）
 #define TB_SAFARI_LAYERP  @"com.zengyong.ios16toolbox/layer/"
-// 设置页「重启 Safari」→ tbnetd 以 root 身份结束 MobileSafari（装完插件必须重启它）
-#define TB_RELAUNCH_SAFARI @"com.zengyong.ios16toolbox/relaunchsafari"
 
 #pragma mark - 进程判定
 
@@ -565,6 +562,13 @@ static void TBOnPreferencesChanged(CFNotificationCenterRef center,
     if (!TBIsSpringBoard() && !TBIsPreferences()) return;
     @try {
         TBPublishState();
+        // 工作日闹钟的开关可能刚被拨动：等 plist 落盘后重算一次。
+        if (TBIsSpringBoard()) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                @try { TBWorkdayApplyNow(NO); } @catch (__unused NSException *e) {}
+            });
+        }
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{ TBPublishState(); });
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)),
@@ -577,26 +581,10 @@ static void TBOnSafariHit(CFNotificationCenterRef center, void *observer, CFStri
                           const void *object, CFDictionaryRef userInfo);
 static void TBOnSafariDiag(CFNotificationCenterRef center, void *observer, CFStringRef name,
                            const void *object, CFDictionaryRef userInfo);
-static void TBOnSafariProbe(CFNotificationCenterRef center, void *observer, CFStringRef name,
-                            const void *object, CFDictionaryRef userInfo);
-static void TBOnSafariAlive(CFNotificationCenterRef center, void *observer, CFStringRef name,
-                            const void *object, CFDictionaryRef userInfo);
 static void TBOnSafariHookCount(CFNotificationCenterRef center, void *observer, CFStringRef name,
                                 const void *object, CFDictionaryRef userInfo);
 static void TBOnSafariLayerCount(CFNotificationCenterRef center, void *observer, CFStringRef name,
                                  const void *object, CFDictionaryRef userInfo);
-
-static void TBAddDarwinObserver(const char *name, CFNotificationCallback callback) {
-    if (!name) return;
-    @try {
-        CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
-                                        NULL,
-                                        callback,
-                                        (__bridge CFStringRef)[NSString stringWithUTF8String:name],
-                                        NULL,
-                                        CFNotificationSuspensionBehaviorDeliverImmediately);
-    } @catch (__unused NSException *e) {}
-}
 
 void TBStartObservingPreferences(void) {
     @try {
@@ -607,10 +595,6 @@ void TBStartObservingPreferences(void) {
                                         NULL,
                                         CFNotificationSuspensionBehaviorDeliverImmediately);
     } @catch (__unused NSException *e) {}
-
-    // 探针：所有进程都监听。真正回应的只有「既不是桌面也不是设置」的进程
-    // （见 TBOnSafariProbe），所以桌面能干净地判断「有没有人回答」。
-    TBAddDarwinObserver(TB_SAFARI_PROBE.UTF8String, TBOnSafariProbe);
 
     // 只有桌面需要替 Safari 记账（Safari 自己写不了盘）。
     if (TBIsSpringBoard()) {
@@ -642,13 +626,7 @@ void TBStartObservingPreferences(void) {
                 }
             }
 
-            // 探针回应 + 安装项数（0~40，逐个注册，解析时直接取数字）。
-            CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
-                                            NULL,
-                                            TBOnSafariAlive,
-                                            (__bridge CFStringRef)TB_SAFARI_ALIVE,
-                                            NULL,
-                                            CFNotificationSuspensionBehaviorDeliverImmediately);
+            // 安装项数（0~40，逐个注册，解析时直接取数字）。
             for (int n = 0; n <= 40; n++) {
                 NSString *name = [NSString stringWithFormat:@"%@%d", TB_SAFARI_HOOKSP, n];
                 CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
@@ -1242,37 +1220,7 @@ static void TBOnSafariHit(CFNotificationCenterRef center,
     TBWriteSafariHitCount(count);
 }
 
-#pragma mark - Safari 探针
-
-// 探针的「有没有人回答」要跨两个回调共享，所以放文件级静态变量。
-static CFAbsoluteTime gTBProbeSentAt = 0;      // 桌面：最近一次发出探针的时间
-static BOOL gTBProbeAnswered = NO;             // 桌面：这一轮有没有收到回应
-static CFAbsoluteTime gTBLastAnswerAt = 0;     // 任意进程：上一次回应的时刻（去抖）
-
-void TBPostSafariProbe(void) {
-    // 1.2.3：先把当前开关状态推到通知通道，再发探针。
-    // 这样点一次「Safari 探针」等于「刷新状态 + 确认 Safari 在不在」，
-    // 不用等 tbnetd 的 30 秒心跳。
-    @try { TBPublishState(); } @catch (__unused NSException *e) {}
-    @try {
-        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
-                                             (__bridge CFStringRef)TB_SAFARI_PROBE,
-                                             NULL, NULL, true);
-    } @catch (__unused NSException *e) {}
-}
-
-void TBAnswerSafariProbe(void) {
-    // 同一轮里可能被多个通知重复触发，1 秒内只回一次。
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (now - gTBLastAnswerAt < 1.0) return;
-    gTBLastAnswerAt = now;
-
-    @try {
-        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
-                                             (__bridge CFStringRef)TB_SAFARI_ALIVE,
-                                             NULL, NULL, true);
-    } @catch (__unused NSException *e) {}
-}
+#pragma mark - Safari 诊断上报
 
 void TBNoteSafariHookCount(NSInteger count) {
     if (count < 0) count = 0;
@@ -1290,75 +1238,6 @@ void TBNoteSafariHookCount(NSInteger count) {
     } @catch (__unused NSException *e) {}
 }
 
-// 任意进程：收到探针。桌面和设置不回（否则「有回应」就没有意义了）。
-static void TBOnSafariProbe(CFNotificationCenterRef center, void *observer, CFStringRef name,
-                            const void *object, CFDictionaryRef userInfo) {
-    if (TBIsSpringBoard()) {
-        // 桌面：记下「这一轮开始了」，3 秒后检查有没有人回答。
-        gTBProbeSentAt = CFAbsoluteTimeGetCurrent();
-        gTBProbeAnswered = NO;
-        TBLog(@"probe", @"Safari 探针已发出，等待 3 秒……");
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            @try {
-                if (gTBProbeAnswered) {
-                    TBLog(@"probe", @"✔ Safari 探针有回应：Safari 进程确实加载了插件");
-                } else {
-                    TBLog(@"probe", @"✘ Safari 探针 %.1f 秒内没有回应：Safari 进程没有加载插件。"
-                          @"两种可能：① Safari 根本没在运行 —— 先用 Safari 随便开一个网页，"
-                          @"回到这里再点一次探针；② 在运行但没加载插件 —— 点「重启 Safari」，"
-                          @"仍无回应就检查 Choicy / 越狱注入设置里有没有屏蔽 Safari",
-                          CFAbsoluteTimeGetCurrent() - gTBProbeSentAt);
-                }
-            } @catch (__unused NSException *e) {}
-        });
-        return;
-    }
-
-    if (TBIsPreferences()) return;      // 设置进程自己不发回应
-
-    // ★ 只有 Safari 才回应。
-    //   插件也注入在 Battery / Thermal / SystemHealth 这些进程里，
-    //   如果它们也回「alive」，那么「Safari 没加载插件」会被误判成「已加载」，
-    //   探针就白做了。宁可只认 Safari 一个。
-    if (!TBIsSafari()) return;
-
-    TBLog(@"probe", @"收到探针，回应（进程 %@）", TBProcessName());
-
-    // 1.2.3：顺手把「这个进程能不能读到开关、走的哪条通道、通知通道有没有就绪」
-    // 一并报上去 —— 点一次探针就能刷新全部诊断，不用等重装或重启。
-    @try {
-        BOOL on = TBool(kDisableAutoFill);
-        TBNoteSafariPrefState(TBPreferencesChannel(), on);
-        if (TBStateChannelValid()) {
-            TBLog(@"probe", @"状态通道已就绪（通知通道可用，开关=%@）", on ? @"开" : @"关");
-        } else {
-            TBLog(@"probe", @"状态通道未就绪：tbnetd / 桌面都还没发布过状态");
-        }
-    } @catch (__unused NSException *e) {}
-
-    TBAnswerSafariProbe();
-}
-
-// 桌面：收到某进程的回应。
-static void TBOnSafariAlive(CFNotificationCenterRef center, void *observer, CFStringRef name,
-                            const void *object, CFDictionaryRef userInfo) {
-    gTBProbeAnswered = YES;
-    TBLog(@"probe", @"收到 Safari 进程回应（探针往返成功）");
-    @try {
-        NSString *path = TBHookStatusPath();
-        NSMutableDictionary *all = [NSMutableDictionary dictionaryWithContentsOfFile:path];
-        if (!all) all = [NSMutableDictionary dictionary];
-        // 保留已有的 hooks 数：这条回调只负责「有人回应」，
-        // 不能把上一轮报上来的接管项数抹掉（1.2.2 就是这么把 20 抹成 0 的）。
-        NSDictionary *old = [all[@"SafariAlive"] isKindOfClass:[NSDictionary class]] ? all[@"SafariAlive"] : nil;
-        NSNumber *hooks = [old[@"hooks"] isKindOfClass:[NSNumber class]] ? old[@"hooks"] : @(0);
-        all[@"SafariAlive"] = @{ @"time": @([[NSDate date] timeIntervalSince1970]),
-                                 @"hooks": hooks };
-        [all writeToFile:path atomically:YES];
-    } @catch (__unused NSException *e) {}
-}
-
 // 桌面：Safari 报「这一轮装了几项 hook」。
 static void TBOnSafariHookCount(CFNotificationCenterRef center, void *observer, CFStringRef name,
                                 const void *object, CFDictionaryRef userInfo) {
@@ -1368,11 +1247,9 @@ static void TBOnSafariHookCount(CFNotificationCenterRef center, void *observer, 
                           MIN((NSUInteger)TB_SAFARI_HOOKSP.length, full.length)];
         NSInteger count = [tail integerValue];
         if (count > 0) {
-            // 有回应 + 有安装项 = 插件在 Safari 里活着，剩下的只是「钩的方法对不对」。
-            gTBProbeAnswered = YES;
-            TBLog(@"probe", @"Safari 报告已接管 %ld 项 hook", (long)count);
+            TBLog(@"safari", @"Safari 报告已接管 %ld 项 hook", (long)count);
         } else {
-            TBLog(@"probe", @"Safari 报告接管 0 项 —— 插件在，但一个类都没匹配上");
+            TBLog(@"safari", @"Safari 报告接管 0 项 —— 插件在，但一个类都没匹配上");
         }
         NSString *path = TBHookStatusPath();
         NSMutableDictionary *all = [NSMutableDictionary dictionaryWithContentsOfFile:path];
@@ -1430,6 +1307,443 @@ static void TBOnSafariLayerCount(CFNotificationCenterRef center, void *observer,
         all[@"SafariLayers"] = layers;
         [all writeToFile:path atomically:YES];
 
-        TBLog(@"probe", @"Safari 第 %d 层接管 %ld 项", layer, (long)count);
+        TBLog(@"safari", @"Safari 第 %d 层接管 %ld 项", layer, (long)count);
+    } @catch (__unused NSException *e) {}
+}
+
+#pragma mark - 工作日（含调休）闹钟
+
+// 只在桌面进程里跑。原因：
+//   · SpringBoard 自带 com.apple.private.mobiletimerd 权限，是唯一既能
+//     跟 mobiletimerd 通信、又不用注入守护进程的地方；
+//   · 这里不 hook 任何方法，只做「读字典 → 比时间 → 发一次 XPC」。
+// 任何一步拿不到（类没有、方法名不对、连接没建好）就放弃并写下原因，
+// 绝不影响桌面本身，也绝不会让系统闹钟数据变成半截状态。
+
+// 固定按北京时间判定：节假日表本身就是按北京时间排的日期。
+static NSCalendar *TBWorkdayCalendar(void) {
+    static NSCalendar *cal = nil;
+    if (cal) return cal;
+    @try {
+        cal = [[NSCalendar alloc] initWithCalendarIdentifier:NSCalendarIdentifierGregorian];
+        NSTimeZone *tz = [NSTimeZone timeZoneWithName:@"Asia/Shanghai"];
+        if (tz) cal.timeZone = tz;
+    } @catch (__unused NSException *e) {}
+    return cal;
+}
+
+static NSString *TBWorkdayDateKey(NSDate *date) {
+    NSCalendar *cal = TBWorkdayCalendar();
+    if (!cal || !date) return nil;
+    @try {
+        NSDateComponents *c = [cal components:(NSCalendarUnitYear | NSCalendarUnitMonth |
+                                               NSCalendarUnitDay)
+                                      fromDate:date];
+        return [NSString stringWithFormat:@"%04ld-%02ld-%02ld",
+                (long)c.year, (long)c.month, (long)c.day];
+    } @catch (__unused NSException *e) {
+        return nil;
+    }
+}
+
+// 读 tbnetd 写下的节假日表。用文件修改时间做缓存：没更新就不重新解析。
+static NSDictionary *TBHolidayDays(void) {
+    static NSDictionary *cached = nil;
+    static NSTimeInterval cachedMTime = 0;
+    static CFAbsoluteTime cachedAt = 0;
+
+    NSString *path = TB_HOLIDAY_PATH;
+    NSTimeInterval mtime = 0;
+    struct stat st;
+    if (stat(path.fileSystemRepresentation, &st) == 0) mtime = (NSTimeInterval)st.st_mtimespec.tv_sec;
+
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (cached && mtime == cachedMTime && (now - cachedAt) < 600.0) return cached;
+
+    cachedAt = now;
+    cachedMTime = mtime;
+    cached = nil;
+    @try {
+        NSDictionary *root = [NSDictionary dictionaryWithContentsOfFile:path];
+        id days = [root isKindOfClass:[NSDictionary class]] ? root[@"days"] : nil;
+        if ([days isKindOfClass:[NSDictionary class]]) cached = days;
+    } @catch (__unused NSException *e) {}
+    return cached;
+}
+
+// 有数据的日子以数据为准（1=放假，0=调休上班）；没有数据按周一到周五。
+static BOOL TBWorkdayIsWorkday(NSDate *date, NSDictionary *days) {
+    if (!date) return NO;
+
+    NSString *key = TBWorkdayDateKey(date);
+    id value = (key && days) ? days[key] : nil;
+    if ([value isKindOfClass:[NSNumber class]]) return ![value boolValue];
+
+    NSCalendar *cal = TBWorkdayCalendar();
+    if (!cal) return NO;
+    NSInteger weekday = [cal component:NSCalendarUnitWeekday fromDate:date];
+    return (weekday >= 2 && weekday <= 6);
+}
+
+static id TBAlarmManagerInstance(void) {
+    static id mgr = nil;
+    static BOOL tried = NO;
+    if (tried) return mgr;
+    tried = YES;
+
+    @try {
+        // MobileTimer 是系统私有框架。桌面通常已经加载过；没有就主动 dlopen。
+        if (!NSClassFromString(@"MTAlarmManager")) {
+            dlopen("/System/Library/PrivateFrameworks/MobileTimer.framework/MobileTimer", RTLD_LAZY);
+        }
+        Class cls = NSClassFromString(@"MTAlarmManager");
+        if (!cls) return nil;
+
+        SEL shared = NSSelectorFromString(@"sharedManager");
+        if ([cls respondsToSelector:shared]) {
+            mgr = ((id (*)(id, SEL))objc_msgSend)(cls, shared);
+        }
+        if (!mgr) mgr = [[cls alloc] init];
+    } @catch (__unused NSException *e) {
+        mgr = nil;
+    }
+    return mgr;
+}
+
+static NSArray *TBAlarmArray(id mgr) {
+    if (!mgr) return nil;
+
+    NSArray *propertyNames = @[ @"alarms", @"cachedAlarms", @"alarmsSync", @"allAlarms" ];
+    for (NSString *name in propertyNames) {
+        SEL sel = NSSelectorFromString(name);
+        if (![mgr respondsToSelector:sel]) continue;
+        @try {
+            id value = ((id (*)(id, SEL))objc_msgSend)(mgr, sel);
+            if ([value isKindOfClass:[NSArray class]] && [(NSArray *)value count]) return value;
+        } @catch (__unused NSException *e) {}
+    }
+
+    // 有的版本只有一个同步查询接口：按「今天 + 未来 7 天」把会响的闹钟取出来。
+    // 它是同步返回的，比其他异步缓存更可靠。
+    SEL querySel = NSSelectorFromString(@"nextAlarmsForDateSync:maxCount:includeSleepAlarm:"
+                                        @"includeBedtimeNotification:");
+    if ([mgr respondsToSelector:querySel]) {
+        @try {
+            NSMethodSignature *sig = [mgr methodSignatureForSelector:querySel];
+            if (sig && sig.numberOfArguments == 6) {
+                NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+                inv.target = mgr;
+                inv.selector = querySel;
+                NSDate *date = [NSDate date];
+                int maxCount = 32;
+                BOOL includeSleep = NO;
+                BOOL includeBedtime = NO;
+                [inv setArgument:&date atIndex:2];
+                [inv setArgument:&maxCount atIndex:3];
+                [inv setArgument:&includeSleep atIndex:4];
+                [inv setArgument:&includeBedtime atIndex:5];
+                [inv invoke];
+                __unsafe_unretained id value = nil;
+                [inv getReturnValue:&value];
+                if ([value isKindOfClass:[NSArray class]]) return value;
+            }
+        } @catch (__unused NSException *e) {}
+    }
+
+    return nil;
+}
+
+// 第一次读可能还是空缓存：让 manager 去拉一次，稍后重试。
+static BOOL TBAlarmKickLoad(id mgr) {
+    if (!mgr) return NO;
+    NSArray *names = @[ @"loadAlarms", @"refreshAlarmsIfNeeded", @"refreshAlarms" ];
+    for (NSString *name in names) {
+        SEL sel = NSSelectorFromString(name);
+        if (![mgr respondsToSelector:sel]) continue;
+        @try {
+            NSMethodSignature *sig = [mgr methodSignatureForSelector:sel];
+            if (!sig || sig.numberOfArguments != 2) continue;   // 只要无参的
+            ((void (*)(id, SEL))objc_msgSend)(mgr, sel);
+            return YES;
+        } @catch (__unused NSException *e) {}
+    }
+    return NO;
+}
+
+static NSString *TBAlarmTitle(id alarm) {
+    if (!alarm) return nil;
+    NSArray *names = @[ @"displayTitle", @"title" ];
+    for (NSString *name in names) {
+        SEL sel = NSSelectorFromString(name);
+        if (![alarm respondsToSelector:sel]) continue;
+        @try {
+            id value = ((id (*)(id, SEL))objc_msgSend)(alarm, sel);
+            if ([value isKindOfClass:[NSString class]] && [(NSString *)value length]) {
+                return value;
+            }
+        } @catch (__unused NSException *e) {}
+    }
+    return nil;
+}
+
+static BOOL TBAlarmIsEnabled(id alarm) {
+    if (!alarm) return NO;
+    SEL sel = NSSelectorFromString(@"isEnabled");
+    if (![alarm respondsToSelector:sel]) return NO;
+    @try {
+        return ((BOOL (*)(id, SEL))objc_msgSend)(alarm, sel);
+    } @catch (__unused NSException *e) {
+        return NO;
+    }
+}
+
+// 返回 hour*60+minute；拿不到返回 -1。
+static NSInteger TBAlarmMinutes(id alarm) {
+    if (!alarm) return -1;
+    SEL hourSel = NSSelectorFromString(@"hour");
+    SEL minuteSel = NSSelectorFromString(@"minute");
+    if (![alarm respondsToSelector:hourSel] || ![alarm respondsToSelector:minuteSel]) return -1;
+    @try {
+        NSInteger hour = ((NSInteger (*)(id, SEL))objc_msgSend)(alarm, hourSel);
+        NSInteger minute = ((NSInteger (*)(id, SEL))objc_msgSend)(alarm, minuteSel);
+        if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return -1;
+        return hour * 60 + minute;
+    } @catch (__unused NSException *e) {
+        return -1;
+    }
+}
+
+// 改 enabled 并发给 mobiletimerd。签名在 iOS 15/16 上有两种写法，
+// 这里只接受「除闹钟以外剩下的参数全是对象」的那种，避免把 int 当 id 传。
+static BOOL TBSetAlarmEnabled(id mgr, id alarm, BOOL enabled) {
+    if (!mgr || !alarm) return NO;
+
+    id mutable = nil;
+    @try {
+        SEL copySel = @selector(mutableCopy);
+        if ([alarm respondsToSelector:copySel]) {
+            mutable = ((id (*)(id, SEL))objc_msgSend)(alarm, copySel);
+        }
+    } @catch (__unused NSException *e) {}
+    if (!mutable) return NO;
+
+    SEL setEnabled = NSSelectorFromString(@"setEnabled:");
+    if (![mutable respondsToSelector:setEnabled]) return NO;
+    @try {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(mutable, setEnabled, enabled);
+    } @catch (__unused NSException *e) {
+        return NO;
+    }
+
+    NSArray *names = @[ @"updateAlarm:", @"updateAlarm:withCompletion:", @"updateAlarm:withCompletion:source:" ];
+    for (NSString *name in names) {
+        SEL sel = NSSelectorFromString(name);
+        if (![mgr respondsToSelector:sel]) continue;
+        @try {
+            NSMethodSignature *sig = [mgr methodSignatureForSelector:sel];
+            if (!sig || sig.numberOfArguments < 3) continue;
+
+            BOOL objectsOnly = YES;
+            for (NSUInteger i = 3; i < sig.numberOfArguments; i++) {
+                const char *type = [sig getArgumentTypeAtIndex:i];
+                if (!type || (type[0] != '@' && type[0] != '#')) { objectsOnly = NO; break; }
+            }
+            if (!objectsOnly) continue;
+
+            NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+            inv.target = mgr;
+            inv.selector = sel;
+            id argument = mutable;
+            [inv setArgument:&argument atIndex:2];
+            for (NSUInteger i = 3; i < sig.numberOfArguments; i++) {
+                // 第一个额外参数一定是 completion：给一个空 block 而不是 nil，
+                // 免得某个版本在内部无条件调用它。
+                if (i == 3) {
+                    id completion = ^(id unused) {};
+                    [inv setArgument:&completion atIndex:i];
+                } else {
+                    id nilArgument = nil;
+                    [inv setArgument:&nilArgument atIndex:i];
+                }
+            }
+            [inv invoke];
+            return YES;
+        } @catch (__unused NSException *e) {}
+    }
+    return NO;
+}
+
+void TBWorkdayRecordStatus(NSString *todayKey, BOOL todayWorkday,
+                           NSString *targetKey, BOOL targetWorkday,
+                           BOOL alarmOn, NSInteger matched,
+                           NSInteger changed, NSString *note) {
+    @try {
+        NSMutableDictionary *info = [NSMutableDictionary dictionary];
+        if ([todayKey isKindOfClass:[NSString class]]) info[@"today"] = todayKey;
+        info[@"todayWorkday"] = @(todayWorkday);
+        if ([targetKey isKindOfClass:[NSString class]]) info[@"target"] = targetKey;
+        info[@"targetWorkday"] = @(targetWorkday);
+        info[@"alarmOn"] = @(alarmOn);
+        info[@"matched"] = @(matched);
+        info[@"changed"] = @(changed);
+        info[@"time"] = @([[NSDate date] timeIntervalSince1970]);
+        if ([note isKindOfClass:[NSString class]] && note.length) info[@"note"] = note;
+
+        NSString *path = TB_WORKDAY_STATUS_PATH;
+        // 稳态（结论没变）就不写盘：这个函数每 30 分钟会被调一次，
+        // 不比较就会变成一天 48 次无意义的写入。
+        NSDictionary *old = [NSDictionary dictionaryWithContentsOfFile:path];
+        if ([old isKindOfClass:[NSDictionary class]] && old.count) {
+            BOOL same = YES;
+            for (NSString *key in info) {
+                if ([key isEqualToString:@"time"]) continue;
+                if (![old[key] isEqual:info[key]]) { same = NO; break; }
+            }
+            if (same) return;
+        }
+
+        if ([info writeToFile:path atomically:YES]) chmod(path.UTF8String, 0644);
+    } @catch (__unused NSException *e) {}
+}
+
+void TBWorkdayApplyNow(BOOL force) {
+    if (!TBIsSpringBoard()) return;
+
+    @try {
+        if (!TBool(kWorkdayAlarm)) {
+            TBWorkdayRecordStatus(nil, NO, nil, NO, NO, 0, 0, @"开关已关闭，闹钟保持原样");
+            return;
+        }
+
+        NSCalendar *cal = TBWorkdayCalendar();
+        NSDate *now = [NSDate date];
+        NSDictionary *days = TBHolidayDays();
+
+        NSString *todayKey = TBWorkdayDateKey(now);
+        BOOL todayWorkday = TBWorkdayIsWorkday(now, days);
+
+        id mgr = TBAlarmManagerInstance();
+        if (!mgr) {
+            TBWorkdayRecordStatus(todayKey, todayWorkday, nil, NO, NO, 0, 0,
+                                  @"这台系统的时钟接口不可用（闹钟不会被改动）");
+            TBLogThrottled(@"workday", @"no-mgr", 3600.0, @"工作日闹钟：拿不到 MTAlarmManager");
+            return;
+        }
+
+        NSArray *alarms = TBAlarmArray(mgr);
+        if (!alarms || alarms.count == 0) {
+            // 第一次读经常还是空缓存（与 mobiletimerd 的连接是异步建好的）。
+            // 让 manager 主动拉一次，1.5 秒后重跑；60 秒内不重复拉。
+            static CFAbsoluteTime lastKick = 0;
+            CFAbsoluteTime nowTime = CFAbsoluteTimeGetCurrent();
+            if ((nowTime - lastKick) > 60.0 && TBAlarmKickLoad(mgr)) {
+                lastKick = nowTime;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    @try { TBWorkdayApplyNow(YES); } @catch (__unused NSException *e) {}
+                });
+            }
+            TBWorkdayRecordStatus(todayKey, todayWorkday, nil, NO, NO, 0, 0,
+                                  @"还没读到闹钟列表（会自动重试）");
+            return;
+        }
+
+        NSMutableArray *targets = [NSMutableArray array];
+        NSInteger earliest = -1;
+        for (id alarm in alarms) {
+            NSString *title = TBAlarmTitle(alarm);
+            if (![title isKindOfClass:[NSString class]] || !title.length) continue;
+            if ([title rangeOfString:@"工作日"].location == NSNotFound) continue;
+            [targets addObject:alarm];
+            NSInteger minutes = TBAlarmMinutes(alarm);
+            if (minutes >= 0 && (earliest < 0 || minutes < earliest)) earliest = minutes;
+        }
+
+        if (targets.count == 0) {
+            TBWorkdayRecordStatus(todayKey, todayWorkday, nil, NO, NO, 0, 0,
+                                  @"时钟里还没有名称带「工作日」的闹钟");
+            return;
+        }
+
+        // 时序（这个功能能不能可靠，全在这几行）：
+        // 闹钟响过之后，就把状态切成「下一次要响的那天」。
+        // 于是无论哪一刻执行 —— 早上响完、白天、睡前、甚至凌晨 ——
+        // 设置的都是「明天要不要响」，只要一天里执行过一次就是对的。
+        NSDateComponents *comp = [cal components:(NSCalendarUnitHour | NSCalendarUnitMinute)
+                                         fromDate:now];
+        NSInteger nowMinutes = comp.hour * 60 + comp.minute;
+        BOOL passed = (earliest >= 0) && (nowMinutes >= earliest);
+
+        NSDate *target = passed ? [cal dateByAddingUnit:NSCalendarUnitDay value:1 toDate:now options:0]
+                                : now;
+        if (!target) target = now;
+
+        NSString *targetKey = TBWorkdayDateKey(target);
+        BOOL targetWorkday = TBWorkdayIsWorkday(target, days);
+
+        NSInteger changed = 0;
+        for (id alarm in targets) {
+            if (TBAlarmIsEnabled(alarm) == targetWorkday) continue;
+            if (TBSetAlarmEnabled(mgr, alarm, targetWorkday)) changed++;
+        }
+
+        NSString *note = changed > 0
+            ? [NSString stringWithFormat:@"已按 %@ 调整 %ld 个闹钟", targetKey, (long)changed]
+            : @"状态已是最新";
+
+        TBWorkdayRecordStatus(todayKey, todayWorkday, targetKey, targetWorkday,
+                              targetWorkday, targets.count, changed, note);
+
+        TBLogThrottled(@"workday", @"apply", 60.0,
+                       @"工作日闹钟：今天 %@(%@) · 目标 %@(%@) · 匹配 %ld · 改动 %ld",
+                       todayKey, todayWorkday ? @"班" : @"休",
+                       targetKey, targetWorkday ? @"班" : @"休",
+                       (long)targets.count, (long)changed);
+    } @catch (__unused NSException *e) {
+        TBLogThrottled(@"workday", @"exception", 3600.0, @"工作日闹钟：执行时抛出异常（已忽略）");
+    }
+}
+
+static void TBOnWorkdaySync(CFNotificationCenterRef center, void *observer, CFStringRef name,
+                            const void *object, CFDictionaryRef userInfo) {
+    TBWorkdayApplyNow(YES);
+}
+
+void TBWorkdayStart(void) {
+    if (!TBIsSpringBoard()) return;
+
+    static BOOL started = NO;
+    if (started) return;
+    started = YES;
+
+    @try {
+        CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
+                                        NULL,
+                                        TBOnWorkdaySync,
+                                        (__bridge CFStringRef)TB_NOTIFY_WORKDAY_SYNC,
+                                        NULL,
+                                        CFNotificationSuspensionBehaviorDeliverImmediately);
+    } @catch (__unused NSException *e) {}
+
+    // 首次稍等：桌面刚起来时与 mobiletimerd 的连接还没建好，
+    // tbnetd 也可能才刚开始下载数据。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        @try { TBWorkdayApplyNow(NO); } @catch (__unused NSException *e) {}
+    });
+
+    // 半小时一次。开销是「stat 一个文件 + 命中缓存后只比几个数」；
+    // 只有状态真的要变时才发一次 XPC，所以不构成性能负担。
+    // 不用更密的定时器：这个功能的最小粒度是「天」。
+    @try {
+        CFRunLoopTimerRef timer = CFRunLoopTimerCreateWithHandler(
+            kCFAllocatorDefault,
+            CFAbsoluteTimeGetCurrent() + 30.0 * 60.0,
+            30.0 * 60.0,
+            0, 0,
+            ^(CFRunLoopTimerRef t) {
+                @try { TBWorkdayApplyNow(NO); } @catch (__unused NSException *e) {}
+            });
+        if (timer) CFRunLoopAddTimer(CFRunLoopGetCurrent(), timer, kCFRunLoopDefaultMode);
     } @catch (__unused NSException *e) {}
 }
