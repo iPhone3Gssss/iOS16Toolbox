@@ -4,7 +4,7 @@ iPhone 13 Pro · iOS 16.6.1 · Dopamine 3.0.13（rootless）适配的整合插�
 一个插件、一个设置入口，每个功能一个独立开关。
 
 - 包名：`com.zengyong.ios16toolbox`
-- 版本：1.4.0
+- 版本：1.4.1
 - 架构：`iphoneos-arm64`（arm64 + arm64e 双切片，rootless 路径 `/var/jb`）
 - 依赖：无第三方运行时依赖（不链接 CydiaSubstrate / libhooker，只用系统库）
 - 下载：<https://github.com/iPhone3Gssss/iOS16Toolbox> → `packages/` 目录，或见文末「版本与下载」
@@ -15,6 +15,10 @@ iPhone 13 Pro · iOS 16.6.1 · Dopamine 3.0.13（rootless）适配的整合插�
 ---
 
 ## 1.4.0：移除「iPad 风格浮动 Dock」与「最近使用图标」，并清掉全部运行时探针
+
+> **1.4.1**：修掉 `prefs/Resources/Root.plist` 里残留的「iPad 风格浮动 Dock」开关。
+> 那是设置页的兜底 specifier；虽然正常路径不会用到它，但它会让「已删除的功能」
+> 继续出现在 plist 里，属于自相矛盾，一并删掉。功能代码与 1.4.0 完全一致。
 
 1.2.0 ~ 1.3.0 一共十二版都在修「横屏 App → 回桌面，Dock 里最近使用图标先错位一下」。
 数量、槽位、集合、动画、间距、几何全部试过，模型 3 / 视图槽位 3 / 实际图标 3
@@ -1225,7 +1229,7 @@ MobileSafari（沙盒内，任何 App 都能调 notify_get_state）
 
 ## 二、安装
 
-1. 用 Sileo / Zebra 打开 `com.zengyong.ios16toolbox_1.4.0_iphoneos-arm64.deb` → 安装；
+1. 用 Sileo / Zebra 打开 `com.zengyong.ios16toolbox_1.4.1_iphoneos-arm64.deb` → 安装；
    或者 Filza 里点开 deb → 用 Sileo 打开。
 2. 安装完成后**注销一次桌面**（Sileo 会提示「重启 SpringBoard」，或打开 Dopamine 点「注销」）。
 3. 打开 `设置` → 最下方出现 **「iOS16 工具箱」**，逐项打开开关。
@@ -1453,11 +1457,12 @@ drwxr-xr-x  /var/jb/Library/PreferenceLoader/Preferences
 所有安装包都在 [`packages/`](packages/) 目录里，点文件名即可下载（也可以在 Sileo 里
 添加本地源 / 直接「用 Sileo 打开」下载下来的 deb）。
 
-**推荐装最新版 1.4.0** —— 移除浮动 Dock 与最近使用图标，并清掉随之而来的全部运行时探针。
+**推荐装最新版 1.4.1** —— 移除浮动 Dock 与最近使用图标，并清掉随之而来的全部运行时探针。
 
 | 版本 | 大小 | 说明 |
 |---|---|---|
-| **[1.4.0](packages/com.zengyong.ios16toolbox_1.4.0_iphoneos-arm64.deb)** | 169134 B | **推荐**。桌面进程少挂 5 组 hook；删掉浮动 Dock / 最近使用全部实现与探针（几何采样、ivar 清单、类清单转储、3 秒日志轮询）；透明 Dock 保留 |
+| **[1.4.1](packages/com.zengyong.ios16toolbox_1.4.1_iphoneos-arm64.deb)** | 169040 B | **推荐**。同 1.4.0，并把 Root.plist 里残留的浮动 Dock 开关删掉 |
+| [1.4.0](packages/com.zengyong.ios16toolbox_1.4.0_iphoneos-arm64.deb) | 169134 B | 移除浮动 Dock 与最近使用；Root.plist 仍有残留开关（仅存档） |
 | [1.3.0](packages/com.zengyong.ios16toolbox_1.3.0_iphoneos-arm64.deb) | 190796 B | 浮动 Dock 按 FloatingDockXVI 重写（**仍错位**，仅存档） |
 | [1.2.15](packages/com.zengyong.ios16toolbox_1.2.15_iphoneos-arm64.deb) | 193336 B | 样式应用延后一拍（**仍错位**，仅存档） |
 | [1.2.14](packages/com.zengyong.ios16toolbox_1.2.14_iphoneos-arm64.deb) | 193012 B | 修掉切换最近使用开关偶发安全模式（仅存档） |
@@ -1482,8 +1487,8 @@ drwxr-xr-x  /var/jb/Library/PreferenceLoader/Preferences
 ### 校验下载到的包
 
 ```bash
-shasum -a 256 com.zengyong.ios16toolbox_1.4.0_iphoneos-arm64.deb
-# ee2dd17abcc6113abd5e81c86190a2410e6150cf2f06c6001a41fea37a2f5c44
+shasum -a 256 com.zengyong.ios16toolbox_1.4.1_iphoneos-arm64.deb
+# 022ca68f9feb22a3f8df3ea9b3a95c8c2115c7bace0a38e3d3fbc33051844c2c
 ```
 
 在 iPhone 上可以用 Filza 长按文件 → 属性查看大小，或直接用 Sileo 安装

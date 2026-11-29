@@ -14,7 +14,7 @@
 			<key>id</key>
 			<string>versionFooter</string>
 			<key>footerText</key>
-			<string>版本 1.1.0 · 适用 iOS 16.0 – 16.6.1（Dopamine rootless）
+			<string>版本 1.4.1 · 适用 iOS 16.0 – 16.6.1（Dopamine rootless）
 所有开关默认关闭，按需开启即可。改动会立即保存，标注「需注销」的项目需要重启一次桌面才会生效。</string>
 		</dict>
 
@@ -25,7 +25,7 @@
 			<key>label</key>
 			<string>桌面</string>
 			<key>footerText</key>
-			<string>透明 Dock 与浮动 Dock 需要在桌面确认效果。浮动 Dock 为「类 iPad」布局，若与其它桌面插件冲突，关掉开关再重启桌面即可恢复。</string>
+			<string>透明 Dock 拨动开关后回到桌面即可看到效果，不需要注销。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -75,23 +75,6 @@
 			<key>PostNotification</key>
 			<string>com.zengyong.ios16toolbox/changed</string>
 		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>id</key>
-			<string>floatingDock</string>
-			<key>label</key>
-			<string>iPad 风格浮动 Dock（需注销）</string>
-			<key>defaults</key>
-			<string>com.zengyong.ios16toolbox</string>
-			<key>key</key>
-			<string>FloatingDockStyle</string>
-			<key>default</key>
-			<false/>
-			<key>PostNotification</key>
-			<string>com.zengyong.ios16toolbox/changed</string>
-		</dict>
-
 		<!-- ===== 控制中心 ===== -->
 		<dict>
 			<key>cell</key>
@@ -207,7 +190,7 @@
 			<key>label</key>
 			<string>维护</string>
 			<key>footerText</key>
-			<string>「注销桌面」只重启 SpringBoard，不会丢失数据，也不需要重新越狱。改了「禁用 App 资源库」或「浮动 Dock」后用它生效。</string>
+			<string>「注销桌面」只重启 SpringBoard，不会丢失数据，也不需要重新越狱。改了「禁用 App 资源库」后用它生效。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
