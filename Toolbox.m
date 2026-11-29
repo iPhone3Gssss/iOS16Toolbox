@@ -433,9 +433,6 @@ static NSNumber *TBStateValueForKey(NSString *key) {
             return @((gTBStateMask >> kTBStateBoolBits[i].bit) & 1ULL);
         }
     }
-    if (strcmp(raw, TB_STATE_KEY_RECENT) == 0) {
-        return @((gTBStateMask >> TB_STATE_RECENT_SHIFT) & TB_STATE_RECENT_MASK);
-    }
     return nil;
 }
 
@@ -461,16 +458,6 @@ void TBPublishState(void) {
             if (key.length == 0) continue;
             if (TBStateValueIsOn(prefs[key])) mask |= (1ULL << kTBStateBoolBits[i].bit);
         }
-
-        NSInteger recent = 0;
-        id rawRecent = prefs[[NSString stringWithUTF8String:TB_STATE_KEY_RECENT]];
-        if ([rawRecent isKindOfClass:[NSNumber class]] ||
-            [rawRecent isKindOfClass:[NSString class]]) {
-            recent = [rawRecent integerValue];
-        }
-        if (recent < 0) recent = 0;
-        if (recent > (NSInteger)TB_STATE_RECENT_MASK) recent = TB_STATE_RECENT_MASK;
-        mask |= ((uint64_t)recent & TB_STATE_RECENT_MASK) << TB_STATE_RECENT_SHIFT;
 
         static int pubToken = 0;
         if (pubToken <= 0) {
@@ -547,23 +534,9 @@ BOOL TBool(NSString *key) {
     return NO;
 }
 
-// ★ 1.2.6：开关判定的一层「可替换 resolver」。
-//
-// Dock 的实时 getter 内部要判「这个功能开着吗」。如果每次都直接 TBool(key)，
-// 就等于绕过了 Hooks.m 里的「0.6 秒值快照」：旋转 / 回桌面的那一小段时间里，
-// Dock 一秒能问几十次，只要有一次读到 NO，这一帧就整体回落成系统默认
-// （最近使用消失），下一帧又恢复 —— 肉眼看到的就是图标错位 + 闪。
-// 所以 SpringBoard 在装 Dock hook 之前，把判定换成带快照的版本。
-static BOOL (*gTBPrefGateResolver)(NSString *key) = NULL;
-
-void TBSetPrefGateResolver(BOOL (*resolver)(NSString *key)) {
-    gTBPrefGateResolver = resolver;
-}
-
-static BOOL TBGateValue(NSString *key) {
-    if (gTBPrefGateResolver) return gTBPrefGateResolver(key);
-    return TBool(key);
-}
+// ★ 1.4.0：删除了 1.2.6 引入的「开关判定 resolver」。
+//   它只有一个使用者 —— 浮动 Dock 的 0.6 秒值快照；功能移除后没有调用方，
+//   留着只是一层多余的函数指针判定。所有 getter 直接用 TBool()。
 
 NSInteger TBInteger(NSString *key, NSInteger fallback) {
     if (key.length == 0) return fallback;
@@ -816,139 +789,10 @@ BOOL TBHookIntegerGetterForced(Class cls, const char *selName, BOOL asClassMetho
     return YES;
 }
 
-// 开关打开时返回「实时计算」的整数（每次调用都重新取，不固化安装时的值）。
-// 与上面两个 Forced 版本的唯一区别：value 来自 provider()，而不是形参。
-// 出于同一原因（重试时会把 block 层层包裹），这里自带一张去重表。
-static Class gTBLiveClasses[32];
-static SEL   gTBLiveSels[32];
-static int   gTBLiveCount = 0;
-
-BOOL TBHookIntegerGetterLive(Class cls, const char *selName, BOOL asClassMethod,
-                             NSInteger (*provider)(void), NSString *pref) {
-    if (!cls || !selName) return NO;
-
-    SEL sel = sel_registerName(selName);
-    Class target = asClassMethod ? object_getClass((id)cls) : cls;
-    if (!target) return NO;
-
-    for (int i = 0; i < gTBLiveCount; i++) {
-        if (gTBLiveClasses[i] == target && gTBLiveSels[i] == sel) return NO;   // 已包过，跳过
-    }
-    if (gTBLiveCount >= (int)(sizeof(gTBLiveSels) / sizeof(gTBLiveSels[0]))) return NO;
-
-    Method method = class_getInstanceMethod(target, sel);
-    if (!method) return NO;
-    if (method_getNumberOfArguments(method) != 2) return NO;
-
-    const char *types = method_getTypeEncoding(method);
-    if (!types || types[0] == '\0') return NO;
-
-    char ret = types[0];
-    BOOL isInteger = (ret == 'q' || ret == 'Q' || ret == 'i' || ret == 'I' ||
-                      ret == 'l' || ret == 'L' || ret == 's' || ret == 'S' ||
-                      ret == 'c' || ret == 'C' || ret == 'B' || ret == 'b');
-    if (!isInteger) return NO;
-
-    IMP originalIMP = class_getMethodImplementation(target, sel);
-    if (!originalIMP) return NO;
-
-    NSString *key = [pref copy];
-    // ★ 1.2.5：读不到偏好时「沿用上一次的值」，不要瞬间打回系统默认。
-    //
-    // 旋转屏幕 / 从 App 回桌面的那一小段时间里，Dock 的这几个 getter 会被
-    // 密集调用几十次。只要其中一次读偏好失败（落盘窗口、plist 正被改写、
-    // cfprefsd 忙），TBool(key) 就会返回 NO —— 而这个 NO 会被 Dock 当成
-    // 「用户把最近使用关了」，于是它按系统默认值重铺一遍图标；下一次读又成功，
-    // 再铺回来。表现出来就是「先错位一下，然后才正确」。
-    // 所以：只有「确实读到了值」时才相信这个 NO；读不到就沿用上次结果。
-    __block long long lastValue = 0;
-    __block BOOL seen = NO;
-    IMP newIMP = imp_implementationWithBlock(^long long(id _self) {
-        if (key.length == 0) return ((long long (*)(id, SEL))originalIMP)(_self, sel);
-        if (TBGateValue(key)) {
-            long long value = provider ? (long long)provider() : 0;
-            lastValue = value;
-            seen = YES;
-            return value;
-        }
-        if (TBPreferencesChannel() != 0) {      // 读到了，就是「关」→ 用系统原值
-            seen = YES;
-            return ((long long (*)(id, SEL))originalIMP)(_self, sel);
-        }
-        // 读不到：沿用上一次成功时的值（从没成功过才退回系统原值）
-        if (seen) return lastValue;
-        return ((long long (*)(id, SEL))originalIMP)(_self, sel);
-    });
-    if (!newIMP) return NO;
-
-    class_replaceMethod(target, sel, newIMP, types);
-    gTBLiveClasses[gTBLiveCount] = target;
-    gTBLiveSels[gTBLiveCount] = sel;
-    gTBLiveCount++;
-    return YES;
-}
-
-// 布尔版的「实时」getter。
-// 与 TBHookBoolGetterForced 的区别只有一个：值每次调用现算。
-// 必须有的原因：浮动 Dock 的 recentsEnabled 选「关闭」时要真的返回 NO，
-// 而 Forced 版本在安装那一刻就把 YES 固化了。
-static Class gTBLiveBoolClasses[32];
-static SEL   gTBLiveBoolSels[32];
-static int   gTBLiveBoolCount = 0;
-
-BOOL TBHookBoolGetterLive(Class cls, const char *selName, BOOL asClassMethod,
-                          BOOL (*provider)(void), NSString *pref) {
-    if (!cls || !selName) return NO;
-
-    SEL sel = sel_registerName(selName);
-    Class target = asClassMethod ? object_getClass((id)cls) : cls;
-    if (!target) return NO;
-
-    for (int i = 0; i < gTBLiveBoolCount; i++) {
-        if (gTBLiveBoolClasses[i] == target && gTBLiveBoolSels[i] == sel) return NO;
-    }
-    if (gTBLiveBoolCount >= (int)(sizeof(gTBLiveBoolSels) / sizeof(gTBLiveBoolSels[0]))) return NO;
-
-    Method method = class_getInstanceMethod(target, sel);
-    if (!method) return NO;
-    if (method_getNumberOfArguments(method) != 2) return NO;
-
-    const char *types = method_getTypeEncoding(method);
-    if (!types || types[0] == '\0') return NO;
-
-    char ret = types[0];
-    if (ret != 'c' && ret != 'B' && ret != 'b') return NO;
-
-    IMP originalIMP = class_getMethodImplementation(target, sel);
-    if (!originalIMP) return NO;
-
-    NSString *key = [pref copy];
-    // 同 TBHookIntegerGetterLive：读不到就沿用上次的值，别把 Dock 打回原形。
-    __block BOOL lastValue = NO;
-    __block BOOL seen = NO;
-    IMP newIMP = imp_implementationWithBlock(^BOOL(id _self) {
-        if (key.length == 0) return ((BOOL (*)(id, SEL))originalIMP)(_self, sel);
-        if (TBGateValue(key)) {
-            BOOL value = provider ? provider() : NO;
-            lastValue = value;
-            seen = YES;
-            return value;
-        }
-        if (TBPreferencesChannel() != 0) {
-            seen = YES;
-            return ((BOOL (*)(id, SEL))originalIMP)(_self, sel);
-        }
-        if (seen) return lastValue;
-        return ((BOOL (*)(id, SEL))originalIMP)(_self, sel);
-    });
-    if (!newIMP) return NO;
-
-    class_replaceMethod(target, sel, newIMP, types);
-    gTBLiveBoolClasses[gTBLiveBoolCount] = target;
-    gTBLiveBoolSels[gTBLiveBoolCount] = sel;
-    gTBLiveBoolCount++;
-    return YES;
-}
+// ★ 1.4.0：删除了 TBHookIntegerGetterLive / TBHookBoolGetterLive。
+//   它们是「值每次现算」的 getter 安装器，唯一使用者是浮动 Dock 的
+//   recentsEnabled / maxSuggestions。功能移除后无人调用，一并删除，
+//   避免留下两套并行的 hook 安装路径。
 
 #pragma mark - 控制中心：真实关闭 Wi-Fi / 蓝牙
 

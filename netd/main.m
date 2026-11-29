@@ -235,16 +235,6 @@ static void TBPublishToolboxState(void) {
             if (on) mask |= (1ULL << kTBStateBoolBits[i].bit);
         }
 
-        id recentRaw = prefs[[NSString stringWithUTF8String:TB_STATE_KEY_RECENT]];
-        NSInteger recent = 0;
-        if ([recentRaw isKindOfClass:[NSNumber class]] ||
-            [recentRaw isKindOfClass:[NSString class]]) {
-            recent = [recentRaw integerValue];
-        }
-        if (recent < 0) recent = 0;
-        if (recent > (NSInteger)TB_STATE_RECENT_MASK) recent = TB_STATE_RECENT_MASK;
-        mask |= ((uint64_t)recent & TB_STATE_RECENT_MASK) << TB_STATE_RECENT_SHIFT;
-
         static int token = 0;
         if (token <= 0) {
             int t = 0;
@@ -462,18 +452,13 @@ int main(int argc, char *argv[]) {
                                         NULL,
                                         CFNotificationSuspensionBehaviorDeliverImmediately);
 
-        // 日志转发：每 3 秒扫一遍 App 容器的 tmp，把 Safari 写的新内容搬过来。
-        // 只读文件、只追加，失败就跳过，不影响联网控制。
+        // 日志转发：把 Safari 写在自己沙盒 tmp 里的日志搬到共享路径。
+        //
+        // ★ 1.4.0：原来是单独的 3 秒定时器，每次都要遍历 /var/mobile/Containers
+        //   下几百个 App 目录、逐个 stat 一次 —— 一天 28800 次全量扫描，只为了一
+        //   份诊断日志。现在合并到下面的 30 秒心跳里（心跳本来就要跑），
+        //   少一个定时器、少 10 倍 I/O；日志最多晚 30 秒出现，对排查没有影响。
         TBRelaySafariLogs();
-        CFRunLoopTimerRef logTimer = CFRunLoopTimerCreateWithHandler(
-            kCFAllocatorDefault,
-            CFAbsoluteTimeGetCurrent() + 3.0,
-            3.0,
-            0, 0,
-            ^(CFRunLoopTimerRef t) {
-                TBRelaySafariLogs();
-            });
-        CFRunLoopAddTimer(CFRunLoopGetCurrent(), logTimer, kCFRunLoopDefaultMode);
 
         // 心跳：即使 Darwin 通知被系统丢掉，30 秒内也会重新对齐一次列表。
         CFRunLoopTimerRef timer = CFRunLoopTimerCreateWithHandler(

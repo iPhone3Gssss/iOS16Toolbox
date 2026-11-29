@@ -54,13 +54,11 @@ extern char **environ;
 #define kDisableAppLibrary  @"DisableAppLibrary"
 #define kHideHomeBar        @"HideHomeBar"
 #define kTransparentDock    @"TransparentDock"
-#define kFloatingDock       @"FloatingDockStyle"
 #define kRealWiFi           @"RealWiFiToggle"
 #define kRealBluetooth      @"RealBluetoothToggle"
 #define kDisableAutoFill    @"DisableSafariAutoFill"
 #define kHideUnknownPart    @"HideUnknownPart"
 // 1.0.8 新增
-#define kRecentCount        @"RecentAppCount"     // 浮动 Dock 最近使用图标数量（2 或 3）
 #define kAntiThermal        @"AntiThermalDim"     // 禁止发热降亮度 / 降温控
 
 // 行标识：didSelect 靠它认行，和界面文案完全解耦（改文案也不会点错行）
@@ -76,7 +74,7 @@ extern char **environ;
 // ★ 为什么要「直接写 plist 文件」而不是只用 CFPreferences
 //
 // 只写 CFPreferences 时，桌面的读取会被 cfprefsd 的进程内缓存挡住：
-// 设置里把「最近使用」改成 3，桌面日志里仍然打「目标 2 个」。
+// 设置里明明已经改了，桌面日志里读到的还是旧值。
 // 现在两边都以 plist 文件为准：
 //   · 写：CFPreferences 写一份（保持和别的插件、系统设置一致），
 //         再把同样的值合并进 plist（桌面直读这个文件）；
@@ -418,16 +416,11 @@ static BOOL TBReadBoolPref(NSString *key) {
 - (NSArray *)tb_buildSpecifiers;
 - (id)tb_getPref:(PSSpecifier *)specifier;
 - (void)tb_setPref:(id)value specifier:(PSSpecifier *)specifier;
-- (NSInteger)tb_intPref:(NSString *)key fallback:(NSInteger)fallback;
-- (void)tb_setIntPref:(NSInteger)value forKey:(NSString *)key;
-- (NSInteger)tb_recentCount;
-- (NSString *)tb_recentCountText;
 - (PSSpecifier *)tb_specifierAtIndexPath:(NSIndexPath *)indexPath;
 - (void)tb_reloadRows;
 - (void)tb_ensureContent;
 - (PSSpecifier *)tb_button:(NSString *)title action:(NSString *)actionName id:(NSString *)identifier;
 - (void)tb_alert:(NSString *)message;
-- (PSSpecifier *)tb_option:(NSString *)title value:(NSInteger)value selected:(BOOL)selected;
 - (void)tb_installRespringButton;
 - (UITableView *)tb_tableView;
 - (void)tbRefreshBattery:(id)sender;
@@ -580,32 +573,6 @@ static BOOL TBReadBoolPref(NSString *key) {
     } @catch (__unused NSException *e) {}
 }
 
-// 单选行（主页内联用）：行首 ✓ 表示当前值，点击后立刻写偏好并重画。
-// 不做二级菜单、不用 PSSegmentedCell —— 这两条路在 iOS 16 上都出现过
-// 「不可点 / 空白 / 点了没反应」，普通按钮行 + didSelect 是最稳的。
-- (PSSpecifier *)tb_option:(NSString *)title value:(NSInteger)value selected:(BOOL)selected {
-    PSSpecifier *specifier = nil;
-    @try {
-        NSString *name = selected ? [@"✓ " stringByAppendingString:title]
-                                  : [@"    " stringByAppendingString:title];
-        specifier = [PSSpecifier preferenceSpecifierNamed:name
-                                                   target:self
-                                                      set:NULL
-                                                      get:NULL
-                                                   detail:nil
-                                                     cell:TBCellButton
-                                                     edit:nil];
-        if (!specifier) return nil;
-        [specifier setTarget:self];
-        [specifier setProperty:@YES forKey:@"enabled"];
-        // 值挂在行上，点击统一在 didSelectRowAtIndexPath 里取（不依赖 action 派发）。
-        [specifier setProperty:@(value) forKey:@"tbvalue"];
-    } @catch (__unused NSException *e) {
-        specifier = nil;
-    }
-    return specifier;
-}
-
 - (PSSpecifier *)tb_button:(NSString *)title action:(NSString *)actionName id:(NSString *)identifier {
     @try {
         PSSpecifier *specifier = [PSSpecifier preferenceSpecifierNamed:title
@@ -647,45 +614,6 @@ static void TBAppend(NSMutableArray *array, id object) {
     } @catch (__unused NSException *e) {}
 }
 
-#pragma mark 整数偏好（浮动 Dock 的「最近使用」数量）
-
-- (NSInteger)tb_intPref:(NSString *)key fallback:(NSInteger)fallback {
-    NSInteger result = fallback;
-    if (key.length == 0) return result;
-    @try {
-        id obj = TBReadPrefFileValue(key);
-        if (!obj) {
-            CFPreferencesAppSynchronize((__bridge CFStringRef)TB_DOMAIN);
-            obj = (__bridge_transfer id)CFPreferencesCopyAppValue((__bridge CFStringRef)key,
-                                                                  (__bridge CFStringRef)TB_DOMAIN);
-        }
-        if ([obj isKindOfClass:[NSNumber class]]) result = [(NSNumber *)obj integerValue];
-        else if ([obj isKindOfClass:[NSString class]]) result = [(NSString *)obj integerValue];
-    } @catch (__unused NSException *e) {
-        result = fallback;
-    }
-    return result;
-}
-
-- (void)tb_setIntPref:(NSInteger)value forKey:(NSString *)key {
-    if (key.length == 0) return;
-    TBWritePrefValue(key, @(value));
-}
-
-// 允许 0（关闭）/ 1 / 2 / 3。
-- (NSInteger)tb_recentCount {
-    NSInteger value = [self tb_intPref:kRecentCount fallback:3];
-    if (value < 0) value = 0;
-    if (value > 3) value = 3;
-    return value;
-}
-
-- (NSString *)tb_recentCountText {
-    NSInteger value = [self tb_recentCount];
-    if (value == 0) return @"关闭";
-    return [NSString stringWithFormat:@"%ld 个", (long)value];
-}
-
 #pragma mark 行定位 / 点击派发
 
 // 不调用私有的 -cellType（不同版本返回类型宽度不一致，按 long long 读会读进垃圾）：
@@ -704,10 +632,9 @@ static void TBAppend(NSMutableArray *array, id object) {
 
         BOOL isGroup = NO;
         @try {
-            // 分组行：没有 key（开关）、没有 id（按钮）、也没有 tbvalue（单选行）。
+            // 分组行：既没有 key（开关）也没有 id（按钮）。
             isGroup = ([specifier propertyForKey:@"key"] == nil &&
-                       [specifier propertyForKey:@"id"] == nil &&
-                       [specifier propertyForKey:@"tbvalue"] == nil);
+                       [specifier propertyForKey:@"id"] == nil);
         } @catch (__unused NSException *e) {
             isGroup = NO;
         }
@@ -728,17 +655,6 @@ static void TBAppend(NSMutableArray *array, id object) {
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     PSSpecifier *selected = [self tb_specifierAtIndexPath:indexPath];
-
-    // ① 单选行（最近使用 0 / 2 / 3）：写值 → 重画本页。
-    @try {
-        id raw = selected ? [selected propertyForKey:@"tbvalue"] : nil;
-        if ([raw isKindOfClass:[NSNumber class]]) {
-            [tableView deselectRowAtIndexPath:indexPath animated:YES];
-            [self tb_setIntPref:[(NSNumber *)raw integerValue] forKey:kRecentCount];
-            [self tb_applyBuiltSpecifiers];
-            return;
-        }
-    } @catch (__unused NSException *e) {}
 
     NSString *identifier = nil;
     @try {
@@ -831,34 +747,14 @@ static void TBAppend(NSMutableArray *array, id object) {
     TBAppend(list, [self tb_group:@"iOS16 工具箱" footer:headerFooter]);
 
     // ---------- 桌面 ----------
+    // ★ 1.4.0：移除「iPad 风格浮动 Dock」与「最近使用图标」两个功能。
+    //   1.2.0~1.3.0 反复修不好「横屏回桌面时最近使用图标错位一下」，
+    //   用户决定放弃；桌面恢复系统原生 Dock，这里也不再提供对应开关。
     TBAppend(list, [self tb_group:@"桌面"
-                           footer:@"透明 Dock 与浮动 Dock 需要在桌面确认效果。"
-                                  @"浮动 Dock 为「类 iPad」布局，若与其它桌面插件冲突，"
-                                  @"关掉开关再重启桌面即可恢复。\n"
-                                  @"「最近使用」的数量在下面一组里直接选，改完回桌面就会按新数量重建。"]);
+                           footer:@"透明 Dock 拨动开关后回到桌面即可看到效果，不需要注销。"]);
     TBAppend(list, [self tb_switch:@"禁用 App 资源库" key:kDisableAppLibrary]);
     TBAppend(list, [self tb_switch:@"隐藏底部手势横条" key:kHideHomeBar]);
     TBAppend(list, [self tb_switch:@"透明 Dock" key:kTransparentDock]);
-    TBAppend(list, [self tb_switch:@"iPad 风格浮动 Dock（需注销）" key:kFloatingDock]);
-
-    // ---------- 浮动 Dock 最近使用（主页内联三选一，不再进二级菜单） ----------
-    NSInteger recent = [self tb_recentCount];
-    NSString *recentState = nil;
-    switch (recent) {
-        case 0:  recentState = @"当前：关闭";  break;
-        case 1:  recentState = @"当前：显示 1 个"; break;
-        case 2:  recentState = @"当前：显示 2 个"; break;
-        default: recentState = @"当前：显示 3 个"; break;
-    }
-    TBAppend(list, [self tb_group:@"浮动 Dock 最近使用"
-                           footer:[NSString stringWithFormat:
-                                   @"iPad 风格 Dock 右侧会显示最近用过的 App，iPhone 上系统默认关掉了。"
-                                   @"这里直接选显示几个，点一下立即写入，回到桌面就按新数量重建。\n"
-                                   @"%@。只对浮动 Dock 生效，普通 Dock 不显示最近使用。", recentState]]);
-    TBAppend(list, [self tb_option:@"关闭（不显示最近使用）" value:0 selected:(recent == 0)]);
-    TBAppend(list, [self tb_option:@"显示 1 个图标" value:1 selected:(recent == 1)]);
-    TBAppend(list, [self tb_option:@"显示 2 个图标" value:2 selected:(recent == 2)]);
-    TBAppend(list, [self tb_option:@"显示 3 个图标" value:3 selected:(recent == 3)]);
 
     // ---------- 控制中心 ----------
     TBAppend(list, [self tb_group:@"控制中心"
@@ -917,8 +813,7 @@ static void TBAppend(NSMutableArray *array, id object) {
     // ---------- 维护 ----------
     TBAppend(list, [self tb_group:@"维护"
                            footer:@"「注销桌面」只重启 SpringBoard，不会丢失数据，"
-                                  @"也不需要重新越狱。改了「禁用 App 资源库」或"
-                                  @"「浮动 Dock」后用它生效。"]);
+                                  @"也不需要重新越狱。改了「禁用 App 资源库」后用它生效。"]);
     TBAppend(list, [self tb_button:@"注销桌面" action:@"tbRespring:" id:TBRowRespring]);
 
     // ---------- 诊断 ----------

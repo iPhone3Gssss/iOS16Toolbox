@@ -29,7 +29,6 @@
 #define TB_STATE_VALID          (1ULL << 63)
 
 #define TB_STATE_BIT_AUTOFILL    0
-#define TB_STATE_BIT_FLOATING    1
 #define TB_STATE_BIT_TRANSPARENT 2
 #define TB_STATE_BIT_HOMEBAR     3
 #define TB_STATE_BIT_APPLIB      4
@@ -38,13 +37,8 @@
 #define TB_STATE_BIT_WIFI        7
 #define TB_STATE_BIT_BT          8
 
-// 浮动 Dock 最近使用数量：4 位（0 = 关闭，1/2/3 = 个数）
-#define TB_STATE_RECENT_SHIFT    12
-#define TB_STATE_RECENT_MASK     0xFULL
-
 // 偏好键名（与 Toolbox.h 的 kXxx 宏必须一致）
 #define TB_STATE_KEY_AUTOFILL    "DisableSafariAutoFill"
-#define TB_STATE_KEY_FLOATING    "FloatingDockStyle"
 #define TB_STATE_KEY_TRANSPARENT "TransparentDock"
 #define TB_STATE_KEY_HOMEBAR     "HideHomeBar"
 #define TB_STATE_KEY_APPLIB      "DisableAppLibrary"
@@ -52,10 +46,13 @@
 #define TB_STATE_KEY_THERMAL     "AntiThermalDim"
 #define TB_STATE_KEY_WIFI        "RealWiFiToggle"
 #define TB_STATE_KEY_BT          "RealBluetoothToggle"
-#define TB_STATE_KEY_RECENT      "RecentAppCount"
 
 // 布尔键 → 位。用一张共性表，发布方和读取方都按它走，
 // 不会出现「一边按 A 打包、另一边按 B 解包」的错位。
+//
+// ★ 1.4.0：删掉了 FloatingDockStyle（bit 1）与 RecentAppCount（bit 12~15）两项。
+//   浮动 Dock 与最近使用功能移除后没有读者也没有写者；位号保留空缺，
+//   不影响其它位，也不必让两侧同时改编号。
 typedef struct {
     const char *key;
     int         bit;
@@ -63,7 +60,6 @@ typedef struct {
 
 static const TBStateBit kTBStateBoolBits[] = {
     { TB_STATE_KEY_AUTOFILL,    TB_STATE_BIT_AUTOFILL    },
-    { TB_STATE_KEY_FLOATING,    TB_STATE_BIT_FLOATING    },
     { TB_STATE_KEY_TRANSPARENT, TB_STATE_BIT_TRANSPARENT },
     { TB_STATE_KEY_HOMEBAR,     TB_STATE_BIT_HOMEBAR     },
     { TB_STATE_KEY_APPLIB,      TB_STATE_BIT_APPLIB      },

@@ -21,7 +21,7 @@
 // 不带 CFBundleShortVersionString，读不到就退到 1.1.0 —— 之前诊断页显示
 // 「插件版本 1.1.0」就是这么来的。改成一个唯一的编译期常量，主程序 / 设置页
 // / 诊断页都读它，不会再对不上。
-#define TB_VERSION_STRING @"1.3.0"
+#define TB_VERSION_STRING @"1.4.0"
 
 // 设置页要主动发出的两条 Darwin 通知（与 Toolbox.m 里的私有常量同一个名字）
 #define TB_NOTIFY_PROBE           @"com.zengyong.ios16toolbox/probe"
@@ -31,14 +31,14 @@
 #define kDisableAppLibrary  @"DisableAppLibrary"
 #define kHideHomeBar        @"HideHomeBar"
 #define kTransparentDock    @"TransparentDock"
-#define kFloatingDock       @"FloatingDockStyle"
 #define kRealWiFi           @"RealWiFiToggle"
 #define kRealBluetooth      @"RealBluetoothToggle"
 #define kDisableAutoFill    @"DisableSafariAutoFill"
 #define kHideUnknownPart    @"HideUnknownPart"
 // 1.0.8 新增
-#define kRecentCount        @"RecentAppCount"     // 浮动 Dock 最近使用图标数量（0=关闭 1/2/3=个数）
 #define kAntiThermal        @"AntiThermalDim"     // 禁止发热降亮度 / 抑制温控
+// ★ 1.4.0：kFloatingDock / kRecentCount 已删除（浮动 Dock 与最近使用图标功能移除）。
+//   偏好 plist 里可能还留着旧值，但已经没有任何代码读它们，也不会影响系统。
 
 // ---- 偏好读取 ----
 FOUNDATION_EXPORT BOOL TBool(NSString *key);
@@ -47,11 +47,6 @@ FOUNDATION_EXPORT NSInteger TBInteger(NSString *key, NSInteger fallback);
 FOUNDATION_EXPORT void TBPreferencesInvalidate(void);
 FOUNDATION_EXPORT void TBStartObservingPreferences(void);
 
-// ---- 1.2.6 新增：开关判定 resolver ----
-// Dock 的实时 getter 内部要判「功能开着吗」。装了这个之后，判定改走
-// Hooks.m 里带 0.6 秒快照的版本，避免过渡动画期间开关值抖动。
-// 不装（或传 NULL）就退回普通的 TBool()。
-FOUNDATION_EXPORT void TBSetPrefGateResolver(BOOL (*resolver)(NSString *key));
 // 最近一次成功读取偏好走的通道：
 //   0=没读到 1=CFPreferences 2=任意用户 3=直读 plist
 //   4=跨沙盒通知通道（Safari 正常走这条） 5=沙盒兜底默认值
@@ -74,29 +69,12 @@ FOUNDATION_EXPORT BOOL TBIsSafari(void);
 // 只处理「无参 + 返回布尔」的 getter：存在性、参数个数、返回类型全部校验，
 // 不符合就直接放弃并返回 NO。
 FOUNDATION_EXPORT BOOL TBHookBOOLGetterEx(Class cls, const char *selName, BOOL asClassMethod, NSString *pref);
-// 开关打开时强制返回指定布尔值（不是返回 NO）：用于「必须为真」的能力，
-// 例如 SBFloatingDockDefaults.recentsEnabled 必须是 YES 才会显示最近使用。
+// 开关打开时强制返回指定布尔值（不是返回 NO）。
+// 用于「必须返回某个固定值」的 getter，例如地址栏的 _allowsReflectedTopHit。
 FOUNDATION_EXPORT BOOL TBHookBoolGetterForced(Class cls, const char *selName, BOOL asClassMethod, BOOL forced, NSString *pref);
-// 整数 getter：开关打开时强制返回 forced。用于温控等级（thermalLevel → 0）
-// 与浮动 Dock 最近使用数量（recentsCount → 2/3）。
+// 整数 getter：开关打开时强制返回 forced。用于温控等级（thermalLevel → 0）。
 FOUNDATION_EXPORT BOOL TBHookIntegerGetterForced(Class cls, const char *selName, BOOL asClassMethod, NSInteger forced, NSString *pref);
 
-// 整数 getter：开关打开时返回「每次调用实时计算」的值。
-// 用于浮动 Dock 最近使用数量：2 / 3 之间切换后，桌面下一次重建图标时
-// 就会按新数量走，不需要把安装那一刻的数字固化下来。
-// provider 为 NULL 时返回 0。
-FOUNDATION_EXPORT BOOL TBHookIntegerGetterLive(Class cls, const char *selName,
-                                               BOOL asClassMethod,
-                                               NSInteger (*provider)(void),
-                                               NSString *pref);
-
-// 布尔 getter 的「实时」版本：开关打开时返回 provider() 的当前值。
-// 用于 recentsEnabled —— 选「关闭」时必须真的返回 NO，
-// 所以不能用「装的那一刻算好」的 Forced 版本。
-FOUNDATION_EXPORT BOOL TBHookBoolGetterLive(Class cls, const char *selName,
-                                            BOOL asClassMethod,
-                                            BOOL (*provider)(void),
-                                            NSString *pref);
 
 // ---- 功能实现 ----
 FOUNDATION_EXPORT void TBHandleConnectivityTap(id button, id fallbackTitle);

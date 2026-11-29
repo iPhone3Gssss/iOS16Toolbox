@@ -106,21 +106,15 @@ static void tb_homeGrabberLayout(id self, SEL _cmd) {
 
 // ---- 透明 Dock：只在「挂载到窗口」时应用，绝不挂在排版回调里 ----
 //
-// ★ 1.3.0：整段重写，不再 hook SBDockView 的 -layoutSubviews。
+// ★ 1.4.0：只剩这一条路径 —— 普通 Dock（SBDockView）挂载到窗口时应用一次，
+//   用户拨开关时由 TBRefreshSpringBoardVisuals 再走一遍。
 //
-//   1.2.5 ~ 1.2.15 一直挂着它：先是「尺寸变了就补一次无动画布局」（1.2.5），
-//   然后是「在布局回调里同步改 backgroundView.hidden」（1.2.12~1.2.14），
-//   最后是「延后一拍再改」（1.2.15）。八轮真机日志证明这条路既没解决错位，
-//   还让「同一次过渡里跑两遍布局」永远有可能发生 —— 只要我们在系统的排版
-//   回调里改任何视图状态，就是在给过渡动画插一次额外的失效。
+//   1.2.5 ~ 1.2.15 曾长期 hook -layoutSubviews，在系统排版回调里同步改
+//   backgroundView.hidden。八轮真机日志证明：只要我们在这个回调里改任何
+//   视图状态，就会让那次布局失效、系统再跑一遍 —— 这正是「同一次过渡里
+//   摆两遍图标」的可能来源。所以这条 hook 已彻底删除，且不再加回来。
 //
-//   对照实现 FloatingDockXVI 隐藏 Dock 背景的方式完全不同：
-//     %hook SBFloatingDockPlatterView
-//     - (void)setBackgroundView:(id)v { %orig; if (hideDockBG) self.backgroundView.hidden = YES; }
-//   也就是「换背景的那一刻顺手把它藏掉」，从头到尾不碰 SBDockView 的布局。
-//   1.3.0 照搬这个做法（见下面「浮动 Dock：开启与透明背景」一节）。
-//
-//   保留 -didMoveToWindow：它只在视图挂载到窗口时调用一次（不是排版热路径），
+//   -didMoveToWindow 只在视图挂载到窗口时调用一次（不是排版热路径），
 //   作用是把「用户关掉透明 Dock」后该还原的背景 / 高亮还原回来。
 static void (*tb_orig_dockDidMoveToWindow)(id, SEL);
 static void tb_dockDidMoveToWindow(id self, SEL _cmd) {
@@ -130,97 +124,19 @@ static void tb_dockDidMoveToWindow(id self, SEL _cmd) {
     } @catch (__unused NSException *e) {}
 }
 
-#pragma mark - 浮动 Dock：开启与透明背景（照搬 FloatingDockXVI）
-
-// ★ 1.3.0：这一段整体替换成对照实现 FloatingDockXVI 的写法。
+// ★ 1.4.0：**「iPad 风格浮动 Dock」与「最近使用图标」整个功能已移除。**
 //
-//   删掉的三条（1.2.0~1.2.15 一直挂着，真机日志证明它们没有任何作用）：
-//     · SBRootFolder           -supportsDock   → YES
-//       日志：『SBRootFolder -supportsDock 未接管（方法不存在）』
-//     · SBRootFolderWithDock   -supportsDock   → YES
-//       日志：『SBRootFolderWithDock 不存在（跳过）』
-//     · SBFloatingDockIconListView +maxIcons    → 8
-//       日志：『+maxIcons 未接管（方法不存在）』
-//     · SBFloatingDockView -maximumInterIconSpacing
-//       日志：『Dock 图标间距：系统原值 17.00（1.2.12 起不再改写）』
-//       —— 早就只是原样返回，hook 本身是纯负担。
+//   1.2.0 ~ 1.3.0 一共十一版都在修「横屏回桌面时最近使用图标错位一下」，
+//   把系统排版链、模型容量、视图槽位、集合、动画、间距、几何全部试过一遍，
+//   结论是这条路在 iOS 16.6.1 上没有可控的收敛点。用户决定放弃该功能。
 //
-//   FloatingDockXVI 开启浮动 Dock 只用了一条：
-//     %hook SBFloatingDockController
-//     + (BOOL)isFloatingDockSupported { return YES; }
-//   下面就是它。
-
-static BOOL (*tb_orig_floatingDockSupported)(id, SEL);
-static BOOL tb_floatingDockSupported(id self, SEL _cmd) {
-    return YES;
-}
-
-// 透明 Dock —— 照搬 FloatingDockXVI 的 SBFloatingDockPlatterView 方案。
+//   所以这里不再有：SBFloatingDockController / SBFloatingDockPlatterView /
+//   SBFloatingDockDefaults(recentsEnabled) / SBFloatingDockSuggestionsModel /
+//   SBFloatingDockSuggestionsViewController 的任何 hook，也没有数量快照、
+//   ivar 写入、几何采样。浮动 Dock 关掉后桌面恢复到系统原生布局。
 //
-// 为什么这条比我们原来的做法好：Dock 的背景是 platter **自己**持有的子视图，
-// 系统每次换背景都会走 -setBackgroundView:。在这一刻把它藏掉，之后不论排版
-// 怎么跑，背景都不会再冒出来；而我们原来是在排版回调里去「找背景、改 hidden」，
-// 每跑一次布局就改一次视图状态。
-//
-// 只在开关打开时藏。关闭时把「我们自己藏过的那一份」还原回来 ——
-// 只动我们动过的那一个对象，绝不去碰系统自己的显示状态。
-// 存在 platter 的关联对象上，和 TBDockApplyStyle（SBDockView 那一层）互不干扰。
-static const void *kTBDockPlatterHiddenKey = &kTBDockPlatterHiddenKey;
-
-static void TBDockRestorePlatterBackground(id platter) {
-    id prev = objc_getAssociatedObject(platter, kTBDockPlatterHiddenKey);
-    if (![prev isKindOfClass:[UIView class]]) return;
-    @try {
-        ((UIView *)prev).hidden = NO;
-        ((UIView *)prev).alpha = 1.0;
-    } @catch (__unused NSException *e) {}
-    objc_setAssociatedObject(platter, kTBDockPlatterHiddenKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-}
-
-// 按当前开关，把「这一个 platter 的背景」藏掉或还原。
-//
-// 两个调用点：
-//   ① -setBackgroundView: 之后（系统换背景的那一刻）；
-//   ② 用户拨动「透明 Dock」开关之后（TBRefreshSpringBoardVisuals 走一遍）。
-// ②是必须的：关掉开关时系统不会再调 setBackgroundView:，
-// 不主动还原的话背景会一直是我们藏掉的状态。
-static void TBDockApplyPlatterBackground(id platter) {
-    if (!platter) return;
-    @try {
-        if (!TBool(kTransparentDock)) {
-            TBDockRestorePlatterBackground(platter);
-            return;
-        }
-        id bg = nil;
-        SEL sel = NSSelectorFromString(@"backgroundView");
-        if ([(id)platter respondsToSelector:sel]) {
-            bg = ((id (*)(id, SEL))objc_msgSend)(platter, sel);
-        }
-        if (![bg isKindOfClass:[UIView class]]) return;
-
-        ((UIView *)bg).hidden = YES;
-        ((UIView *)bg).alpha = 0.0;
-        objc_setAssociatedObject(platter, kTBDockPlatterHiddenKey, bg, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    } @catch (__unused NSException *e) {}
-}
-
-static void (*tb_orig_platterSetBackgroundView)(id, SEL, id);
-static void tb_platterSetBackgroundView(id self, SEL _cmd, id backgroundView) {
-    if (tb_orig_platterSetBackgroundView) tb_orig_platterSetBackgroundView(self, _cmd, backgroundView);
-    // 原实现之后背景已经挂在 self.backgroundView 上了，直接按开关处理；
-    // 若 backgroundView getter 一时读不到，再拿传进来的参数兜底。
-    @try {
-        TBDockApplyPlatterBackground(self);
-        if (TBool(kTransparentDock) &&
-            ![objc_getAssociatedObject(self, kTBDockPlatterHiddenKey) isKindOfClass:[UIView class]] &&
-            [backgroundView isKindOfClass:[UIView class]]) {
-            ((UIView *)backgroundView).hidden = YES;
-            ((UIView *)backgroundView).alpha = 0.0;
-            objc_setAssociatedObject(self, kTBDockPlatterHiddenKey, backgroundView,
-                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        }
-    } @catch (__unused NSException *e) {}
-}
+//   仍然保留的是「透明 Dock」——它只作用于普通 Dock（SBDockView），
+//   见下面一段与 TBDockApplyStyle。
 
 #pragma mark - 控制中心
 
@@ -757,7 +673,13 @@ static NSArray *tb_specifiers(id self, SEL _cmd) {
 // 设置页里拨动开关会发出 Darwin 通知（PSSwitchCell 的 PostNotification）。
 // 收到后把当前可见的 Dock / 手势横条重新刷一遍，「透明 Dock」「隐藏手势横条」
 // 就不用注销了 —— 这是用户最直观感受到「开关生效了」的地方。
-// 资源库和浮动 Dock 属于布局级改动，仍然需要注销，Root.plist 里已标注。
+// 资源库属于布局级改动，仍然需要注销，设置页里已标注。
+//
+// ★ 1.4.0：这里加了一道「值真的变了才重画」的门槛。
+//   以前任何一个开关（Safari / 电池 / 温控 / 断网…）变化都会把整个
+//   SpringBoard 视图树递归走一遍 —— 几千个视图、每个都问一次 isKindOfClass。
+//   那些开关跟桌面视图毫无关系，这一遍纯属浪费，现在只在
+//   「透明 Dock」「隐藏手势横条」这两个值发生变化时才走。
 
 static void TBCollectViews(UIView *root,
                            Class dockClass,
@@ -772,18 +694,25 @@ static void TBCollectViews(UIView *root,
     }
 }
 
-// 定义在下面「浮动 Dock：开启与透明背景」一节。
-// 透明 Dock 现在是 platter 层的事（照搬 FloatingDockXVI），
-// 而 platter 不在 SBDockView 的子树里 —— 浮动 Dock 走自己那个窗口。
-// 所以开关变更后要单独把它走一遍，否则「关掉透明 Dock」看不到变化。
-static void TBDockApplyPlatterBackground(id platter);
+// -1 = 还没记录过。第一次收到通知时两个值都算「变了」，正好把当前设置应用一遍。
+static int gTBLastTransparent = -1;
+static int gTBLastHideBar = -1;
 
-static void TBApplyPlatterStyleIn(UIView *root, Class platterClass) {
-    if (!root || !platterClass) return;
-    if ([root isKindOfClass:platterClass]) TBDockApplyPlatterBackground(root);
-    for (UIView *sub in root.subviews) {
-        TBApplyPlatterStyleIn(sub, platterClass);
-    }
+static BOOL TBDockVisualsNeedRefresh(void) {
+    BOOL transparentOn = TBool(kTransparentDock);
+    BOOL hideBarOn = TBool(kHideHomeBar);
+
+    // 读不到偏好时（通道 0）TBool 一律返回 NO —— 那个 NO 不能当成「用户关掉了」，
+    // 否则「设置刚写完、plist 还没落地」的那一瞬间会被判成「没变化」，
+    // 开关就白拨了。这种情况照旧全走一遍，宁可多刷一次。
+    if (TBPreferencesChannel() == 0) return YES;
+
+    int transparent = transparentOn ? 1 : 0;
+    int hideBar = hideBarOn ? 1 : 0;
+    BOOL changed = (transparent != gTBLastTransparent) || (hideBar != gTBLastHideBar);
+    gTBLastTransparent = transparent;
+    gTBLastHideBar = hideBar;
+    return changed;
 }
 
 static void TBRefreshSpringBoardVisuals(void) {
@@ -827,14 +756,6 @@ static void TBRefreshSpringBoardVisuals(void) {
 
         for (UIView *dock in docks) TBDockApplyStyle(dock);
 
-        // 浮动 Dock 的 platter 层（透明 Dock 的主体）。
-        {
-            Class platterClass = objc_getClass("SBFloatingDockPlatterView");
-            if (platterClass) {
-                for (UIView *root in roots) TBApplyPlatterStyleIn(root, platterClass);
-            }
-        }
-
         BOOL hide = TBool(kHideHomeBar);
         for (UIView *grabber in grabbers) {
             if (hide) {
@@ -851,17 +772,13 @@ static void TBRefreshSpringBoardVisuals(void) {
     } @catch (__unused NSException *e) {}
 }
 
-// 定义在下面「浮动 Dock：最近使用图标」一节。这里要清掉 0.6 秒值快照，
-// 保证用户一改设置，下一次读就是新值。
-static void TBDockSnapshotInvalidate(void);
-
 static void TBSpringBoardPreferencesChanged(CFNotificationCenterRef center,
                                             void *observer,
                                             CFStringRef name,
                                             const void *object,
                                             CFDictionaryRef userInfo) {
     TBPreferencesInvalidate();
-    TBDockSnapshotInvalidate();
+    if (!TBDockVisualsNeedRefresh()) return;      // 与桌面视图无关的开关：一次遍历都不做
     dispatch_async(dispatch_get_main_queue(), ^{
         TBRefreshSpringBoardVisuals();
     });
@@ -882,876 +799,17 @@ static void TBStartVisualRefreshObserver(void) {
     } @catch (__unused NSException *e) {}
 }
 
-#pragma mark - 浮动 Dock：最近使用图标
-
-// iPad 的 Dock 右侧会显示「最近使用」，iPhone 上系统把这项关掉了。
-// 打开它需要三件事，缺一件就会出现「看着像生效、其实只是默认值」的情况：
+// ★ 1.4.0：原「浮动 Dock 最近使用图标」整段（约 870 行）已删除。
 //
-//   ① SBFloatingDockDefaults.recentsEnabled = YES
-//      —— 系统根本不建这个列表时，后面的数量都没意义；
-//   ② SBFloatingDockSuggestionsModel.maxSuggestions = 2 或 3
-//      ★ 这才是「显示几个」的真正开关。
-//        1.1.1 之前只钩了「名字里带 recent 的 getter」，而这个名字里
-//        没有 recent —— 于是「选 2 永远不生效，选 3 看着生效」，
-//        其实 3 只是 iPad 的默认值，不是我们改出来的；
-//   ③ 容量要和数量一致 —— 1.2.8 起改成「创建时就注入」（见文件后面那段），
-//      不再靠运行时裁剪集合。以前那套裁剪在真机日志里一次都没生效过，
-//      却会在横竖屏切换时给布局塞不同身份的集合对象。
+//   删掉的内容：开关与数量的 0.6 秒快照、TBDockSnapshotInvalidate、
+//   _maxSuggestions / _recentsEnabled / _numberOfRecents 的读写、
+//   ivar 清单打印、几何自检（TBGeo*，会遍历整棵视图树并逐条落盘）、
+//   建议模型 / 建议视图的 init hook、maxSuggestions getter、排除 Handoff、
+//   TBDockApplyNow 以及开关变更的三次复核定时器。
 //
-// ①②仍然每次实时读偏好，所以 2 / 3 之间切换不需要重装。
-
-// ---- 1.2.6：一次算出「总开关 + 数量」，0.6 秒内复用同一份快照 ----
-//
-// 这两个值总是一起用（开关决定要不要接管、数量决定接管成几个），但各自
-// 都要读一次偏好；而 Dock 在「旋转 / 回桌面」那一下会把它们连续调用几十次
-// （真机日志里 100ms 内出现 11 行 Dock 出现）。
-//
-// 只要其中一次读到的值和相邻两次不一致（读失败、落盘窗口、cfprefsd 忙），
-// 系统就会在动画中间看到「先关掉、再打开」或者「1 个 → 3 个 → 1 个」，
-// 于是按新数量重铺一遍图标 —— 这就是错位和闪烁的来源。
-//
-// 所以：0.6 秒内的连续调用复用同一份快照，保证一次过渡动画期间值恒定。
-// 用户真的改设置时，通知回调会调用 TBDockSnapshotInvalidate() 立刻作废，
-// 不会出现「改了不生效」。
-static BOOL      gTBDockSnapValid = NO;
-static BOOL      gTBDockSnapGate = NO;
-static NSInteger gTBDockSnapCount = 3;
-static CFAbsoluteTime gTBDockSnapAt = 0;
-static int       gTBDockSnapLoggedGate = -1;
-static NSInteger gTBDockSnapLoggedCount = -1;
-static const double kTBDockSnapTTL = 0.6;
-
-// ★ 1.2.8：初始化时定下的「容量」。
-//   系统的建议模型和它的视图控制器都是「创建时把容量当参数传进去」的，
-//   之后布局就按这个数字排槽位。只要我们在这个时刻注入用户选的数量，
-//   并且之后所有 getter 都返回同一个数字，容量在整个生命周期里就是常量。
-//   -1 表示「还没定」，此时回落到实时读取。
-static NSInteger gTBDockPinnedCount = -1;
-
-static void TBDockSnapshotInvalidate(void) {
-    gTBDockSnapValid = NO;
-    gTBDockSnapAt = 0;
-    gTBDockPinnedCount = -1;   // 用户改了设置：下一次重建重新定容量
-}
-
-// 读一次偏好算出 gate + count。读失败的那一半沿用上一次成功的值
-// （读不到 ≠ 用户关掉了）。
-static void TBDockSnapshotRefresh(void) {
-    static BOOL gateLast = NO, gateSeen = NO;
-    static NSInteger countLast = -1;
-
-    BOOL gate = NO;
-    if (TBool(kFloatingDock)) {
-        gate = YES;
-        gateSeen = YES;
-    } else if (TBPreferencesChannel() != 0) {
-        gate = NO;                 // 读到了，就是「关」
-        gateSeen = YES;
-    } else {
-        gate = gateSeen ? gateLast : NO;   // 读不到：沿用上次
-    }
-    gateLast = gate;
-    int gateChannel = TBPreferencesChannel();
-
-    NSInteger n = TBInteger(kRecentCount, -1);
-    NSInteger count;
-    if (n < 0) {
-        count = (countLast >= 0) ? countLast : 3;
-    } else {
-        if (n > 3) n = 3;
-        countLast = n;
-        count = n;
-    }
-
-    gTBDockSnapGate = gate;
-    gTBDockSnapCount = count;
-    gTBDockSnapAt = CFAbsoluteTimeGetCurrent();
-    gTBDockSnapValid = YES;
-
-    // ★ 1.2.8：只有「确实读到了新值、而且和钉住的容量不同」才跟着改。
-    //   读失败（n < 0）时 count 是上次的值，不能拿来覆盖容量 ——
-    //   否则一次读失败就会把 1 个变成 3 个，正是要防的那种跳变。
-    //   用户真的在设置里改数字时，这里会自动跟上（即使通知没送到）。
-    if (n >= 0 && gTBDockPinnedCount >= 0 && count != gTBDockPinnedCount) {
-        gTBDockPinnedCount = count;
-    }
-
-    // 只有「值真的变了」才写一行：这一行就是判断「旋转时值有没有跳」的证据。
-    int loggedGate = gate ? 1 : 0;
-    if (gTBDockSnapLoggedGate != loggedGate || gTBDockSnapLoggedCount != count) {
-        gTBDockSnapLoggedGate = loggedGate;
-        gTBDockSnapLoggedCount = count;
-        TBLog(@"dock", @"值：浮动 Dock=%@ · 最近使用=%ld 个（通道 %d）",
-              gate ? @"开" : @"关", (long)count, gateChannel);
-    }
-}
-
-// 读「要显示几个」。
-//   0 = 关闭（不显示最近使用，recentsEnabled 也跟着返回 NO）
-//   1 / 2 / 3 = 显示几个
-static NSInteger TBRecentCountNow(void) {
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (!gTBDockSnapValid || now - gTBDockSnapAt >= kTBDockSnapTTL) {
-        TBDockSnapshotRefresh();
-    }
-    return gTBDockSnapCount;
-}
-
-static NSInteger TBRecentCountProvider(void) {
-    // 容量一旦在初始化时定下来，就一直返回它：布局看到的是一个常量，
-    // 不会在过渡动画中途因为一次读偏好失败而变脸。
-    if (gTBDockPinnedCount >= 0) return gTBDockPinnedCount;
-    return TBRecentCountNow();
-}
-
-// 浮动 Dock 总开关。同样走快照，读不到就沿用上一次。
-static BOOL TBFloatingDockGateOn(void) {
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (!gTBDockSnapValid || now - gTBDockSnapAt >= kTBDockSnapTTL) {
-        TBDockSnapshotRefresh();
-    }
-    return gTBDockSnapGate;
-}
-
-// recentsEnabled 用：数量为 0 时必须真的说不。
-// 1.2.8：跟 getter 用同一个来源（pinned 优先），避免「开关说开、数量说 0」。
-static BOOL TBRecentEnabledProvider(void) {
-    return TBRecentCountProvider() > 0;
-}
-
-// ---- 1.2.12：recentsEnabled 的 setter 也接管 ----
-//
-// 老问题：我们只改了 getter，对象里**真正存下来的** `_recentsEnabled` 还是
-// 系统写进去的那个值。于是「读 getter 的代码」看到 YES，「直接读 ivar 的代码」
-// 看到 NO —— 同一个开关两个答案，排版自然对不上。
-// 对照实现 FloatingDockXVI 是 getter + setter 一起接管，把存下来的值也钉住。
-//
-// 这个 hook 只做一件事：把「要写进去的布尔」换成当前设置对应的值。
-// 签名最简单（id, SEL, BOOL），不碰布局、不碰控件。
-static void (*tb_orig_setRecentsEnabled)(id, SEL, BOOL);
-static void tb_setRecentsEnabled(id self, SEL _cmd, BOOL value) {
-    if (TBFloatingDockGateOn()) {
-        value = (TBRecentCountProvider() > 0);
-    }
-    if (tb_orig_setRecentsEnabled) tb_orig_setRecentsEnabled(self, _cmd, value);
-}
-
-// 交给 Toolbox.m 里的实时 getter 用：让它们的开关判定也走同一份快照。
-// 不接管这个的话，getter 内部还是直接 TBool()，快照就白做了。
-static BOOL TBDockGateResolver(NSString *key) {
-    if (key.length && [key isEqualToString:kFloatingDock]) return TBFloatingDockGateOn();
-    return TBool(key);
-}
-
-
-
-// ★ 1.3.0：删掉了 1.2.8~1.2.15 那套「按名字扫 recent getter」的安装器
-//   （TBHookRecentGetters + 白名单 + 全部类名扫描）。
-//
-//   对照实现 FloatingDockXVI 只认一个名字 —— -maxSuggestions，而且是对着
-//   SBFloatingDockSuggestionsModel 这一个类显式装。名字白名单看着更「通用」，
-//   实际是把作用面放到了十几个未知方法上：这正是 1.2.9 那次安全模式的地基，
-//   也是「错位」这条线上唯一无法证明无害的东西。现在只留显式那一个。
-//
-// 下面这个「写 ivar」的动作只留给一条路径：**用户主动改设置**的那一刻
-// （TBDockApplyNow）。那时 Dock 已经在屏上、模型早就建好了，只有把内存里的
-// 容量改掉再重建列表，才不用注销桌面。正常旋转 / 回桌面的路径上我们一行
-// 都不写 —— 容量在 init 时就已经是常量了。
-static void TBWriteIntegerIvar(id obj, const char *name, unsigned long long value) {
-    if (!obj || !name) return;
-    @try {
-        Ivar iv = class_getInstanceVariable(object_getClass(obj), name);
-        if (!iv) return;
-        const char *type = ivar_getTypeEncoding(iv);
-        if (!type || type[0] == '\0') return;
-
-        uint8_t *base = (uint8_t *)(__bridge void *)obj + ivar_getOffset(iv);
-        if (type[0] == 'Q' || type[0] == 'q' || type[0] == 'L' || type[0] == 'l') {
-            *(unsigned long long *)base = value;       // 8 字节整数
-        } else if (type[0] == 'I' || type[0] == 'i' || type[0] == 'S' || type[0] == 's') {
-            *(uint32_t *)base = (uint32_t)value;       // 4 字节整数
-        } else if (type[0] == 'B' || type[0] == 'c' || type[0] == 'C') {
-            *(uint8_t *)base = (uint8_t)(value ? 1 : 0);   // 1 字节布尔
-        }
-    } @catch (__unused NSException *e) {}
-}
-
-static void TBDockApplyMaxSuggestionsIvar(id model) {
-    TBWriteIntegerIvar(model, "_maxSuggestions", (unsigned long long)TBRecentCountProvider());
-}
-
-// ---- 1.2.12：让「最近使用开关」的 ivar 与 getter 说同一句话 ----
-//
-// 以前我们只接管了 `recentsEnabled` 这个 **getter**（返回 YES/NO），
-// 对象里的 `_recentsEnabled` 布尔 ivar 一直是系统写进去的原值。
-// SpringBoard 里读这个开关的地方不止一处：有的走 getter（拿到 YES），
-// 有的直接读 ivar（拿到 NO）。两拨代码对「有没有最近使用」的判断不一致时，
-// 排版就会先按 4 个图标铺、再按 5 个图标铺 —— 用户看到的就是错位一下再归位。
-//
-// `SBFloatingDockSuggestionsModel` 的 ivar 清单里确实有 `_recentsEnabled(B)`。
-// 对照实现 FloatingDockXVI 是同时接管 getter 和 setter、把「存下来的值」
-// 也钉成 YES，所以它没有这个问题。这里补齐同一件事。
-//
-// 只在「第一次 Dock 出现」和「用户改设置」两个时机写，不在过渡动画里反复写。
-static long long TBReadIntegerIvar(id obj, const char *name);   // 定义在下面
-
-// 1.2.14：改成返回「是否真的写了」。调用方用它判断要不要重建列表 ——
-// 没变就一个字节都不写、也不重建，把 0.0/0.5/2.0 秒那三次复核的成本降到 0。
-static BOOL TBDockSyncRecentsFlag(id model) {
-    if (!model) return NO;
-    long long cur = TBReadIntegerIvar(model, "_recentsEnabled");
-    if (cur < 0) return NO;                               // 没有这个 ivar，跳过
-    unsigned long long want = (TBRecentCountProvider() > 0) ? 1 : 0;
-    if ((unsigned long long)cur == want) return NO;       // 已经一致，一个字节都不写
-    TBWriteIntegerIvar(model, "_recentsEnabled", want);
-    TBLog(@"dock", @"  最近使用开关 ivar 已对齐：%lld → %llu", cur, want);
-    return YES;
-}
-
-// 读当前 ivar 值（既用于日志，也用于「值没变就不写」的判断）。
-static long long TBReadIntegerIvar(id obj, const char *name) {
-    if (!obj || !name) return -1;
-    @try {
-        Ivar iv = class_getInstanceVariable(object_getClass(obj), name);
-        if (!iv) return -1;
-        const char *type = ivar_getTypeEncoding(iv);
-        if (!type || type[0] == '\0') return -1;
-        uint8_t *base = (uint8_t *)(__bridge void *)obj + ivar_getOffset(iv);
-        if (type[0] == 'Q' || type[0] == 'q' || type[0] == 'L' || type[0] == 'l') {
-            return (long long)(*(unsigned long long *)base);
-        }
-        if (type[0] == 'I' || type[0] == 'i' || type[0] == 'S' || type[0] == 's') {
-            return (long long)(*(uint32_t *)base);
-        }
-        // 1.2.12：BOOLean / char 也要能读 —— 建议模型里的 _recentsEnabled 是 (B)，
-        // 以前这里返回 -1，日志里就看不到它到底是 0 还是 1（那正是本轮要看的）。
-        if (type[0] == 'B' || type[0] == 'c' || type[0] == 'C') {
-            return (long long)(*(uint8_t *)base);
-        }
-    } @catch (__unused NSException *e) {}
-    return -1;
-}
-
-static long long TBReadMaxSuggestionsIvar(id model) {
-    return TBReadIntegerIvar(model, "_maxSuggestions");
-}
-
-// ---- 1.2.11：只读自检 ----
-//
-// 「槽位 3 却只显示 1 个」这个猜测已经连着几版没被证实，因为没人知道系统
-// 到底把「按几个槽位排版」存在哪个字段里。与其继续猜，不如把对象的 ivar
-// 原样打印一次 —— 名字、类型、当前值全在日志里，下一轮直接对着改。
-//
-// 这段**只读**：不改任何值、不装在布局热路径上（只在 Dock 出现 / 视图加载
-// 这种一次性时机调用），每个类最多打一次。
-static void TBDockDumpIvarsOnce(id obj, NSString *tag) {
-    if (!obj) return;
-    static NSMutableSet *seen = nil;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ seen = [NSMutableSet set]; });
-
-    NSString *cls = NSStringFromClass([obj class]);
-    @synchronized (seen) {
-        if (cls.length == 0 || [seen containsObject:cls] || seen.count >= 6) return;
-        [seen addObject:cls];
-    }
-
-    @try {
-        unsigned int n = 0;
-        Ivar *ivars = class_copyIvarList(object_getClass(obj), &n);
-        if (!ivars) return;
-        NSMutableString *out = [NSMutableString string];
-        for (unsigned int i = 0; i < n && i < 20; i++) {
-            const char *nm = ivar_getName(ivars[i]);
-            const char *tp = ivar_getTypeEncoding(ivars[i]);
-            if (!nm) continue;
-            long long v = TBReadIntegerIvar(obj, nm);   // 非整数类型会返回 -1
-            [out appendFormat:@"%s(%s)=%lld ", nm, tp ? tp : "?", v];
-        }
-        free(ivars);
-        TBLog(@"dock", @"%@ %@ 的 ivar：%@", tag, cls, out);
-    } @catch (__unused NSException *e) {}
-}
-
-// 最近一次见到的建议模型。开关变更时要靠它立刻重建，否则
-// 「系统在启动时把 2 写进 ivar，之后只读 ivar」这种情况会一直显示 2 个 ——
-// 这正是「选 3 还是 2 个」的成因。
-static __weak id gTBDockModel = nil;
-
-// 诊断用：把「模型现在真的有几个显示项、几个最近使用项」写进日志。
-// 这一行是判断「到底卡在哪一层」的关键：
-//   · 目标 3、maxSuggestions 3、最近使用项 3 → 已经生效；
-//   · 目标 3、maxSuggestions 3、最近使用项 2 → 还有别的上限（不是数量 getter 的问题）。
-static void TBLogDockCounts(id model, NSString *tag) {
-    if (!model) return;
-
-    // ★ 1.2.5：先判节流，再取集合。
-    //   以前是先调 currentDisplayItems / currentRecentDisplayItems，再交给
-    //   TBLogThrottled 决定要不要写 —— 于是「回桌面」那种 Dock 出现十几次的
-    //   时刻，每一下都会真的去问一次集合。这些 getter 在过渡动画中间被反复
-    //   调用，日志不要就不要问。
-    //（1.2.8 起这两个 getter 已经完全不被我们接管，这里只是只读查询。）
-    static CFAbsoluteTime lastLog = 0;
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (now - lastLog < 1.5) return;
-    lastLog = now;
-
-    @try {
-        // ★ 1.2.12：不再调用 currentDisplayItems / currentRecentDisplayItems。
-        //   这两个是建议模型的「惰性计算入口」，在过渡动画中间问一次，就可能
-        //   让它顺手把显示项重算一遍 —— 我们只是想写日志，不该有这种副作用。
-        //   改成直接读 ivar（纯内存读，不触发任何计算）。
-        long long maxSug = TBReadIntegerIvar(model, "_maxSuggestions");
-        long long enabled = TBReadIntegerIvar(model, "_recentsEnabled");
-        TBLog(@"dock", @"%@：容量 %lld · recentsEnabled=%lld · 目标 %ld",
-              tag, maxSug, enabled, (long)TBRecentCountProvider());
-    } @catch (__unused NSException *e) {}
-}
-
-// ---- 1.2.8：容量在「创建时」就是常量（借鉴 FloatingDockXVI） ----
-//
-// 现象：横屏 App → 转竖屏 → 上滑回桌面，最近使用那个图标先以错误的尺寸 /
-// 位置画一下，随后才归位。
-//
-// 1.2.6 / 1.2.7 已经排除了「值在跳」和「集合被换掉」：真机日志里旋转全程都是
-// `maxSuggestions 1 → 1`、`显示项 1 · 最近使用项 1`，`集合 …` 一行都没有；
-// 1.2.7 把图层动画摘掉也照样错位。剩下唯一说得通的一层是**布局容量**：
-//
-//   系统里有两个数字是在对象「创建时」当参数传进去的 ——
-//     · SBFloatingDockSuggestionsModel
-//         -initWithMaximumNumberOfSuggestions:iconController:…
-//     · SBFloatingDockSuggestionsViewController
-//         -initWithNumberOfRecents:iconController:…
-//   它们决定「最近使用」这一块按几个槽位排版。我们以前只把 maxSuggestions
-//   这个 getter 改成 N，而初始化时传进去的仍是系统默认值（iPad 上是 4）。
-//   于是「槽位 4 个」和「实际图标 1 个」长期不一致：平时看不出来，一旦横竖屏
-//   切换要重算布局，系统先按 4 个槽位铺一遍、再按 1 个收一遍 —— 用户看到的
-//   就是错位一下再归位。
-//
-// 参照 FloatingDockXVI（开源，iOS 16 实测无此问题）的做法：在 init 里把第一个
-// 参数直接换成目标数量，容量从出生那一刻就是常量。这样既不需要运行时改 ivar，
-// 也不需要摘动画。
-//
-// 参数个数：iOS 16 的 model init 是 8 个参数（self + _cmd + 8 = 10），
-// iOS 15 是 9 个（= 11）。这里只认 8 参数版；装不上就跳过 —— getter 那条路
-// 仍然兜底，不会因此崩溃。
-static id (*tb_orig_suggModelInit)(id, SEL, unsigned long long,
-                                   id, id, id, id, id, id, id);
-static id tb_suggModelInit(id self, SEL _cmd, unsigned long long count,
-                           id a1, id a2, id a3, id a4, id a5, id a6, id a7) {
-    if (TBFloatingDockGateOn()) {
-        unsigned long long was = count;
-        NSInteger want = TBRecentCountNow();
-        gTBDockPinnedCount = want;          // 之后所有 getter 都返回它
-        gTBDockModel = self;
-        count = (unsigned long long)want;
-        TBLog(@"dock", @"建议模型创建：容量 %llu → %llu", was, count);
-    }
-    if (!tb_orig_suggModelInit) return self;
-    return tb_orig_suggModelInit(self, _cmd, count, a1, a2, a3, a4, a5, a6, a7);
-}
-
-// 上次见到的建议视图控制器。用户改设置时要同步它的槽位数。
-static __weak id gTBDockVC = nil;
-
-static id (*tb_orig_suggVCInit)(id, SEL, unsigned long long, id, id, id, id, id);
-static id tb_suggVCInit(id self, SEL _cmd, unsigned long long recents,
-                        id a1, id a2, id a3, id a4, id a5) {
-    if (TBFloatingDockGateOn()) {
-        if (gTBDockPinnedCount < 0) gTBDockPinnedCount = TBRecentCountNow();
-        unsigned long long was = recents;
-        recents = (unsigned long long)gTBDockPinnedCount;
-        gTBDockVC = self;
-        if (was != recents) {
-            TBLog(@"dock", @"建议视图创建：槽位 %llu → %llu", was, recents);
-        }
-    }
-    if (!tb_orig_suggVCInit) return self;
-    return tb_orig_suggVCInit(self, _cmd, recents, a1, a2, a3, a4, a5);
-}
-
-// ★ 1.3.0：**整套「运行时改视图槽位」已删除**（TBDockFixVCSlots + viewDidLoad hook）。
-//
-//   1.2.11 ~ 1.2.15 一直在往 SBFloatingDockSuggestionsViewController 的
-//   `_numberOfRecents` 里写值：先是 viewDidLoad 前后各写一次，后来只留前面那次，
-//   再后来推迟到列表重建之后。三轮真机日志的结论是——**一次都不该写**：
-//     · 1.2.13 日志里那行 `_numberOfRecents 3 → 0` 之后紧跟着 3 个孤儿 SBIconView
-//       停在 (-2,-2)/(44,-2)/(90,-2)，以及那次注销进安全模式；
-//     · 1.2.14 的日志里模型 3 / 视图槽位 3 / 实际图标 3 完全一致，仍然错位 ——
-//       说明改这个数字既不是病因，也没有治病。
-//
-//   对照实现 FloatingDockXVI 从头到尾没有 hook 过这个类的任何方法，
-//   它只在 -initWithNumberOfRecents: 里改入参。1.3.0 与它完全一致：
-//   容量在「出生」那一刻由 init 决定，之后一个字节都不写。
-//   `_numberOfRecents` 现在只用于写日志（纯读）。
-
-
-// ---- 1.2.13：只读几何自检 ----
-//
-// 1.2.8 ~ 1.2.12 把「数量 / 槽位 / 集合 / 动画 / 图标间距」五条路全部排除了：
-//   · 选 1 个错位，选 3 个（= 系统默认值，一个数字都没改）照样错位；
-//   · 日志里 maxSuggestions / _maxSuggestions / _numberOfRecents 全程一致；
-//   · 间距已回归系统原值 17.00，仍旧错位；
-//   · 1.2.7 摘掉图层动画，无效。
-// 那就只剩「某个视图在过渡里先按旧方向算了一遍 frame」这一种可能。猜没有意义，
-// 直接把那一刻的视图几何打出来：
-//   · 只读 class / 窗口坐标 frame / 缩放 / hidden / 容量 / 方向适配标志；
-//   · 不写任何属性、不调 layout、不请求任何会重算的东西；
-//   · 两个触发点：Dock 出现（前 4 次回调 + 0.10s / 0.35s 各一张）、
-//     Dock 的 bounds **或位置**变化（1.2.15 起 ≥0.06s 一张，覆盖「桌面自己在转、
-//     Dock 已在屏上」以及「整排图标横向滑一下」这两种不会触发
-//     dockViewDidBecomeVisible 的情况）；
-//   · 每条最多 22 行，内容完全相同就跳过，全程最多 240 条。
-// 这批日志只用于定位，不带任何行为改变。
-static NSInteger gTBGeoBurst = 0;
-static CFAbsoluteTime gTBGeoBurstAt = 0;
-static NSInteger gTBGeoTotal = 0;
-static NSString *gTBGeoLastText = nil;
-
-static BOOL TBGeoInteresting(const char *name) {
-    if (!name) return NO;
-    return (strstr(name, "Dock") != NULL || strstr(name, "Platter") != NULL ||
-            strstr(name, "Suggest") != NULL || strstr(name, "IconList") != NULL ||
-            strstr(name, "IconView") != NULL);
-}
-
-// ★ 1.3.0：TBGeoReadInt 已删除（它唯一的用户是 maximumIconCount 探针）。
-//   这里只剩「布尔」和「对象」两种读法，都不会触发布局。
-
-// bool 返回值必须按 BOOL 读：arm64 上小整数返回只保证低位有效，
-// 当成 unsigned long long 读会把高位垃圾当成 true。
-static BOOL TBGeoReadBool(id obj, const char *selName) {
-    SEL sel = sel_registerName(selName);
-    if (!obj || ![(id)obj respondsToSelector:sel]) return NO;
-    @try {
-        return ((BOOL (*)(id, SEL))objc_msgSend)(obj, sel);
-    } @catch (__unused NSException *e) {}
-    return NO;
-}
-
-static id TBGeoReadObj(id obj, const char *selName) {
-    SEL sel = sel_registerName(selName);
-    if (!obj || ![(id)obj respondsToSelector:sel]) return nil;
-    @try {
-        return ((id (*)(id, SEL))objc_msgSend)(obj, sel);
-    } @catch (__unused NSException *e) {}
-    return nil;
-}
-
-// 在视图树里找第一个类名包含 needle 的视图（先父后子，所以拿到的是最外层那个）。
-static UIView *TBGeoFindView(UIView *root, const char *needle, int depth, NSInteger *visited) {
-    if (!root || depth < 0 || *visited >= 6000) return nil;
-    (*visited)++;
-    const char *cn = class_getName([root class]);
-    if (cn && strstr(cn, needle)) return root;
-    for (UIView *sub in root.subviews) {
-        UIView *hit = TBGeoFindView(sub, needle, depth - 1, visited);
-        if (hit) return hit;
-    }
-    return nil;
-}
-
-static void TBGeoWalk(UIView *view, int depth, NSMutableString *out,
-                      NSInteger *lines, NSInteger *visited) {
-    if (!view || depth < 0 || *lines >= 22 || *visited >= 6000) return;
-    (*visited)++;
-
-    const char *cn = class_getName([view class]);
-
-    // 图标视图是叶子，记一行就够了，不再往下翻。
-    BOOL isIconView = (cn && strstr(cn, "IconView") != NULL);
-
-    if (TBGeoInteresting(cn)) {
-        CGRect win = [view convertRect:view.bounds toView:nil];
-        CGAffineTransform t = view.transform;
-        double sx = sqrt(t.a * t.a + t.c * t.c);
-        double sy = sqrt(t.b * t.b + t.d * t.d);
-
-        NSMutableString *extra = [NSMutableString string];
-        if (cn && strstr(cn, "IconList") != NULL) {
-            // ★ 1.3.0：删掉了 cap=（读 maximumIconCount）这个探针。
-            //   注释原本就写着「它可能会触发惰性布局度量」—— 在过渡动画里
-            //   问一次它，等于让系统在最不需要的时候重算一次布局。它给出
-            //   的 4 / 9 也从未指向任何结论，删掉只有好处。
-            // 这两个只读标志位，问多少次都不会有副作用。
-            int adap = TBGeoReadBool(view, "adaptsOrientationToTraitCollection") ? 1 : 0;
-            int vert = TBGeoReadBool(view, "isVertical") ? 1 : 0;
-            [extra appendFormat:@" 适配方向=%d 竖排=%d", adap, vert];
-        }
-        if (cn && (strstr(cn, "IconList") != NULL || strstr(cn, "IconView") != NULL)) {
-            id loc = TBGeoReadObj(view, "iconLocation");
-            if ([loc isKindOfClass:[NSString class]]) [extra appendFormat:@" %@", loc];
-        }
-
-        // 「布局算出来的目标值」和「屏幕上此刻实际画在哪」经常不一样（动画途中）。
-        // 两个都记，才能分清是布局算错了，还是动画还没走到位。
-        NSString *dyn = @"";
-        CALayer *pl = view.layer.presentationLayer;
-        if (pl) {
-            CGRect f = view.layer.frame;
-            CGRect p = pl.frame;
-            if (fabs(p.origin.x - f.origin.x) > 0.5 || fabs(p.origin.y - f.origin.y) > 0.5 ||
-                fabs(p.size.width - f.size.width) > 0.5 || fabs(p.size.height - f.size.height) > 0.5) {
-                dyn = [NSString stringWithFormat:@" 屏幕中(%.0f,%.0f %.0fx%.0f)",
-                       p.origin.x, p.origin.y, p.size.width, p.size.height];
-            }
-        }
-
-        [out appendFormat:@"%@ (%.0f,%.0f %.0fx%.0f) s%.2f/%.2f%@%@%@",
-             [NSString stringWithUTF8String:cn ? cn : "?"],
-             win.origin.x, win.origin.y, win.size.width, win.size.height, sx, sy,
-             view.hidden ? @" 隐藏" : @"", extra, dyn];
-        (*lines)++;
-        [out appendString:@"\n"];
-    }
-
-    if (isIconView) return;
-    for (UIView *sub in view.subviews) {
-        if (*lines >= 22) break;
-        TBGeoWalk(sub, depth - 1, out, lines, visited);
-    }
-}
-
-static void TBDockGeoCapture(NSString *tag) {
-    // 1.2.15：位置变化也采样之后，一次旋转会多出 4~5 张，上限提到 240。
-    //   内容完全相同的快照仍然会被丢掉（见下面的 gTBGeoLastText 去重），
-    //   所以实际日记增量只有十几张。
-    if (gTBGeoTotal >= 240) return;
-
-    @try {
-        UIApplication *app = [UIApplication sharedApplication];
-        NSMutableArray *roots = [NSMutableArray array];
-        long long orient = -1;
-        @try {
-            id scenes = [app valueForKey:@"connectedScenes"];
-            if ([scenes isKindOfClass:[NSSet class]]) {
-                for (id scene in (NSSet *)scenes) {
-                    if (![scene isKindOfClass:[UIWindowScene class]]) continue;
-                    for (UIWindow *window in ((UIWindowScene *)scene).windows) {
-                        if (window.hidden || window.alpha < 0.05) continue;
-                        [roots addObject:window];
-                        if (orient < 0) orient = (long long)((UIWindowScene *)scene).interfaceOrientation;
-                    }
-                }
-            }
-        } @catch (__unused NSException *e) {}
-        if (roots.count == 0) {
-            @try {
-                id windows = [app valueForKey:@"windows"];
-                if ([windows isKindOfClass:[NSArray class]]) [roots addObjectsFromArray:(NSArray *)windows];
-            } @catch (__unused NSException *e) {}
-        }
-        if (roots.count == 0) return;
-
-        NSMutableString *out = [NSMutableString string];
-        NSInteger lines = 0, visited = 0;
-        for (UIView *root in roots) {
-            if (lines >= 22) break;
-            if (root.hidden || root.alpha < 0.05) continue;
-
-            // 先定位 Dock 容器，再从它往下翻。不能从窗口直接遍历 ——
-            // 首页那一堆 SBIconView 会先占满行数配额，根本走不到 Dock。
-            UIView *dock = TBGeoFindView(root, "FloatingDock", 10, &visited);
-            if (!dock) dock = TBGeoFindView(root, "Dock", 10, &visited);
-            if (!dock) continue;
-
-            [out appendFormat:@"窗口 %@ %.0fx%.0f → 容器 %@\n",
-                 NSStringFromClass([root class]), root.bounds.size.width, root.bounds.size.height,
-                 NSStringFromClass([dock class])];
-            TBGeoWalk(dock, 6, out, &lines, &visited);
-        }
-        if (lines == 0) return;
-        if (gTBGeoLastText && [gTBGeoLastText isEqualToString:out]) return;   // 一模一样就不重复写
-        gTBGeoLastText = [out copy];
-        gTBGeoTotal++;
-
-        // 一次写完（一次落盘），不要 22 行各写一次 ——
-        // 这个 hook 跑在 Dock 出现的那几十毫秒里，日志本身不能变成干扰源。
-        NSString *text = [NSString stringWithFormat:@"%@ 方向=%lld\n%@", tag, orient, out];
-        TBLog(@"geo", @"%@", text);
-    } @catch (__unused NSException *e) {}
-}
-
-// ★ 1.3.0：删除了「Dock 尺寸 / 位置变化 → 补一张快照」（TBDockGeoOnLayout）。
-//
-//   它唯一的触发点是我们挂在 SBDockView -layoutSubviews 上的 hook，而那个
-//   hook 已按 FloatingDockXVI 的做法整段删除。现在采样只剩两个时机，都不在
-//   排版回调里：Dock 出现（前 4 次回调）以及之后的 +0.10s / +0.35s 各一张。
-
-// 一次「Dock 出现」里被调用 4~6 次，这里取前 4 次；
-// 另外在 +0.10s / +0.35s 各补一张，覆盖「动画走完之后」的状态。
-static void TBDockGeoDump(NSString *tag) {
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (now - gTBGeoBurstAt > 0.9) gTBGeoBurst = 0;   // 上一轮出现已经过去 → 计数重来
-    gTBGeoBurstAt = now;
-    if (gTBGeoBurst >= 4) return;
-    gTBGeoBurst++;
-
-    if (gTBGeoBurst == 1 && tag.length) {
-        NSString *t1 = [tag stringByAppendingString:@" +0.10s"];
-        NSString *t2 = [tag stringByAppendingString:@" +0.35s"];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.10 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ TBDockGeoCapture(t1); });
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ TBDockGeoCapture(t2); });
-    }
-    TBDockGeoCapture(tag);
-}
-
-// Dock 出现：只观测，一行都不改。
-// 1.2.8 起容量在 init 时就定死了，这里不需要再写 ivar、也不需要摘动画。
-static void (*tb_orig_dockDidBecomeVisible)(id, SEL);
-static void tb_dockDidBecomeVisible(id self, SEL _cmd) {
-    BOOL on = TBFloatingDockGateOn();
-    if (on) {
-        gTBDockModel = self;
-        // init hook 没装上（机型 / 小版本参数不同）时的兜底：
-        // 在这里把容量钉住，保证 getter 和布局看到的是同一个数字。
-        if (gTBDockPinnedCount < 0) gTBDockPinnedCount = TBRecentCountNow();
-
-        // ★ 1.2.12：让模型里的 _recentsEnabled 与 getter 一致。
-        //   写在原实现之前 —— 后面那次重建读到的就是一致的值。
-        //   每个进程只做一次，绝不在过渡动画里反复写这个字节。
-        static BOOL syncedOnce = NO;
-        if (!syncedOnce) {
-            syncedOnce = YES;
-            TBDockSyncRecentsFlag(self);
-        }
-    }
-
-    if (tb_orig_dockDidBecomeVisible) tb_orig_dockDidBecomeVisible(self, _cmd);
-
-    if (!on) return;
-    TBDockDumpIvarsOnce(self, @"建议模型");
-    // 1.2.14：这一行补上「视图槽位」。之前只有模型侧的数字，看不到
-    // 「模型说 3、视图还按 1 个槽位排」这种分叉 —— 而那正是错位最可能的形态。
-    // 纯内存读，不发消息、不触发布局。
-    TBLog(@"dock", @"Dock 出现：容量 %ld（模型 maxSuggestions %lld · 视图槽位 %lld）",
-          (long)TBRecentCountProvider(), TBReadMaxSuggestionsIvar(self),
-          TBReadIntegerIvar(gTBDockVC, "_numberOfRecents"));
-    TBLogDockCounts(self, @"Dock 出现");
-    TBDockGeoDump(@"Dock 出现");
-}
-
-// 直接调原始实现重建列表（不装 hook，避免和我们自己互相递归）。
-static void TBDockReloadModel(id model) {
-    if (!model) return;
-    SEL sel = sel_registerName("_reloadRecentsAndSuggestions");
-    if (![model respondsToSelector:sel]) return;
-    IMP imp = class_getMethodImplementation(object_getClass(model), sel);
-    if (!imp) return;
-    ((void (*)(id, SEL))imp)(model, sel);
-}
-
-// 把「当前偏好值」套到已经在内存里的模型 / 视图上，并让它重建一次列表。
-// 不这么做的话，改完设置回桌面时 Dock 早就在屏上了，
-// dockViewDidBecomeVisible 不会再触发 → 数量永远是上一次的值。
-//
-// ★ 1.2.14：写入顺序整段重排，这是那次安全模式的直接修复。
-//
-//   1.2.13 的顺序是：
-//       模型 _maxSuggestions = 0
-//       模型 _recentsEnabled  = 0
-//       视图 _numberOfRecents = 0      ← 列表里还有 3 个图标视图
-//       _reloadRecentsAndSuggestions    ← 同一轮 runloop
-//   日志 `20:32:22.665 视图槽位：3 → 0` 后面紧跟着 3 个孤儿 SBIconView
-//   停在 (-2,-2)/(44,-2)/(90,-2)，以及那一次注销进安全模式 —— 都是因为
-//   「容量先说 0、视图里还挂着 3 个」这个中间状态被重建流程撞上了。
-//
-//   现在的顺序：
-//       ① 只改模型的两个 ivar（纯数据，不涉及视图树）
-//       ② 值真的变了才 _reloadRecentsAndSuggestions（由系统自己增删图标视图，
-//          它会走正常的 data source 路径，不会留下孤儿）
-//       ③ 视图槽位推迟到下一轮 runloop 再写 —— 那时图标视图已经按新容量
-//          收敛完，写一个数字只是让 ivar 和视图树对齐，不产生中间状态
-//
-//   另外加了防重入：开关通知可能连发、0.5s / 2.0s 两次复核也会叠上来，
-//   同一时刻只允许一条应用流程在跑。
-static BOOL gTBDockApplying = NO;
-
-static void TBDockApplyNow(NSString *reason) {
-    if (gTBDockApplying) return;
-    gTBDockApplying = YES;
-    @try {
-        // ★ 1.2.6：用户刚改了设置，先把 0.6 秒快照作废，否则会拿旧值套一遍。
-        TBDockSnapshotInvalidate();
-        if (!TBFloatingDockGateOn()) return;
-        NSInteger want = TBRecentCountNow();
-        gTBDockPinnedCount = want;          // 改完之后以新值为准
-
-        id model = gTBDockModel;
-        id vc = gTBDockVC;
-        if (!model && !vc) {
-            TBLog(@"dock", @"%@：目标 %ld 个，但还没拿到建议模型（等 Dock 出现时套用）", reason, (long)want);
-            return;
-        }
-
-        // ① 模型：只动纯数据（`_maxSuggestions` / `_recentsEnabled`）。
-        //    这两个都是 NSObject 上的字段，与视图树无关，改它们不会让任何
-        //    布局失效 —— 这是 1.2.13 那次安全模式之后唯一还保留的写入。
-        long long before = TBReadMaxSuggestionsIvar(model);
-        BOOL changed = NO;
-        if (model) {
-            changed = (before != (long long)want);
-            TBDockApplyMaxSuggestionsIvar(model);
-            if (TBDockSyncRecentsFlag(model)) changed = YES;
-        }
-        TBLog(@"dock", @"%@：目标 %ld 个（读到 %ld · 通道 %d），maxSuggestions %lld → %lld",
-              reason, (long)want, (long)TBInteger(kRecentCount, -1), TBPreferencesChannel(),
-              before, TBReadMaxSuggestionsIvar(model));
-
-        // ② 只有真变了才重建：三次复核里另外两次什么都不做。
-        if (changed) {
-            TBDockReloadModel(model);
-        } else if (model) {
-            TBLog(@"dock", @"%@：模型已是目标值，跳过重建", reason);
-        } else {
-            TBLog(@"dock", @"%@：只有视图、没有模型，等 Dock 出现时套用", reason);
-        }
-
-        // ③ ★ 1.3.0：这里原来还有一次「视图槽位推迟一轮写入」。
-        //    已彻底删除 —— 那是我们在运行时改视图容量，而 FloatingDockXVI
-        //    从不这么做。改完数量后系统自己会在 _reloadRecentsAndSuggestions
-        //    里按新容量增删图标视图，槽位不需要我们插手。
-        (void)vc;
-
-        TBLogDockCounts(model, reason);
-    } @catch (__unused NSException *e) {
-    } @finally {
-        gTBDockApplying = NO;
-    }
-}
-
-// 开关变更：立刻套一次，0.5 秒、2 秒各再套一次（都是幂等的）。
-// 为什么要多次：设置进程写完，到 cfprefsd / plist 真正落盘之间有一小段窗口，
-// 立刻读有可能还是旧值 —— 1.2.0 里「选 3 还是 2 个」就是撞在这个窗口上。
-// 多补两次的成本只是两次整数比较，换来的是「点了就一定生效」。
-static void TBOnDockPrefChanged(CFNotificationCenterRef center,
-                                void *observer,
-                                CFStringRef name,
-                                const void *object,
-                                CFDictionaryRef userInfo) {
-    static const double delays[] = { 0.0, 0.5, 2.0 };
-    for (size_t i = 0; i < sizeof(delays) / sizeof(delays[0]); i++) {
-        NSString *reason = (i == 0) ? @"开关变更"
-                                    : [NSString stringWithFormat:@"开关变更（复核 %zu）", i];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delays[i] * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            TBDockApplyNow(reason);
-        });
-    }
-}
-
-// 是否已经接管到「数量」那一个 getter：没接管到就要靠类名扫描去补。
-static BOOL gTBDockGotMax = NO;
-
-// Handoff 建议不放进「最近使用」——照搬 FloatingDockXVI：
-//   -(BOOL)recentDisplayItemsController:(id)arg1 shouldAddItem:(id)arg2 {
-//       if ([self.currentAppSuggestion isHandoff]) return NO;
-//       return %orig;
-//   }
-// Handoff 那一格的图标和「最近使用」用的不是同一套排版规则，
-// 混进来会让这一块多一格、宽一格。
-static BOOL (*tb_orig_shouldAddItem)(id, SEL, id, id);
-static BOOL tb_shouldAddItem(id self, SEL _cmd, id controller, id item) {
-    @try {
-        id sug = nil;
-        SEL s = NSSelectorFromString(@"currentAppSuggestion");
-        if ([(id)self respondsToSelector:s]) sug = ((id (*)(id, SEL))objc_msgSend)(self, s);
-        SEL h = NSSelectorFromString(@"isHandoff");
-        if (sug && [sug respondsToSelector:h]) {
-            if (((BOOL (*)(id, SEL))objc_msgSend)(sug, h)) return NO;
-        }
-    } @catch (__unused NSException *e) {}
-    return tb_orig_shouldAddItem ? tb_orig_shouldAddItem(self, _cmd, controller, item) : YES;
-}
-
-// 在 SBFloatingDockSuggestionsModel 上装「数量」相关的 hook。
-//
-// ★ 1.3.0：集合与 FloatingDockXVI 的 Recents16 分组一一对应，一条不多：
-//     · -initWithMaximumNumberOfSuggestions:…        容量在创建时注入
-//     · -maxSuggestions                             数量（唯一一个名字）
-//     · -recentDisplayItemsController:shouldAddItem: 排除 Handoff（本版新增）
-//   删掉的：`_maxSuggestions` getter，以及 `maxRecents` / `numberOfRecents` /
-//   `_numberOfRecents` 这些「名字里带 recent 就试一遍」的扫描（原因见上）。
-//   另外保留一个**只读**观测点：-dockViewDidBecomeVisible（只写日志）。
-static NSInteger TBDockRecentAttach(Class cls) {
-    if (!cls) return 0;
-    const char *clsName = class_getName(cls);
-    NSInteger hooked = 0;
-
-    if (TBHookIntegerGetterLive(cls, "maxSuggestions", NO, TBRecentCountProvider, kFloatingDock)) {
-        hooked++;
-        gTBDockGotMax = YES;
-        TBLog(@"dock", @"  %s 提供了 maxSuggestions（数量由它决定）", clsName);
-    }
-
-    // ① 建议模型的创建入口：把「最多给几个」直接换成目标数量。
-    //    只认 iOS 16 的 8 参数版本（+self+_cmd = 10）；类上没有这个方法就跳过。
-    SEL modelInitSel = sel_registerName(
-        "initWithMaximumNumberOfSuggestions:iconController:recentsController:"
-        "recentsDataStore:recentsDefaults:floatingDockDefaults:"
-        "appSuggestionManager:applicationController:");
-    if (class_getInstanceMethod(cls, modelInitSel)) {
-        static BOOL installedModelInit = NO;
-        if (!installedModelInit &&
-            TBInstallHook(cls, sel_getName(modelInitSel), 10, (IMP)tb_suggModelInit,
-                          (IMP *)&tb_orig_suggModelInit, NO)) {
-            installedModelInit = YES;
-            hooked++;
-            TBLog(@"dock", @"  %s 的创建入口已接管（容量在 init 时注入）", clsName);
-        }
-    }
-
-    // ② 建议视图控制器的创建入口：把「按几个槽位排版」换成同一个数量。
-    SEL vcInitSel = sel_registerName(
-        "initWithNumberOfRecents:iconController:applicationController:"
-        "layoutStateTransitionCoordinator:suggestionsModel:iconViewProvider:");
-    if (class_getInstanceMethod(cls, vcInitSel)) {
-        static BOOL installedVCInit = NO;
-        if (!installedVCInit &&
-            TBInstallHook(cls, sel_getName(vcInitSel), 8, (IMP)tb_suggVCInit,
-                          (IMP *)&tb_orig_suggVCInit, NO)) {
-            installedVCInit = YES;
-            hooked++;
-            TBLog(@"dock", @"  %s 的创建入口已接管（槽位数在 init 时注入）", clsName);
-        }
-    }
-
-    // ③ 排除 Handoff（对照实现的同一个 hook）。
-    {
-        SEL addSel = sel_registerName("recentDisplayItemsController:shouldAddItem:");
-        if (class_getInstanceMethod(cls, addSel)) {
-            static BOOL installedAdd = NO;
-            if (!installedAdd &&
-                TBInstallHook(cls, sel_getName(addSel), 4, (IMP)tb_shouldAddItem,
-                              (IMP *)&tb_orig_shouldAddItem, NO)) {
-                installedAdd = YES;
-                hooked++;
-                TBLog(@"dock", @"  %s 的 shouldAddItem 已接管（排除 Handoff）", clsName);
-            }
-        }
-    }
-
-    // ④ 观测点：Dock 出现时写一行日志。只读，不改任何东西。
-    //
-    // ★ 1.2.10：必须「只装一次」。
-    //   这个函数只有一个原始实现指针（tb_orig_dockDidBecomeVisible）。如果
-    //   对第二个类再装一次，指针会被覆盖成「已经是我们自己的 IMP」，
-    //   第一个类的调用就会走进自己的 hook —— 无限递归 → 栈溢出 → 安全模式。
-    //   1.2.9 的无条件全类扫描正好给了它这个机会，这条守卫是那次事故的补丁。
-    if (clsName && strstr(clsName, "Suggestions")) {
-        static BOOL installedVisible = NO;
-        if (!installedVisible &&
-            TBInstallHook(cls, "dockViewDidBecomeVisible", 2, (IMP)tb_dockDidBecomeVisible,
-                          (IMP *)&tb_orig_dockDidBecomeVisible, NO)) {
-            installedVisible = YES;
-            hooked++;
-        }
-    }
-
-    return hooked;
-}
+//   它们只服务于「iPad 风格浮动 Dock + 最近使用图标」这一个功能。
+//   功能放弃后没有任何调用方，留着只会占用 SpringBoard 启动时间，
+//   并在过渡动画里留下「运行时改视图状态」的机会。
 
 #pragma mark - 温控抑制
 
@@ -1821,12 +879,7 @@ void TBIInstallSpringBoardHooks(void) {
     NSInteger attached = 0, total = 0;
     Class cls = Nil;
 
-    TBLog(@"sb", @"桌面进程开始安装 hook，浮动 Dock 开关=%@，最近使用=%ld 个",
-          TBool(kFloatingDock) ? @"开" : @"关", (long)TBRecentCountNow());
-
-    // ★ 1.2.6：先把「开关判定」换成带 0.6 秒快照的版本，再装 Dock 的 getter。
-    //   顺序不能反 —— 装完再换，第一帧里 getter 还是会走裸 TBool()。
-    TBSetPrefGateResolver(TBDockGateResolver);
+    TBLog(@"sb", @"桌面进程开始安装 hook");
 
     TB_TRY_HOOK(cls, "SBIconController", "isAppLibraryAllowed", 2, tb_isAppLibraryAllowed, &tb_orig_isAppLibraryAllowed, NO);
     TB_TRY_HOOK(cls, "SBIconController", "isAppLibrarySupported", 2, tb_isAppLibrarySupported, &tb_orig_isAppLibrarySupported, NO);
@@ -1847,97 +900,25 @@ void TBIInstallSpringBoardHooks(void) {
     TB_TRY_HOOK(cls, "SBHomeGrabberView", "setAlpha:", 3, tb_homeGrabberSetAlpha, &tb_orig_homeGrabberSetAlpha, NO);
     TB_TRY_HOOK(cls, "SBHomeGrabberView", "layoutSubviews", 2, tb_homeGrabberLayout, &tb_orig_homeGrabberLayout, NO);
 
+    // 透明 Dock：只在普通 Dock（SBDockView）挂载到窗口时应用一次。
+    // 不在任何排版回调里写视图状态 —— 这是 1.2.x 十一轮排查换来的一条硬约束。
     TB_TRY_HOOK(cls, "SBDockView", "didMoveToWindow", 2, tb_dockDidMoveToWindow, &tb_orig_dockDidMoveToWindow, NO);
 
     TB_TRY_HOOK(cls, "CCUILabeledRoundButton", "buttonTapped:", 3, tb_buttonTapped, &tb_orig_buttonTapped, NO);
     TB_TRY_HOOK(cls, "CCUIConnectivityButtonViewController", "buttonTapped:", 3, tb_ccButtonTapped, &tb_orig_ccButtonTapped, NO);
 
-    // 浮动 Dock 只在开关打开时才挂载：它会改变整个桌面布局，
-    // 关掉的时候一行 hook 都不存在，桌面 100% 保持原生。
-    //
-    // ★ 1.3.0：整段照搬对照实现 FloatingDockXVI 的原理重写。
-    //   现在只剩下面这些 hook，多一条都不留 —— 1.2.0~1.2.15 九轮排查证明
-    //   「多做」只会制造不可预期的中间状态（也制造过一次安全模式）。
-    //
-    //     SBFloatingDockController                +isFloatingDockSupported  → YES
-    //     SBFloatingDockPlatterView               -setBackgroundView:       → 透明 Dock
-    //     SBFloatingDockDefaults                  -recentsEnabled / -setRecentsEnabled:
-    //     SBFloatingDockSuggestionsModel          -initWithMaximumNumberOfSuggestions:…（容量）
-    //                                             -maxSuggestions（数量）
-    //                                             -recentDisplayItemsController:shouldAddItem:
-    //     SBFloatingDockSuggestionsViewController -initWithNumberOfRecents:…（槽位）
-    //
-    //   我们额外保留的只有一个**只读**观测点：-dockViewDidBecomeVisible（写日志）。
-    //
-    //   已删除（都是 FloatingDockXVI 没有的）：SBRootFolder / SBRootFolderWithDock
-    //   的 -supportsDock、SBFloatingDockIconListView 的 +maxIcons、
-    //   SBFloatingDockView 的 -maximumInterIconSpacing、
-    //   SuggestionsViewController 的 -viewDidLoad、SBDockView 的 -layoutSubviews。
-    if (TBool(kFloatingDock)) {
-        TB_TRY_HOOK(cls, "SBFloatingDockController", "isFloatingDockSupported", 2,
-                    tb_floatingDockSupported, &tb_orig_floatingDockSupported, YES);
-
-        // 透明 Dock：换背景的那一刻把它藏掉（FloatingDockXVI 的做法）。
-        {
-            Class platter = objc_getClass("SBFloatingDockPlatterView");
-            if (platter) {
-                total++;
-                if (TBInstallHook(platter, "setBackgroundView:", 3, (IMP)tb_platterSetBackgroundView,
-                                  (IMP *)&tb_orig_platterSetBackgroundView, NO)) {
-                    attached++;
-                    TBLog(@"dock", @"  SBFloatingDockPlatterView 的 setBackgroundView: 已接管（透明 Dock）");
-                } else {
-                    TBLog(@"dock", @"  SBFloatingDockPlatterView 在，但 setBackgroundView: 装不上（透明 Dock 走 SBDockView 兜底）");
-                }
-            } else {
-                TBLog(@"dock", @"  没有 SBFloatingDockPlatterView（透明 Dock 走 SBDockView 兜底）");
-            }
-        }
-
-        // recentsEnabled：getter + setter 一起接管（与 FloatingDockXVI 一致）。
-        {
-            Class defaultsCls = objc_getClass("SBFloatingDockDefaults");
-            if (defaultsCls) {
-                total += 2;
-                if (TBHookBoolGetterLive(defaultsCls, "recentsEnabled", NO,
-                                         TBRecentEnabledProvider, kFloatingDock)) {
-                    attached++;
-                    TBLog(@"dock", @"  SBFloatingDockDefaults 的 recentsEnabled 已接管");
-                }
-                if (TBInstallHook(defaultsCls, "setRecentsEnabled:", 3, (IMP)tb_setRecentsEnabled,
-                                  (IMP *)&tb_orig_setRecentsEnabled, NO)) {
-                    attached++;
-                    TBLog(@"dock", @"  SBFloatingDockDefaults 的 setRecentsEnabled: 已接管");
-                }
-            }
-        }
-
-        // 最近使用：只对着 SBFloatingDockSuggestionsModel 一个类显式装
-        // （容量注入 + maxSuggestions + 排除 Handoff）。
-        // 1.2.8 之前是「扫描五个类、凡名字带 recent 的 getter 都试一遍」，
-        // 那个做法把作用面放到了十几个未知方法上，已全部删除。
-        NSInteger dockHooked = TBDockRecentAttach(objc_getClass("SBFloatingDockSuggestionsModel"));
-        if (dockHooked > 0) attached += 1;
-        TBLog(@"dock", @"浮动 Dock 已开：接管 %ld 项 · 数量 getter %@",
-              (long)dockHooked, gTBDockGotMax ? @"已接管" : @"未找到（靠 init 注入兜底）");
-    }
+    // ★ 1.4.0：「iPad 风格浮动 Dock」与「最近使用图标」功能已移除。
+    //   原来这里会按开关装上 6~7 条针对 SBFloatingDock* / SBFloatingDockSuggestions* 的
+    //   hook（isFloatingDockSupported / setBackgroundView: / recentsEnabled /
+    //   setRecentsEnabled: / 建议模型 init / maxSuggestions / 视图 init /
+    //   shouldAddItem / dockViewDidBecomeVisible），现在一条都不装。
+    //   桌面保持系统原生 Dock，不会再有任何东西去改它的布局或容量。
 
     // 温控抑制：hook 一直装着，是否生效由开关决定（和其它功能保持一致）。
     TBIInstallThermalHooks();
 
     // 监听开关变更：透明 Dock / 手势横条改动后立即重画，不需要注销。
     TBStartVisualRefreshObserver();
-
-    // 最近使用数量变更：立刻套到已经存在的建议模型上并重建列表，
-    // 否则「改完设置回桌面」这一步永远不会反映到 Dock（Dock 早就在屏上了）。
-    @try {
-        CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
-                                        NULL,
-                                        TBOnDockPrefChanged,
-                                        (__bridge CFStringRef)TB_CHANGED,
-                                        NULL,
-                                        CFNotificationSuspensionBehaviorDeliverImmediately);
-    } @catch (__unused NSException *e) {}
 
     TBWriteHookStatus(@"SpringBoard", attached, total);
     TBLog(@"sb", @"桌面 hook 安装完成：%ld 项", (long)attached);
@@ -2219,7 +1200,10 @@ static BOOL TBSafariBlockSafeForEmpty(void *block) {
 static void TBSafariDeliverEmpty(void *handler) {
     if (!handler) return;
     if (!TBSafariBlockSafeForEmpty(handler)) {
-        TBLog(@"safari", @"跳过回调：block 签名含非对象参数，按对象调用会崩");
+        // ★ 1.4.0：这条以前是裸 TBLog —— 地址栏每敲一个键都会走到这里，
+        //   等于每输入一个字符就往磁盘写一行。改成 60 秒一次，行为不变。
+        TBLogThrottled(@"safari", @"skip-unsafe-block", 60.0,
+                       @"跳过回调：block 签名含非对象参数，按对象调用会崩");
         return;
     }
     void (^callback)(id, id, id) = (__bridge void (^)(id, id, id))handler;
@@ -2773,58 +1757,12 @@ static BOOL TBInstallSafariCompletionHooks(void) {
     return hooked > 0;
 }
 
-// ---- 诊断：把「进程里真实存在的补全相关类与方法」写进日志 ----
-// 为什么要这么做：iOS 16.6.1 上靠头文件猜出来的方法名很可能根本不存在，
-// 前几版「装上了但完全没效果」就是这么来的。
-// 与其继续猜，不如让设备自己把真实的方法名列出来 —— 用户复制日志发出来，
-// 下次就能精确接管，不用再试错。
-static NSInteger TBSafariDumpCandidates(void) {
-    unsigned int classCount = 0;
-    Class *classes = objc_copyClassList(&classCount);
-    if (!classes) return 0;
-
-    NSInteger lines = 0;
-    TBLog(@"safari", @"---- 补全相关类清单（每类最多 20 个相关方法）----");
-    for (unsigned int i = 0; i < classCount && lines < 60; i++) {
-        Class klass = classes[i];
-        const char *name = klass ? class_getName(klass) : NULL;
-        if (!name) continue;
-        // 1.2.2 放宽：只要是「补全 / 地址栏 / 建议」相关的类全列出来。
-        // 上一版只认 6 个关键字，正好把改过前缀的那几个类漏掉了。
-        if (!strstr(name, "Complet") && !strstr(name, "UnifiedField") &&
-            !strstr(name, "URLField") && !strstr(name, "AddressField") &&
-            !strstr(name, "AutoFill") && !strstr(name, "HistoryURL") &&
-            !strstr(name, "Suggest") && !strstr(name, "TopHit")) continue;
-
-        NSMutableArray *hits = [NSMutableArray array];
-        unsigned int methodCount = 0;
-        Method *methods = class_copyMethodList(klass, &methodCount);
-        if (methods) {
-            for (unsigned int j = 0; j < methodCount && hits.count < 20; j++) {
-                const char *selName = sel_getName(method_getName(methods[j]));
-                if (!selName) continue;
-                // UnifiedField / 地址栏类的无关方法太多，这里只留可能和补全有关的；
-                // 其余类（名字里带 Complet）把方法全列出来。
-                if (!strstr(name, "Complet")) {
-                    if (!strstr(selName, "omplet") && !strstr(selName, "opHit") &&
-                        !strstr(selName, "eflect") && !strstr(selName, "yped") &&
-                        !strstr(selName, "uggest") && !strstr(selName, "nline") &&
-                        !strstr(selName, "AutoFill") && !strstr(selName, "Reflect")) continue;
-                }
-                NSString *readable = [NSString stringWithUTF8String:selName];
-                if (readable) [hits addObject:readable];   // addObject:nil 会直接崩
-            }
-            free(methods);
-        }
-        if (hits.count == 0) continue;
-        TBLog(@"safari", @"类 %s（共 %u 个方法）: %@",
-              name, methodCount, [hits componentsJoinedByString:@" | "]);
-        lines++;
-    }
-    free(classes);
-    TBLog(@"safari", @"---- 类清单结束（%ld 个类）----", (long)lines);
-    return lines;
-}
+// ★ 1.4.0：删除了 TBSafariDumpCandidates（全进程类清单转储）。
+//
+//   它会 objc_copyClassList 扫一遍所有类、再逐个 class_copyMethodList，
+//   然后把最多 60 行写进日志。这是纯诊断用途 —— 当时是为了在「靠头文件猜
+//   方法名」的阶段让设备自己报出真实方法名。现在关键类都已经显式接管，
+//   它的信息价值抵不上启动时那一次全表扫描，直接去掉。
 
 static void TBSafariLogClass(NSString *name) {
     if (name.length == 0) return;
@@ -2851,7 +1789,6 @@ static void TBSafariNoteLayer(int layer, NSInteger added) {
 void TBIInstallSafariHooks(void) {
     if (gTBSafariInstalled) return;
 
-    static BOOL gTBSafariDumped = NO;
     static int gTBSafariRound = 0;
     gTBSafariRound++;
 
@@ -2972,13 +1909,6 @@ void TBIInstallSafariHooks(void) {
         int prefChannel = TBPreferencesChannel();
         TBNoteSafariPrefState(prefChannel, prefOn);
     } @catch (__unused NSException *e) {}
-
-    // 诊断：类清单只在「已经拿到出口」或「试了三轮仍一无所获」时抓一次。
-    // 抓得太早会漏掉稍后才 dlopen 的框架，抓得太晚会拖慢启动。
-    if (!gTBSafariDumped && (providerHooks > 0 || gTBSafariRound >= 3)) {
-        gTBSafariDumped = YES;
-        TBSafariDumpCandidates();
-    }
 
     BOOL shouldRetry = NO;
     int64_t delay = 0;

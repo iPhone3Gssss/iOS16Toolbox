@@ -4,13 +4,61 @@ iPhone 13 Pro · iOS 16.6.1 · Dopamine 3.0.13（rootless）适配的整合插�
 一个插件、一个设置入口，每个功能一个独立开关。
 
 - 包名：`com.zengyong.ios16toolbox`
-- 版本：1.3.0
+- 版本：1.4.0
 - 架构：`iphoneos-arm64`（arm64 + arm64e 双切片，rootless 路径 `/var/jb`）
 - 依赖：无第三方运行时依赖（不链接 CydiaSubstrate / libhooker，只用系统库）
 - 下载：<https://github.com/iPhone3Gssss/iOS16Toolbox> → `packages/` 目录，或见文末「版本与下载」
 
 > 本文档重点记两件事：**每个功能怎么实现的**、**每一版为什么改**。
 > Safari 禁用网址自动补全的实现原理单独写在下面「一·五」一节。
+
+---
+
+## 1.4.0：移除「iPad 风格浮动 Dock」与「最近使用图标」，并清掉全部运行时探针
+
+1.2.0 ~ 1.3.0 一共十二版都在修「横屏 App → 回桌面，Dock 里最近使用图标先错位一下」。
+数量、槽位、集合、动画、间距、几何全部试过，模型 3 / 视图槽位 3 / 实际图标 3
+完全一致时仍然错位。**功能本身没有可控的收敛点，用户决定放弃**。
+
+### 移除的功能
+
+- 「iPad 风格浮动 Dock」（`+isFloatingDockSupported` → YES 那套）
+- 「浮动 Dock 最近使用图标」（关闭 / 1 / 2 / 3 个）
+
+桌面回到系统原生 Dock。**透明 Dock 保留**，仍然只作用于普通 `SBDockView`。
+
+### 一起删掉的 hook（现在一条都不剩）
+
+```
+SBFloatingDockController                +isFloatingDockSupported
+SBFloatingDockPlatterView               -setBackgroundView:
+SBFloatingDockDefaults                  -recentsEnabled / -setRecentsEnabled:
+SBFloatingDockSuggestionsModel          -initWithMaximumNumberOfSuggestions:… / -maxSuggestions
+                                        -recentDisplayItemsController:shouldAddItem:
+SBFloatingDockSuggestionsViewController -initWithNumberOfRecents:…
+                                        -dockViewDidBecomeVisible（只读观测）
+```
+
+### 一起删掉的运行时代码（都是这个功能的附属品）
+
+| 删除项 | 原来的开销 |
+|---|---|
+| 几何自检 `TBGeo*` | 遍历整棵 SpringBoard 视图树 + `presentationLayer` 对比，每次 Dock 出现最多 240 条日志 |
+| ivar 清单打印 `TBDockDumpIvarsOnce` | `class_copyIvarList` 逐个读值，纯诊断 |
+| 开关/数量 0.6 秒快照 + `TBDockApplyNow` + 三次复核定时器 | 每次改设置 3 个定时任务、若干次 ivar 写入 |
+| 全进程类清单转储 `TBSafariDumpCandidates` | `objc_copyClassList` + 每个类 `class_copyMethodList`，最多 60 行日志 |
+| Safari 拦截回调的裸 `TBLog` | 地址栏每敲一个键写一行盘 → 改成 60 秒节流 |
+| tbnetd 的 3 秒日志转发定时器 | 每 3 秒遍历几百个 App 容器并逐个 stat（一天 28800 次）→ 合并进 30 秒心跳 |
+
+另外：`-change` 通知以前**任何**开关变化都会把整个 SpringBoard 视图树递归走一遍，
+现在先比较「透明 Dock / 手势横条」两个值，没变就一次遍历都不做。
+
+### 结果
+
+- 安装包 190796 B → 169134 B（dylib 从约 300 KB 降到 273 KB）
+- 桌面进程少挂 5 组 hook（浮动 Dock / 最近使用的全部），且**没有任何一条挂在排版回调上**
+- arm64 / arm64e 双切片里：`SBFloatingDock*`、`_numberOfRecents`、`RecentAppCount`、
+  `numberOfPortraitColumns`、`viewWillLayoutSubviews` 全部为 0
 
 ---
 
@@ -921,8 +969,6 @@ dylib 是在 macOS 上用 `codesign --sign -` 做的 ad-hoc 签名。arm64e 切�
 | 隐藏底部手势横条 | hook `SBHomeGrabberView -setAlpha: / -layoutSubviews`，只把指示条透明度置 0，不拦截手势 | 高（只隐藏视觉，上滑手势不受影响） |
 | 控制中心真实关闭 Wi-Fi / 蓝牙 | 命中 `CCUILabeledRoundButton -buttonTapped:` 后调用 `SBWiFiManager` / `BluetoothManager` 的真实断电接口 | 中高（RealCC 同款思路；个别版本若系统限制断电调用，会退回普通行为，不报错） |
 | 透明 Dock | hook `SBDockView`，把 `backgroundView` / `_highlightView` 隐藏 | 高（与开源 DockController 同款做法，随时可逆） |
-| iPad 风格浮动 Dock | 让 SpringBoard 认为「支持浮动 Dock」并调整图标数/间距 | 中（近似实现；iPhone 上开启后布局细节可能不完美，关闭开关 + 注销即恢复原生） |
-| 浮动 Dock 最近使用图标 | 主页上直接四选一：关闭 / 1 个 / 2 个 / 3 个（1.2.1 起不再进二级菜单）。接管 `SBFloatingDockSuggestionsModel` 的 `maxSuggestions`（实时读偏好）、`_maxSuggestions` ivar（按真实宽度写，且在建模型 / 重建列表前就写好）、`setMaxSuggestions:`（系统回写时改成用户的值）、`recentsEnabled`（实时布尔）、`currentDisplayItems` / `currentRecentDisplayItems`（按原类型裁剪）；开关变更时立刻套用并在 0.5 秒后再套一次 | 中高 |
 | 禁用 Safari 地址栏网址自动补全 | 1.2.2 起分五层接管（同一个开关控制，关掉完全还原）：① `URLCompletionProvider` 的四个出口 + `CompletionList -topHitForString:`；② `UnifiedField` 的 top hit 反射；③ 类名含 `URLCompletion` 的 `getBestMatchesForTypedString…completionHandler:`；④ `URLCompletionDatabase` 兜底；⑤ **按关键字扫全进程**（不点名），命中即接管，含 `set…Completion…` 这类 void setter。**1.2.3 修掉真正的拦路石：Safari 沙盒读不到开关（channel=0），改用 `notify_set_state` 跨沙盒状态通道**；另有「Safari 探针」和「重启 Safari」两个按钮用于确认注入与刷新进程 | 中（前几版一直无效：方法名靠头文件猜、类名靠点名、开关在 Safari 里读不到 —— 三条都已修） |
 | 隐藏「未知部件 / 无法验证」 | 在设置进程里过滤含「未知部件 / 无法验证 / 服务历史…」的 specifier 行 | 高（纯显示层过滤，带误伤保护：一次删超过 6 行就放弃） |
 | 真实电池健康显示 | 直接读 IOKit `AppleSmartBattery`（设计容量 / 满充容量 / 循环 / 温度 / 序列号）显示在本插件页面 | 高（系统「电池健康」页面本身被硬件配对锁定时无法伪造） |
@@ -1179,12 +1225,12 @@ MobileSafari（沙盒内，任何 App 都能调 notify_get_state）
 
 ## 二、安装
 
-1. 用 Sileo / Zebra 打开 `com.zengyong.ios16toolbox_1.3.0_iphoneos-arm64.deb` → 安装；
+1. 用 Sileo / Zebra 打开 `com.zengyong.ios16toolbox_1.4.0_iphoneos-arm64.deb` → 安装；
    或者 Filza 里点开 deb → 用 Sileo 打开。
 2. 安装完成后**注销一次桌面**（Sileo 会提示「重启 SpringBoard」，或打开 Dopamine 点「注销」）。
 3. 打开 `设置` → 最下方出现 **「iOS16 工具箱」**，逐项打开开关。
    - 全部开关默认关闭。
-   - 「iPad 风格浮动 Dock」是唯一需要再注销一次才生效的开关。
+   - 「禁用 App 资源库」需要注销一次桌面才生效；其余开关拨完即生效。
 
 卸载：Sileo 里卸载本插件 → 注销桌面，所有改动自动消失（不改动任何系统文件）。
 
@@ -1246,7 +1292,7 @@ Safari：4 个 hook 已挂载
   Safari 还在跑旧进程（注销桌面不会杀掉它）。请从后台卡片上滑彻底关闭 Safari
   再重新打开，否则改多少次都不会生效 —— 这是前几版「Safari 功能永远没反应」
   最常见的原因。
-- 桌面异常（图标错位等）：先关掉「浮动 Dock」开关再注销；仍然异常就卸载插件。
+- 桌面异常（图标错位等）：先注销一次桌面；仍然异常就卸载插件。
 
 **不要同时安装**功能重叠的插件（RealCC、AppLibraryDisabler、DockController、
 各种 Dock 美化插件），会互相抢同一个 hook。
@@ -1407,11 +1453,12 @@ drwxr-xr-x  /var/jb/Library/PreferenceLoader/Preferences
 所有安装包都在 [`packages/`](packages/) 目录里，点文件名即可下载（也可以在 Sileo 里
 添加本地源 / 直接「用 Sileo 打开」下载下来的 deb）。
 
-**推荐装最新版 1.3.0** —— 浮动 Dock 按 FloatingDockXVI 的原理重写，删掉全部布局链 hook 与运行时改视图槽位。
+**推荐装最新版 1.4.0** —— 移除浮动 Dock 与最近使用图标，并清掉随之而来的全部运行时探针。
 
 | 版本 | 大小 | 说明 |
 |---|---|---|
-| **[1.3.0](packages/com.zengyong.ios16toolbox_1.3.0_iphoneos-arm64.deb)** | 190796 B | **推荐**。浮动 Dock 只剩 6 条 hook（与 FloatingDockXVI 一一对应）+ 1 个只读观测；透明 Dock 改在 Platter 的 `setBackgroundView:` 里做；不再 hook `SBDockView -layoutSubviews`、`viewDidLoad`，不再写 `_numberOfRecents`，不再按名字扫 recent getter |
+| **[1.4.0](packages/com.zengyong.ios16toolbox_1.4.0_iphoneos-arm64.deb)** | 169134 B | **推荐**。桌面进程少挂 5 组 hook；删掉浮动 Dock / 最近使用全部实现与探针（几何采样、ivar 清单、类清单转储、3 秒日志轮询）；透明 Dock 保留 |
+| [1.3.0](packages/com.zengyong.ios16toolbox_1.3.0_iphoneos-arm64.deb) | 190796 B | 浮动 Dock 按 FloatingDockXVI 重写（**仍错位**，仅存档） |
 | [1.2.15](packages/com.zengyong.ios16toolbox_1.2.15_iphoneos-arm64.deb) | 193336 B | 样式应用延后一拍（**仍错位**，仅存档） |
 | [1.2.14](packages/com.zengyong.ios16toolbox_1.2.14_iphoneos-arm64.deb) | 193012 B | 修掉切换最近使用开关偶发安全模式（仅存档） |
 | [1.2.13](packages/com.zengyong.ios16toolbox_1.2.13_iphoneos-arm64.deb) | 191958 B | 只读几何自检（行为零变化，仅存档） |
@@ -1435,8 +1482,8 @@ drwxr-xr-x  /var/jb/Library/PreferenceLoader/Preferences
 ### 校验下载到的包
 
 ```bash
-shasum -a 256 com.zengyong.ios16toolbox_1.3.0_iphoneos-arm64.deb
-# da45489e8920655b1dfb1cb296e35dc66b8b3ce819988ecb284cb7215dd6380c
+shasum -a 256 com.zengyong.ios16toolbox_1.4.0_iphoneos-arm64.deb
+# ee2dd17abcc6113abd5e81c86190a2410e6150cf2f06c6001a41fea37a2f5c44
 ```
 
 在 iPhone 上可以用 Filza 长按文件 → 属性查看大小，或直接用 Sileo 安装
