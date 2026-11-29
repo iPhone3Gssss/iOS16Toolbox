@@ -1326,6 +1326,219 @@ static void tb_suggVCViewDidLoad(id self, SEL _cmd) {
     }
 }
 
+// ---- 1.2.13：只读几何自检 ----
+//
+// 1.2.8 ~ 1.2.12 把「数量 / 槽位 / 集合 / 动画 / 图标间距」五条路全部排除了：
+//   · 选 1 个错位，选 3 个（= 系统默认值，一个数字都没改）照样错位；
+//   · 日志里 maxSuggestions / _maxSuggestions / _numberOfRecents 全程一致；
+//   · 间距已回归系统原值 17.00，仍旧错位；
+//   · 1.2.7 摘掉图层动画，无效。
+// 那就只剩「某个视图在过渡里先按旧方向算了一遍 frame」这一种可能。猜没有意义，
+// 直接把那一刻的视图几何打出来：
+//   · 只读 class / 窗口坐标 frame / 缩放 / hidden / 容量 / 方向适配标志；
+//   · 不写任何属性、不调 layout、不请求任何会重算的东西；
+//   · 每次 Dock 出现最多 6 条（前 4 次 + 0.10s / 0.35s 各一张），
+//     每条最多 22 行，内容完全相同就跳过。
+// 这批日志只用于定位，不带任何行为改变。
+static NSInteger gTBGeoBurst = 0;
+static CFAbsoluteTime gTBGeoBurstAt = 0;
+static NSInteger gTBGeoTotal = 0;
+static NSString *gTBGeoLastText = nil;
+
+static BOOL TBGeoInteresting(const char *name) {
+    if (!name) return NO;
+    return (strstr(name, "Dock") != NULL || strstr(name, "Platter") != NULL ||
+            strstr(name, "Suggest") != NULL || strstr(name, "IconList") != NULL ||
+            strstr(name, "IconView") != NULL);
+}
+
+static long long TBGeoReadInt(id obj, const char *selName) {
+    SEL sel = sel_registerName(selName);
+    if (!obj || ![(id)obj respondsToSelector:sel]) return -1;
+    @try {
+        return (long long)((unsigned long long (*)(id, SEL))objc_msgSend)(obj, sel);
+    } @catch (__unused NSException *e) {}
+    return -1;
+}
+
+// bool 返回值必须按 BOOL 读：arm64 上小整数返回只保证低位有效，
+// 当成 unsigned long long 读会把高位垃圾当成 true。
+static BOOL TBGeoReadBool(id obj, const char *selName) {
+    SEL sel = sel_registerName(selName);
+    if (!obj || ![(id)obj respondsToSelector:sel]) return NO;
+    @try {
+        return ((BOOL (*)(id, SEL))objc_msgSend)(obj, sel);
+    } @catch (__unused NSException *e) {}
+    return NO;
+}
+
+static id TBGeoReadObj(id obj, const char *selName) {
+    SEL sel = sel_registerName(selName);
+    if (!obj || ![(id)obj respondsToSelector:sel]) return nil;
+    @try {
+        return ((id (*)(id, SEL))objc_msgSend)(obj, sel);
+    } @catch (__unused NSException *e) {}
+    return nil;
+}
+
+// 在视图树里找第一个类名包含 needle 的视图（先父后子，所以拿到的是最外层那个）。
+static UIView *TBGeoFindView(UIView *root, const char *needle, int depth, NSInteger *visited) {
+    if (!root || depth < 0 || *visited >= 6000) return nil;
+    (*visited)++;
+    const char *cn = class_getName([root class]);
+    if (cn && strstr(cn, needle)) return root;
+    for (UIView *sub in root.subviews) {
+        UIView *hit = TBGeoFindView(sub, needle, depth - 1, visited);
+        if (hit) return hit;
+    }
+    return nil;
+}
+
+static void TBGeoWalk(UIView *view, int depth, NSMutableString *out,
+                      NSInteger *lines, NSInteger *visited) {
+    if (!view || depth < 0 || *lines >= 22 || *visited >= 6000) return;
+    (*visited)++;
+
+    const char *cn = class_getName([view class]);
+
+    // 图标视图是叶子，记一行就够了，不再往下翻。
+    BOOL isIconView = (cn && strstr(cn, "IconView") != NULL);
+
+    if (TBGeoInteresting(cn)) {
+        CGRect win = [view convertRect:view.bounds toView:nil];
+        CGAffineTransform t = view.transform;
+        double sx = sqrt(t.a * t.a + t.c * t.c);
+        double sy = sqrt(t.b * t.b + t.d * t.d);
+
+        NSMutableString *extra = [NSMutableString string];
+        if (cn && strstr(cn, "IconList") != NULL) {
+            // maximumIconCount 是个可能触发惰性布局度量的 getter，
+            // 每个类只问一次，避免在过渡动画里反复惊动它。
+            static NSMutableSet *probed = nil;
+            NSString *clsKey = [NSString stringWithUTF8String:cn];
+            long long cap = -2;
+            if (!probed) probed = [NSMutableSet set];
+            if (clsKey && ![probed containsObject:clsKey]) {
+                [probed addObject:clsKey];
+                cap = TBGeoReadInt(view, "maximumIconCount");
+            }
+            // 这两个只读 ivar / 标志位，问多少次都不会有副作用
+            int adap = TBGeoReadBool(view, "adaptsOrientationToTraitCollection") ? 1 : 0;
+            int vert = TBGeoReadBool(view, "isVertical") ? 1 : 0;
+            if (cap >= 0) [extra appendFormat:@" cap=%lld", cap];
+            [extra appendFormat:@" 适配方向=%d 竖排=%d", adap, vert];
+        }
+        if (cn && (strstr(cn, "IconList") != NULL || strstr(cn, "IconView") != NULL)) {
+            id loc = TBGeoReadObj(view, "iconLocation");
+            if ([loc isKindOfClass:[NSString class]]) [extra appendFormat:@" %@", loc];
+        }
+
+        // 「布局算出来的目标值」和「屏幕上此刻实际画在哪」经常不一样（动画途中）。
+        // 两个都记，才能分清是布局算错了，还是动画还没走到位。
+        NSString *dyn = @"";
+        CALayer *pl = view.layer.presentationLayer;
+        if (pl) {
+            CGRect f = view.layer.frame;
+            CGRect p = pl.frame;
+            if (fabs(p.origin.x - f.origin.x) > 0.5 || fabs(p.origin.y - f.origin.y) > 0.5 ||
+                fabs(p.size.width - f.size.width) > 0.5 || fabs(p.size.height - f.size.height) > 0.5) {
+                dyn = [NSString stringWithFormat:@" 屏幕中(%.0f,%.0f %.0fx%.0f)",
+                       p.origin.x, p.origin.y, p.size.width, p.size.height];
+            }
+        }
+
+        [out appendFormat:@"%@ (%.0f,%.0f %.0fx%.0f) s%.2f/%.2f%@%@%@",
+             [NSString stringWithUTF8String:cn ? cn : "?"],
+             win.origin.x, win.origin.y, win.size.width, win.size.height, sx, sy,
+             view.hidden ? @" 隐藏" : @"", extra, dyn];
+        (*lines)++;
+        [out appendString:@"\n"];
+    }
+
+    if (isIconView) return;
+    for (UIView *sub in view.subviews) {
+        if (*lines >= 22) break;
+        TBGeoWalk(sub, depth - 1, out, lines, visited);
+    }
+}
+
+static void TBDockGeoCapture(NSString *tag) {
+    if (gTBGeoTotal >= 72) return;
+
+    @try {
+        UIApplication *app = [UIApplication sharedApplication];
+        NSMutableArray *roots = [NSMutableArray array];
+        long long orient = -1;
+        @try {
+            id scenes = [app valueForKey:@"connectedScenes"];
+            if ([scenes isKindOfClass:[NSSet class]]) {
+                for (id scene in (NSSet *)scenes) {
+                    if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+                    for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+                        if (window.hidden || window.alpha < 0.05) continue;
+                        [roots addObject:window];
+                        if (orient < 0) orient = (long long)((UIWindowScene *)scene).interfaceOrientation;
+                    }
+                }
+            }
+        } @catch (__unused NSException *e) {}
+        if (roots.count == 0) {
+            @try {
+                id windows = [app valueForKey:@"windows"];
+                if ([windows isKindOfClass:[NSArray class]]) [roots addObjectsFromArray:(NSArray *)windows];
+            } @catch (__unused NSException *e) {}
+        }
+        if (roots.count == 0) return;
+
+        NSMutableString *out = [NSMutableString string];
+        NSInteger lines = 0, visited = 0;
+        for (UIView *root in roots) {
+            if (lines >= 22) break;
+            if (root.hidden || root.alpha < 0.05) continue;
+
+            // 先定位 Dock 容器，再从它往下翻。不能从窗口直接遍历 ——
+            // 首页那一堆 SBIconView 会先占满行数配额，根本走不到 Dock。
+            UIView *dock = TBGeoFindView(root, "FloatingDock", 10, &visited);
+            if (!dock) dock = TBGeoFindView(root, "Dock", 10, &visited);
+            if (!dock) continue;
+
+            [out appendFormat:@"窗口 %@ %.0fx%.0f → 容器 %@\n",
+                 NSStringFromClass([root class]), root.bounds.size.width, root.bounds.size.height,
+                 NSStringFromClass([dock class])];
+            TBGeoWalk(dock, 6, out, &lines, &visited);
+        }
+        if (lines == 0) return;
+        if (gTBGeoLastText && [gTBGeoLastText isEqualToString:out]) return;   // 一模一样就不重复写
+        gTBGeoLastText = [out copy];
+        gTBGeoTotal++;
+
+        // 一次写完（一次落盘），不要 22 行各写一次 ——
+        // 这个 hook 跑在 Dock 出现的那几十毫秒里，日志本身不能变成干扰源。
+        NSString *text = [NSString stringWithFormat:@"%@ 方向=%lld\n%@", tag, orient, out];
+        TBLog(@"geo", @"%@", text);
+    } @catch (__unused NSException *e) {}
+}
+
+// 一次「Dock 出现」里被调用 4~6 次，这里取前 4 次；
+// 另外在 +0.10s / +0.35s 各补一张，覆盖「动画走完之后」的状态。
+static void TBDockGeoDump(NSString *tag) {
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now - gTBGeoBurstAt > 0.9) gTBGeoBurst = 0;   // 上一轮出现已经过去 → 计数重来
+    gTBGeoBurstAt = now;
+    if (gTBGeoBurst >= 4) return;
+    gTBGeoBurst++;
+
+    if (gTBGeoBurst == 1 && tag.length) {
+        NSString *t1 = [tag stringByAppendingString:@" +0.10s"];
+        NSString *t2 = [tag stringByAppendingString:@" +0.35s"];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.10 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ TBDockGeoCapture(t1); });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ TBDockGeoCapture(t2); });
+    }
+    TBDockGeoCapture(tag);
+}
+
 // Dock 出现：只观测，一行都不改。
 // 1.2.8 起容量在 init 时就定死了，这里不需要再写 ivar、也不需要摘动画。
 static void (*tb_orig_dockDidBecomeVisible)(id, SEL);
@@ -1354,6 +1567,7 @@ static void tb_dockDidBecomeVisible(id self, SEL _cmd) {
     TBLog(@"dock", @"Dock 出现：容量 %ld（maxSuggestions 现存 %lld）",
           (long)TBRecentCountProvider(), TBReadMaxSuggestionsIvar(self));
     TBLogDockCounts(self, @"Dock 出现");
+    TBDockGeoDump(@"Dock 出现");
 }
 
 // 直接调原始实现重建列表（不装 hook，避免和我们自己互相递归）。
@@ -1600,9 +1814,39 @@ void TBIInstallSpringBoardHooks(void) {
     // 关掉的时候一行 hook 都不存在，桌面 100% 保持原生。
     if (TBool(kFloatingDock)) {
         TB_TRY_HOOK(cls, "SBFloatingDockController", "isFloatingDockSupported", 2, tb_floatingDockSupported, &tb_orig_floatingDockSupported, YES);
-        TB_TRY_HOOK(cls, "SBRootFolder", "supportsDock", 2, tb_rootFolderSupportsDock, &tb_orig_rootFolderSupportsDock, NO);
-        TB_TRY_HOOK(cls, "SBRootFolderWithDock", "supportsDock", 2, tb_rootFolderWithDockSupportsDock, &tb_orig_rootFolderWithDockSupportsDock, NO);
-        TB_TRY_HOOK(cls, "SBFloatingDockIconListView", "maxIcons", 2, tb_floatingDockMaxIcons, &tb_orig_floatingDockMaxIcons, YES);
+
+        // ★ 1.2.13：这两条是「我们比对照实现 FloatingDockXVI 多出来」的 hook。
+        //   以前只累加计数、不写日志，等于不知道它们到底装上没有 ——
+        //   而定位错位的第一步，就是先确定自己究竟改了什么。逐条写明。
+        {
+            struct {
+                const char *clsName;
+                const char *selName;
+                BOOL isClass;
+                IMP repl;
+                IMP *orig;
+            } items[] = {
+                { "SBRootFolder",               "supportsDock", NO,  (IMP)tb_rootFolderSupportsDock,         (IMP *)&tb_orig_rootFolderSupportsDock },
+                { "SBRootFolderWithDock",       "supportsDock", NO,  (IMP)tb_rootFolderWithDockSupportsDock, (IMP *)&tb_orig_rootFolderWithDockSupportsDock },
+                { "SBFloatingDockIconListView", "maxIcons",     YES, (IMP)tb_floatingDockMaxIcons,           (IMP *)&tb_orig_floatingDockMaxIcons },
+            };
+            for (size_t i = 0; i < sizeof(items) / sizeof(items[0]); i++) {
+                Class c = objc_getClass(items[i].clsName);
+                if (!c) {
+                    TBLog(@"dock", @"  %s 不存在（跳过）", items[i].clsName);
+                    continue;
+                }
+                total++;
+                if (TBInstallHook(c, items[i].selName, 2, items[i].repl, items[i].orig, items[i].isClass)) {
+                    attached++;
+                    TBLog(@"dock", @"  %s %c%s 已接管", items[i].clsName,
+                          items[i].isClass ? '+' : '-', items[i].selName);
+                } else {
+                    TBLog(@"dock", @"  %s %c%s 未接管（方法不存在或签名不符，已跳过）", items[i].clsName,
+                          items[i].isClass ? '+' : '-', items[i].selName);
+                }
+            }
+        }
         TB_TRY_HOOK(cls, "SBFloatingDockView", "maximumInterIconSpacing", 2, tb_floatingDockSpacing, &tb_orig_floatingDockSpacing, NO);
 
         // ★ 1.2.12：recentsEnabled 的 setter。

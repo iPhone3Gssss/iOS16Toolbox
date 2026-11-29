@@ -4,7 +4,7 @@ iPhone 13 Pro · iOS 16.6.1 · Dopamine 3.0.13（rootless）适配的整合插�
 一个插件、一个设置入口，每个功能一个独立开关。
 
 - 包名：`com.zengyong.ios16toolbox`
-- 版本：1.2.12
+- 版本：1.2.13
 - 架构：`iphoneos-arm64`（arm64 + arm64e 双切片，rootless 路径 `/var/jb`）
 - 依赖：无第三方运行时依赖（不链接 CydiaSubstrate / libhooker，只用系统库）
 - 下载：<https://github.com/iPhone3Gssss/iOS16Toolbox> → `packages/` 目录，或见文末「版本与下载」
@@ -13,6 +13,39 @@ iPhone 13 Pro · iOS 16.6.1 · Dopamine 3.0.13（rootless）适配的整合插�
 > Safari 禁用网址自动补全的实现原理单独写在下面「一·五」一节。
 
 ---
+
+## 0-0000000000. 1.2.13：不再猜了，把那一刻的几何量出来（只读，行为零变化）
+
+1.2.8 到 1.2.12 一共改了三处「值」（容量注入、槽位纠正、图标间距），五次都被
+真机否定。1.2.13 **不改任何行为**，只加两样只读探针：
+
+| # | 探针 | 输出 |
+|---|---|---|
+| 1 | Dock 出现的那一刻，把 Dock 容器整棵子树里所有 `*Dock*` / `*Suggest*` / `*IconList*` / `*IconView*` 的**窗口坐标、缩放、hidden、容量、是否随方向变化**记到日志 | `geo` 分组 |
+| 2 | 我们比参照实现多出来的三个 hook（`SBRootFolder -supportsDock`、`SBRootFolderWithDock -supportsDock`、`+[SBFloatingDockIconListView maxIcons]`）到底装上没有 | `dock` 分组 |
+
+第 1 条为了分清两种完全不同的病因，会同时记两套坐标：
+
+- **布局目标值**（`view.layer.frame`）—— 系统认为图标该在哪；
+- **屏幕上此刻真实画在哪**（`presentationLayer.frame`）—— 用户眼睛看到的。
+
+两者不一致 → 是动画还没走到位；两者一致但位置都不对 → 是布局算错了。
+
+采样点：Dock 出现时的前 4 次回调，外加 `+0.10s` / `+0.35s` 两张。
+每次出现最多 6 张快照、每张最多 22 行，内容完全相同就丢弃（不刷屏）。
+
+安全性：全部只读 —— 不写任何属性、不调用 layout、不接管任何布局方法；
+`maximumIconCount` 这个可能触发惰性度量的 getter 每个类只问一次。
+危险 selector（`numberOfPortraitColumns` / `viewWillLayoutSubviews`）在产物里
+双切片仍然为 0。
+
+### 顺带请做一次 30 秒的对照实验
+
+把设置里的「最近使用」临时改成 **关闭**，再复现一次「横屏 → 竖屏 → 回桌面」：
+
+- **关闭后不错位** → 错位只和「最近使用」这一块有关，方向明确；
+- **关闭后照样错位** → 跟最近使用完全无关，是浮动 Dock 本身的几何问题，
+  那就该往 Dock 容器/platter 那条线查，而不是继续在 recents 上花时间。
 
 ## 0-000000000. 1.2.12 修了什么（删掉写死的图标间距；让「最近使用」开关的 ivar 与 getter 一致）
 
@@ -980,7 +1013,7 @@ MobileSafari（沙盒内，任何 App 都能调 notify_get_state）
 
 ## 二、安装
 
-1. 用 Sileo / Zebra 打开 `com.zengyong.ios16toolbox_1.2.12_iphoneos-arm64.deb` → 安装；
+1. 用 Sileo / Zebra 打开 `com.zengyong.ios16toolbox_1.2.13_iphoneos-arm64.deb` → 安装；
    或者 Filza 里点开 deb → 用 Sileo 打开。
 2. 安装完成后**注销一次桌面**（Sileo 会提示「重启 SpringBoard」，或打开 Dopamine 点「注销」）。
 3. 打开 `设置` → 最下方出现 **「iOS16 工具箱」**，逐项打开开关。
@@ -1208,12 +1241,12 @@ drwxr-xr-x  /var/jb/Library/PreferenceLoader/Preferences
 所有安装包都在 [`packages/`](packages/) 目录里，点文件名即可下载（也可以在 Sileo 里
 添加本地源 / 直接「用 Sileo 打开」下载下来的 deb）。
 
-**推荐装最新版 1.2.12** —— 取消写死的图标间距（最后一个自造几何常量），并让「最近使用」
-开关的 ivar 与 getter 保持一致。
+**推荐装最新版 1.2.13** —— 只加只读几何探针（行为零变化），用于把「错位」钉到具体视图上。
 
 | 版本 | 大小 | 说明 |
 |---|---|---|
-| **[1.2.12](packages/com.zengyong.ios16toolbox_1.2.12_iphoneos-arm64.deb)** | 185396 B | **推荐**。图标间距回归系统原值；`recentsEnabled` 的 getter+setter 一起接管并对齐 ivar；日志不再调用 `currentDisplayItems` |
+| **[1.2.13](packages/com.zengyong.ios16toolbox_1.2.13_iphoneos-arm64.deb)** | 191468 B | **推荐（诊断版）**。Dock 出现时记录真实几何 + 屏幕实际位置；逐条记录额外 hook 是否装上 |
+| [1.2.12](packages/com.zengyong.ios16toolbox_1.2.12_iphoneos-arm64.deb) | 185396 B | 图标间距回归系统原值；`recentsEnabled` getter+setter 一起接管（**仍错位**，仅存档） |
 | [1.2.11](packages/com.zengyong.ios16toolbox_1.2.11_iphoneos-arm64.deb) | 184798 B | `viewDidLoad` 前后纠正槽位 + 只读 ivar 自检（**仍错位**，仅存档） |
 | [1.2.10](packages/com.zengyong.ios16toolbox_1.2.10_iphoneos-arm64.deb) | 182892 B | 撤回 1.2.9 的布局链 hook（**仍错位**，仅存档） |
 | [1.2.9](packages/com.zengyong.ios16toolbox_1.2.9_iphoneos-arm64.deb) | 184460 B | **会导致安全模式，请勿安装**（仅存档） |
@@ -1233,8 +1266,8 @@ drwxr-xr-x  /var/jb/Library/PreferenceLoader/Preferences
 ### 校验下载到的包
 
 ```bash
-shasum -a 256 com.zengyong.ios16toolbox_1.2.12_iphoneos-arm64.deb
-# 6904644d1f0a35198b0a7cf6c589671ccd113a8d30c6b783d34a9441e5cc6420
+shasum -a 256 com.zengyong.ios16toolbox_1.2.13_iphoneos-arm64.deb
+# 6f768f39a8b523722b809ebc7cb1b529e6ce0d991ab11d27d27578543b087d4b
 ```
 
 在 iPhone 上可以用 Filza 长按文件 → 属性查看大小，或直接用 Sileo 安装
