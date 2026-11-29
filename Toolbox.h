@@ -21,7 +21,7 @@
 // 不带 CFBundleShortVersionString，读不到就退到 1.1.0 —— 之前诊断页显示
 // 「插件版本 1.1.0」就是这么来的。改成一个唯一的编译期常量，主程序 / 设置页
 // / 诊断页都读它，不会再对不上。
-#define TB_VERSION_STRING @"1.5.1"
+#define TB_VERSION_STRING @"1.6.0"
 
 // 设置页要主动发出的一条 Darwin 通知：让桌面立刻重算一次「今天要不要响」。
 #define TB_NOTIFY_WORKDAY_SYNC    @"com.zengyong.ios16toolbox/workdaysync"
@@ -65,8 +65,13 @@ FOUNDATION_EXPORT BOOL TBStateChannelValid(void);      // 有没有收到过有�
 FOUNDATION_EXPORT BOOL TBIsSpringBoard(void);
 FOUNDATION_EXPORT BOOL TBIsPreferences(void);
 FOUNDATION_EXPORT BOOL TBIsSafari(void);
+FOUNDATION_EXPORT BOOL TBIsClockApp(void);
 
 // ---- 安全 hook ----
+// 通用安装器：类/方法必须真实存在，参数个数（含 self + _cmd）必须一致，
+// 否则直接放弃。Hooks.m 与 HooksClock.m 共用。
+FOUNDATION_EXPORT BOOL TBInstallHook(Class cls, const char *selName, unsigned int expectedArgs,
+                                     IMP replacement, IMP *original, BOOL asClassMethod);
 // 只处理「无参 + 返回布尔」的 getter：存在性、参数个数、返回类型全部校验，
 // 不符合就直接放弃并返回 NO。
 FOUNDATION_EXPORT BOOL TBHookBOOLGetterEx(Class cls, const char *selName, BOOL asClassMethod, NSString *pref);
@@ -102,14 +107,23 @@ FOUNDATION_EXPORT void TBNoteSafariPrefState(int channel, BOOL on);
 // layer: 0=取数据出口 1=地址栏反射 2=proxy/snapshot 3=关键字扫描
 FOUNDATION_EXPORT void TBNoteSafariLayerCount(int layer, NSInteger count);
 
-// ---- 1.5.0 新增：工作日（含调休）闹钟 ----
+// ---- 1.6.0：工作日（含调休）闹钟 ----
+// 1.5.x 的做法是「闹钟名称里写「工作日」，插件偷偷开关这个闹钟」，用户看不见也管不住。
+// 1.6.0 改成仿 iOS 27 原生的形态：**时钟 App 的「重复」里多一个「工作日（含调休）」**。
 // 分工：
-//   · tbnetd（root、无沙盒）负责联网取国内法定节假日数据，写进下面的缓存文件；
-//   · 桌面（SpringBoard，自带 com.apple.private.mobiletimerd 权限）负责把
-//     「名称含『工作日』」的系统闹钟打开或关闭 —— 只有它才能跟 mobiletimerd 通信。
-// 桌面这一侧只做「读 plist 字典 + 比较字符串 + 一次 XPC」，不 hook 任何热路径。
+//   · tbnetd（root、无沙盒）联网取国内法定节假日数据，写进下面的缓存文件；
+//   · 时钟 App（com.apple.mobiletimer）里的重复选项负责「让用户选」，
+//     选完把这个闹钟的 ID 记进 workdayalarms 域（HooksClock.m）；
+//   · 桌面（SpringBoard，自带 com.apple.private.mobiletimerd 权限）负责按节假日
+//     维护这些闹钟的 repeatSchedule 位掩码 —— 只有它才能跟 mobiletimerd 通信。
+// 桌面这一侧不 hook 任何方法，只做「读字典 + 算 7 个日期 + 最多一次 XPC」。
 #define TB_HOLIDAY_PATH @"/var/mobile/Library/Preferences/com.zengyong.ios16toolbox.holidays.plist"
 #define TB_WORKDAY_STATUS_PATH @"/var/mobile/Library/Preferences/com.zengyong.ios16toolbox.workday.plist"
+// 标记集合走 cfprefsd 而不是直接读写文件：时钟 App 是沙盒进程，
+// 直接开 /var/mobile/Library/Preferences 下的文件会被拒，而 cfprefsd 不受这个限制。
+#define TB_WORKDAY_DOMAIN        @"com.zengyong.ios16toolbox.workdayalarms"
+// 时钟 App 点完「工作日（含调休）」立刻让桌面重算一次（不用等 30 分钟心跳）。
+#define TB_NOTIFY_WORKDAY_CHANGED @"com.zengyong.ios16toolbox/workdaychanged"
 
 FOUNDATION_EXPORT void TBWorkdayStart(void);          // 桌面启动时调用一次
 FOUNDATION_EXPORT void TBWorkdayApplyNow(BOOL force); // 立刻重算并应用
@@ -117,6 +131,17 @@ FOUNDATION_EXPORT void TBWorkdayRecordStatus(NSString *todayKey, BOOL todayWorkd
                                             NSString *targetKey, BOOL targetWorkday,
                                             BOOL alarmOn, NSInteger matched,
                                             NSInteger changed, NSString *note);
+
+// 下面这几个是时钟 App 与桌面共用的：
+FOUNDATION_EXPORT BOOL TBWorkdayFeatureEnabled(void);   // 设置里的总开关（读不到按开处理）
+FOUNDATION_EXPORT NSArray<NSString *> *TBWorkdayMarkedIDs(void);
+FOUNDATION_EXPORT BOOL TBWorkdayAlarmMarked(NSString *alarmID);
+FOUNDATION_EXPORT void TBWorkdayMarkAlarm(NSString *alarmID, BOOL marked);
+// 未来 7 天里每个 weekday 该不该响的位掩码（周日=bit0 … 周六=bit6）。
+// 返回 0 表示未来 7 天全是休息日，调用方要退回「周一至周五 + 临时静音」。
+FOUNDATION_EXPORT uint64_t TBWorkdayMaskForNextSevenDays(void);
+// 时钟 App 里安装重复选项（HooksClock.m）。
+FOUNDATION_EXPORT void TBIInstallClockHooks(void);
 // Safari 装完 hook 后把「装了几项」报给桌面：0 项说明类名又对不上，不是开关的问题。
 FOUNDATION_EXPORT void TBNoteSafariHookCount(NSInteger count);
 

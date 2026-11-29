@@ -695,7 +695,7 @@ static void TBAppend(NSMutableArray *array, id object) {
                                                      (__bridge CFStringRef)TB_NOTIFY_WORKDAY_SYNC,
                                                      NULL, NULL, true);
                 [self tb_alert:@"已让桌面重新检查一次。\n\n"
-                             @"退出这一页再进来，就能看到最新的「今天」与闹钟状态。"];
+                             @"退出这一页再进来，就能看到最新的「今天」「明天」与使用中的闹钟数。"];
             } @catch (__unused NSException *e) {}
             return;
         }
@@ -726,9 +726,9 @@ static void TBAppend(NSMutableArray *array, id object) {
 
 - (NSString *)tb_workdaySummary {
     NSMutableString *out = [NSMutableString stringWithString:
-        @"在「时钟」里建一个闹钟：名称带上「工作日」（如「工作日 7:00」），"
-        @"重复要选「每天」—— 只勾周一到周五的话，调休上班的那天它不会响。"
-        @"回来打开开关即可：放假和周末自动关，调休上班日自动开。"];
+        @"打开开关后，在「时钟」新建或编辑闹钟 →「重复」→ 勾选「工作日（含调休）」。\n"
+        @"之后不用再管：法定节假日与周末自动不响，调休上班日照常响；"
+        @"闹钟本身一直是开着的，不会自己变成「已关闭」。"];
 
     // 桌面写下的判定结果
     @try {
@@ -747,11 +747,11 @@ static void TBAppend(NSMutableArray *array, id object) {
                 [out appendFormat:@"\n\n今天 %@：%@", today, todayWorkday ? @"工作日" : @"休息日"];
             }
             if (target.length) {
-                [out appendFormat:@"\n已就绪 %@：%@ · 闹钟%@",
-                 target, targetWorkday ? @"上班" : @"休息", alarmOn ? @"开启" : @"关闭"];
+                [out appendFormat:@"\n明天 %@：%@ · 闹钟%@",
+                 target, targetWorkday ? @"上班" : @"休息", alarmOn ? @"会响" : @"不响"];
             }
             if (matched > 0) {
-                [out appendFormat:@"\n识别到 %ld 个「工作日」闹钟", (long)matched];
+                [out appendFormat:@"\n已有 %ld 个闹钟在用「工作日（含调休）」", (long)matched];
             }
             if (note.length) [out appendFormat:@"\n%@", note];
         }
@@ -806,8 +806,10 @@ static void TBAppend(NSMutableArray *array, id object) {
                                   @"装好后请从后台彻底关闭 Safari 再打开一次（插件随进程加载）。"]);
     TBAppend(list, [self tb_switch:@"禁用网址自动补全" key:kDisableAutoFill]);
 
-    // ---------- 工作日闹钟（1.5.0 新增） ----------
-    TBAppend(list, [self tb_group:@"工作日闹钟（含调休）" footer:[self tb_workdaySummary]]);
+    // ---------- 工作日（含调休）闹钟 ----------
+    // 1.6.0：改成仿 iOS 27 的形态 —— 选项放在时钟 App 的「重复」里，
+    // 这里只负责总开关与状态显示。1.5.x 的「名称里写工作日」已经废弃。
+    TBAppend(list, [self tb_group:@"工作日（含调休）闹钟" footer:[self tb_workdaySummary]]);
     TBAppend(list, [self tb_switch:@"按法定节假日自动开关" key:kWorkdayAlarm]);
     TBAppend(list, [self tb_button:@"立即检查一次" action:nil id:TBRowWorkdaySync]);
 

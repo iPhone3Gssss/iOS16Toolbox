@@ -13,6 +13,8 @@
 			<string>com.apple.Preferences</string>
 			<string>com.apple.mobilesafari</string>
 			<string>com.apple.SafariViewService</string>
+			<!-- 1.6.0：时钟 App 的「重复」里加「工作日（含调休）」 -->
+			<string>com.apple.mobiletimer</string>
 		</array>
 		<!--
 		  1.2.1 新增：再按可执行文件名匹配一次。

@@ -39,6 +39,10 @@ static void TBInitialize(void) {
                 // 现在 hook 一定在，是否真的过滤由回调里实时读开关决定：
                 // 开关关着时就是一次原样返回，不改任何东西。
                 TBIInstallPreferencesHooks();
+            } else if (TBIsClockApp()) {
+                // 1.6.0：时钟里的「工作日（含调休）」重复选项。
+                // 只改 UITableView 的数据源方法，不碰布局与生命周期。
+                TBIInstallClockHooks();
             } else if (TBIsSafari()) {
                 TBIInstallSafariHooks();
             }

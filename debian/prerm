@@ -33,10 +33,13 @@ if [ -n "$LC" ]; then
     "$LC" remove com.zengyong.ios16toolbox.netd 2>/dev/null
 fi
 
-# 3) 清掉工作日闹钟的三份运行时文件：节假日缓存、判定状态、匹配过的闹钟 ID。
+# 3) 清掉工作日闹钟的运行时文件：节假日缓存、判定状态、匹配过的闹钟 ID。
 #    都不含用户设置，留着只会在重装后显示上一次的结论。
+#    1.6.0 起「哪些闹钟选了工作日（含调休）」存在 cfprefsd 的独立域里，
+#    装回去的时候如果是空的，时钟里那几行会退回普通重复 —— 正是我们想要的。
 rm -f /var/mobile/Library/Preferences/com.zengyong.ios16toolbox.holidays.plist 2>/dev/null
 rm -f /var/mobile/Library/Preferences/com.zengyong.ios16toolbox.workday.plist 2>/dev/null
 rm -f /var/mobile/Library/Preferences/com.zengyong.ios16toolbox.workdayids.plist 2>/dev/null
+rm -f /var/mobile/Library/Preferences/com.zengyong.ios16toolbox.workdayalarms.plist 2>/dev/null
 
 exit 0

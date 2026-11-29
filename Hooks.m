@@ -20,7 +20,7 @@
 
 // expectedArgs == 0 表示不校验参数个数；否则必须严格一致
 // （例如 buttonTapped: 必须是 self + _cmd + 1 个参数）。
-static BOOL TBInstallHook(Class cls,
+BOOL TBInstallHook(Class cls,
                           const char *selName,
                           unsigned int expectedArgs,
                           IMP replacement,

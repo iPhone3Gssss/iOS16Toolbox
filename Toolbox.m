@@ -57,6 +57,16 @@ BOOL TBIsPreferences(void) {
     return cached == 1;
 }
 
+// 时钟 App（com.apple.mobiletimer）。进程名是 MobileTimer，
+// 不能用 bundle id 判定：注入的是 dylib，mainBundle 不一定还是宿主 App。
+BOOL TBIsClockApp(void) {
+    static int cached = -1;
+    if (cached >= 0) return cached == 1;
+    NSString *name = [[NSProcessInfo processInfo] processName];
+    cached = [name isEqualToString:@"MobileTimer"] ? 1 : 0;
+    return cached == 1;
+}
+
 BOOL TBIsSafari(void) {
     static int cached = -1;
     if (cached >= 0) return cached == 1;
@@ -1313,12 +1323,33 @@ static void TBOnSafariLayerCount(CFNotificationCenterRef center, void *observer,
 
 #pragma mark - 工作日（含调休）闹钟
 
-// 只在桌面进程里跑。原因：
-//   · SpringBoard 自带 com.apple.private.mobiletimerd 权限，是唯一既能
-//     跟 mobiletimerd 通信、又不用注入守护进程的地方；
-//   · 这里不 hook 任何方法，只做「读字典 → 比时间 → 发一次 XPC」。
-// 任何一步拿不到（类没有、方法名不对、连接没建好）就放弃并写下原因，
-// 绝不影响桌面本身，也绝不会让系统闹钟数据变成半截状态。
+// ─────────────────────────────────────────────────────────────────────────────
+//  1.6.0 实现说明（改之前请先读完这一段）
+//
+//  repeatSchedule 是 7 个 weekday 位（周日 = bit0 … 周六 = bit6），系统每到
+//  一个 weekday 就按「这一位是 1 吗」决定响不响。它表达不了「法定节假日」
+//  这种按日期变化的东西。
+//
+//  但未来 7 天恰好把 7 个 weekday 各覆盖一次，于是：
+//        第 i 天要不要响  →  写进「第 i 天那个 weekday」的位
+//  这样算出来的掩码能让接下来 7 天全部正确。每过一天窗口往前滑一天，
+//  重算一次即可。任何时刻重算都是对的 —— 不依赖「闹钟响过之后」这个时间点，
+//  也不依赖深夜定时器（设备睡着时定时器根本不走）。
+//
+//  好处：闹钟在时钟里永远是「开着」的，跟 iOS 27 原生的表现一致 ——
+//  假期只是不响，并不是被关掉。1.5.x 那种偷偷关开关的做法会被用户看见，
+//  也会跟手动操作打架，已经废弃。
+//
+//  唯一表达不了的是「未来 7 天全是休息日」（国庆 + 中秋可能连休 8 天）：
+//  那时掩码是 0，而 0 = 不重复 = 一次性闹钟，语义会被改坏。
+//  这种情况退回「周一至周五 + 临时静音」，并且只静音我们之前开着的那些，
+//  用户在时钟里主动关掉的不会被我们打开。
+//
+//  两个进程的分工：
+//    · 时钟 App 只负责「让用户选」和「记下 ID」（HooksClock.m），
+//      不读节假日表、不算掩码 —— 它是沙盒进程，少碰一样东西少一份风险；
+//    · 桌面负责算掩码、写回闹钟。
+// ─────────────────────────────────────────────────────────────────────────────
 
 // 固定按北京时间判定：节假日表本身就是按北京时间排的日期。
 static NSCalendar *TBWorkdayCalendar(void) {
@@ -1371,7 +1402,7 @@ static NSDictionary *TBHolidayDays(void) {
     return cached;
 }
 
-// 有数据的日子以数据为准（1=放假，0=调休上班）；没有数据按周一到周五。
+// 有数据的日子以数据为准（1 = 放假，0 = 调休上班）；没有数据按周一到周五。
 static BOOL TBWorkdayIsWorkday(NSDate *date, NSDictionary *days) {
     if (!date) return NO;
 
@@ -1385,23 +1416,159 @@ static BOOL TBWorkdayIsWorkday(NSDate *date, NSDictionary *days) {
     return (weekday >= 2 && weekday <= 6);
 }
 
+// NSCalendar 的 weekday：1 = 周日 … 7 = 周六。
+// MTAlarmRepeatSchedule：周日 = 1<<0 … 周六 = 1<<6。
+static uint64_t TBWorkdayWeekdayBit(NSDate *date) {
+    NSCalendar *cal = TBWorkdayCalendar();
+    if (!cal || !date) return 0;
+    NSInteger weekday = [cal component:NSCalendarUnitWeekday fromDate:date];
+    if (weekday < 1 || weekday > 7) return 0;
+    return (uint64_t)1 << (weekday - 1);
+}
+
+uint64_t TBWorkdayMaskForNextSevenDays(void) {
+    NSCalendar *cal = TBWorkdayCalendar();
+    if (!cal) return 0x3E;              // 日历都拿不到：按周一到周五
+    NSDictionary *days = TBHolidayDays();
+    NSDate *now = [NSDate date];
+
+    uint64_t mask = 0;
+    for (NSInteger i = 0; i < 7; i++) {
+        NSDate *day = [cal dateByAddingUnit:NSCalendarUnitDay value:i toDate:now options:0];
+        if (!day) continue;
+        if (!TBWorkdayIsWorkday(day, days)) continue;
+        mask |= TBWorkdayWeekdayBit(day);
+    }
+    return mask;
+}
+
+// ---------------------------------------------------------------------------
+// 标记集合：走 cfprefsd，不直接开文件。
+//
+// 时钟 App 是沙盒进程，直接读写 /var/mobile/Library/Preferences 下的
+// 别人的文件会被拒；cfprefsd 在沙盒外，代为读写就没有这个问题，
+// 而且顺带解决了两个进程之间的缓存一致性。
+// ---------------------------------------------------------------------------
+
+static id TBWorkdayPrefCopy(CFStringRef key) {
+    if (!key) return nil;
+    CFStringRef domain = (__bridge CFStringRef)TB_WORKDAY_DOMAIN;
+    id result = nil;
+    @try {
+        CFPreferencesAppSynchronize(domain);
+        CFPropertyListRef value = CFPreferencesCopyAppValue(key, domain);
+        if (value) result = (__bridge_transfer id)value;
+    } @catch (__unused NSException *e) {}
+    return result;
+}
+
+static void TBWorkdayPrefSet(CFStringRef key, id value) {
+    if (!key) return;
+    CFStringRef domain = (__bridge CFStringRef)TB_WORKDAY_DOMAIN;
+    @try {
+        // CFPreferences 要的是不可变容器；传可变对象进去虽然能用，
+        // 但语义上不可靠，统一 copy 一份再写。
+        id safe = value;
+        if ([value isKindOfClass:[NSMutableArray class]] ||
+            [value isKindOfClass:[NSMutableDictionary class]]) {
+            safe = [value copy];
+        }
+        if (safe) {
+            CFPreferencesSetAppValue(key, (__bridge CFPropertyListRef)safe, domain);
+        } else {
+            CFPreferencesSetAppValue(key, NULL, domain);
+        }
+        CFPreferencesAppSynchronize(domain);
+    } @catch (__unused NSException *e) {}
+}
+
+// 只保留字符串，避免历史数据里混进别的类型把后面搞崩。
+static NSArray *TBWorkdayCleanArray(id value) {
+    if (![value isKindOfClass:[NSArray class]]) return @[];
+    NSMutableArray *out = [NSMutableArray array];
+    for (id item in (NSArray *)value) {
+        if ([item isKindOfClass:[NSString class]] && [(NSString *)item length]) {
+            [out addObject:item];
+        }
+    }
+    return out;
+}
+
+NSArray<NSString *> *TBWorkdayMarkedIDs(void) {
+    return (NSArray<NSString *> *)TBWorkdayCleanArray(TBWorkdayPrefCopy(CFSTR("ids")));
+}
+
+static NSArray *TBWorkdayMutedIDs(void) {
+    return TBWorkdayCleanArray(TBWorkdayPrefCopy(CFSTR("muted")));
+}
+
+static void TBWorkdaySetMutedIDs(NSArray *ids) {
+    TBWorkdayPrefSet(CFSTR("muted"), ids ?: @[]);
+}
+
+BOOL TBWorkdayAlarmMarked(NSString *alarmID) {
+    if (![alarmID isKindOfClass:[NSString class]] || !alarmID.length) return NO;
+    return [TBWorkdayMarkedIDs() containsObject:alarmID];
+}
+
+void TBWorkdayMarkAlarm(NSString *alarmID, BOOL marked) {
+    if (![alarmID isKindOfClass:[NSString class]] || !alarmID.length) return;
+
+    NSMutableArray *ids = [TBWorkdayMarkedIDs() mutableCopy];
+    BOOL has = [ids containsObject:alarmID];
+    if (marked == has) return;
+
+    if (marked) [ids addObject:alarmID];
+    else        [ids removeObject:alarmID];
+    TBWorkdayPrefSet(CFSTR("ids"), ids);
+
+    // 立刻让桌面重算：用户点完就在等效果，不能等 30 分钟心跳。
+    @try {
+        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+                                             (__bridge CFStringRef)TB_NOTIFY_WORKDAY_CHANGED,
+                                             NULL, NULL, true);
+    } @catch (__unused NSException *e) {}
+}
+
+BOOL TBWorkdayFeatureEnabled(void) {
+    // 这个函数会在时钟的 cellForRow 里被一行一行地问，读偏好的开销
+    // （两趟 XPC）不能每次都付，所以缓存 2 秒。
+    // 拨完开关两秒内打开时钟看不到变化的概率极低，真遇到再刷新一次即可。
+    static int cached = -1;
+    static CFAbsoluteTime cachedAt = 0;
+
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (cached >= 0 && (now - cachedAt) < 2.0) return (cached == 1);
+
+    int value = 1;          // 读不到偏好时按「开」处理
+    @try {
+        if (TBPreferencesChannel() != 0) value = TBool(kWorkdayAlarm) ? 1 : 0;
+    } @catch (__unused NSException *e) {
+        value = 1;
+    }
+
+    cached = value;
+    cachedAt = now;
+    return (value == 1);
+}
+
+// ---------------------------------------------------------------------------
+// MobileTimer 访问
+// ---------------------------------------------------------------------------
+
 static id TBAlarmManagerInstance(void) {
     static id mgr = nil;
     static CFAbsoluteTime lastTry = 0;
 
     if (mgr) return mgr;
 
-    // ★ 失败绝不能被永久记住：桌面刚起来（首次调用在启动 25 秒后）时
-    //   MobileTimer 有可能还没被 dlopen 进来，那时取到的 nil 只是「暂时没有」。
-    //   1.5.0 最初把「试过了」写死，一次失败就会让这个功能在整个桌面生命周期里
-    //   完全不再尝试 —— 表现就是「开关打开了，永远不动闹钟」。
-    //   现在允许重试，但 120 秒内只试一次，避免频繁 dlopen。
+    // 失败绝不能被永久记住：桌面刚起来时 MobileTimer 可能还没 dlopen 进来，
+    // 那次取到的 nil 只是「暂时没有」。允许重试，但 120 秒内只试一次。
     CFAbsoluteTime nowTime = CFAbsoluteTimeGetCurrent();
     if (lastTry > 0 && (nowTime - lastTry) < 120.0) return nil;
     lastTry = nowTime;
 
     @try {
-        // MobileTimer 是系统私有框架。桌面通常已经加载过；没有就主动 dlopen。
         if (!NSClassFromString(@"MTAlarmManager")) {
             dlopen("/System/Library/PrivateFrameworks/MobileTimer.framework/MobileTimer", RTLD_LAZY);
         }
@@ -1421,17 +1588,9 @@ static id TBAlarmManagerInstance(void) {
 
 // 取「全部闹钟」（**包括已经被关掉的那些**）。
 //
-// ★ 这里有一条必须守住的约束（1.5.0 复核时发现的设计缺陷）：
-//   绝对不能用 nextAlarmsForDateSync: / nextAlarmsInRangeSync: 之类
-//   「下一次会响的闹钟」接口来枚举。那些接口只返回**启用中**的闹钟 ——
-//   我们把它关掉之后，它下一次就不再出现在列表里，于是永远也开不回来。
-//   表现会是：放假那天关掉 → 假期结束那天闹钟不响，而且再怎么点
-//   「立即检查一次」都不会恢复。这个功能就彻底废了，还是静默的。
-//   -alarms 返回的是全部闹钟（XenInfo 等插件也是遍历它再判 isEnabled），
-//   所以只认这一族接口；一个都拿不到就让功能不生效，绝不猜。
-//
-// available 用来说明「是接口拿不到」还是「接口正常但没有闹钟」：
-//   前者要重试（连接是异步建好的），后者是用户的时钟本来就是空的。
+// ★ 绝对不能用 nextAlarmsForDateSync: 一族接口枚举：它们只返回启用中的闹钟，
+//   被关掉的那个会从列表里消失，于是永远也开不回来（静默失败）。
+//   -alarms 返回全部闹钟，只认这一族；拿不到就让功能不生效，绝不猜。
 static NSArray *TBAlarmArray(id mgr, BOOL *available) {
     if (available) *available = NO;
     if (!mgr) return nil;
@@ -1449,8 +1608,6 @@ static NSArray *TBAlarmArray(id mgr, BOOL *available) {
         } @catch (__unused NSException *e) {}
     }
 
-    // 少数版本只暴露带参数的同步取全量接口。参数是 BOOL，
-    // 用 NSInvocation 传，避免把 int 当 BOOL 传坏。
     SEL syncSel = NSSelectorFromString(@"alarmsSyncIncludingSleepAlarm:");
     if ([mgr respondsToSelector:syncSel]) {
         @try {
@@ -1495,19 +1652,14 @@ static BOOL TBAlarmKickLoad(id mgr) {
     return NO;
 }
 
-static NSString *TBAlarmTitle(id alarm) {
+static NSString *TBAlarmID(id alarm) {
     if (!alarm) return nil;
-    NSArray *names = @[ @"displayTitle", @"title" ];
-    for (NSString *name in names) {
-        SEL sel = NSSelectorFromString(name);
-        if (![alarm respondsToSelector:sel]) continue;
-        @try {
-            id value = ((id (*)(id, SEL))objc_msgSend)(alarm, sel);
-            if ([value isKindOfClass:[NSString class]] && [(NSString *)value length]) {
-                return value;
-            }
-        } @catch (__unused NSException *e) {}
-    }
+    SEL sel = NSSelectorFromString(@"alarmIDString");
+    if (![alarm respondsToSelector:sel]) return nil;
+    @try {
+        id value = ((id (*)(id, SEL))objc_msgSend)(alarm, sel);
+        if ([value isKindOfClass:[NSString class]] && [(NSString *)value length]) return value;
+    } @catch (__unused NSException *e) {}
     return nil;
 }
 
@@ -1522,67 +1674,54 @@ static BOOL TBAlarmIsEnabled(id alarm) {
     }
 }
 
-// 返回 hour*60+minute；拿不到返回 -1。
-static NSInteger TBAlarmMinutes(id alarm) {
-    if (!alarm) return -1;
-
-    SEL hourSel = NSSelectorFromString(@"hour");
-    SEL minuteSel = NSSelectorFromString(@"minute");
-    if ([alarm respondsToSelector:hourSel] && [alarm respondsToSelector:minuteSel]) {
-        @try {
-            NSInteger hour = ((NSInteger (*)(id, SEL))objc_msgSend)(alarm, hourSel);
-            NSInteger minute = ((NSInteger (*)(id, SEL))objc_msgSend)(alarm, minuteSel);
-            if (hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) return hour * 60 + minute;
-        } @catch (__unused NSException *e) {}
+static uint64_t TBAlarmRepeatSchedule(id alarm) {
+    if (!alarm) return 0;
+    SEL sel = NSSelectorFromString(@"repeatSchedule");
+    if (![alarm respondsToSelector:sel]) return 0;
+    @try {
+        return ((uint64_t (*)(id, SEL))objc_msgSend)(alarm, sel);
+    } @catch (__unused NSException *e) {
+        return 0;
     }
-
-    // 兜底：少数版本不暴露 hour / minute，但一定暴露 nextFireDate。
-    // nextFireDate 的「日期」是下一次要响的那天，「时刻」就是闹钟时刻，
-    // 所以拿它的时分算「今天这个点过了没有」与被接管版本完全等价。
-    // 仍然只读，不写任何东西。
-    SEL fireSel = NSSelectorFromString(@"nextFireDate");
-    if ([alarm respondsToSelector:fireSel]) {
-        @try {
-            id fire = ((id (*)(id, SEL))objc_msgSend)(alarm, fireSel);
-            if ([fire isKindOfClass:[NSDate class]]) {
-                NSCalendar *cal = TBWorkdayCalendar();
-                if (cal) {
-                    NSDateComponents *c = [cal components:(NSCalendarUnitHour | NSCalendarUnitMinute)
-                                                  fromDate:(NSDate *)fire];
-                    if (c.hour >= 0 && c.hour <= 23 && c.minute >= 0 && c.minute <= 59) {
-                        return c.hour * 60 + c.minute;
-                    }
-                }
-            }
-        } @catch (__unused NSException *e) {}
-    }
-
-    return -1;
 }
 
-// 改 enabled 并发给 mobiletimerd。
-// 不同版本的方法名 / 参数个数不一样，这里按「方法签名」逐字段填参：
+static void TBSetRepeatMaskOn(id mutable, uint64_t mask) {
+    SEL sel = NSSelectorFromString(@"setRepeatSchedule:");
+    if (![mutable respondsToSelector:sel]) return;
+    @try {
+        ((void (*)(id, SEL, uint64_t))objc_msgSend)(mutable, sel, mask);
+    } @catch (__unused NSException *e) {}
+}
+
+static void TBSetEnabledOn(id mutable, BOOL enabled) {
+    SEL sel = NSSelectorFromString(@"setEnabled:");
+    if (![mutable respondsToSelector:sel]) return;
+    @try {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(mutable, sel, enabled);
+    } @catch (__unused NSException *e) {}
+}
+
+// mutableCopy → 改字段 → 交给 mobiletimerd。
+//
+// ★ 一次 XPC 里把要改的字段全改掉：updateAlarm 是异步的，如果分两次发，
+//   第二次是基于旧快照的 mutableCopy，会把第一次的改动覆盖回去。
+//
+// 参数按方法签名逐个填：
 //   · 第 2 个参数必须是对象（闹钟本身），否则这个方法不能用；
 //   · block 参数（类型编码 @?）填一个空 block —— 有的版本内部会无条件调用它，
 //     传 nil 会在 mobiletimerd 里崩；
 //   · 其它对象参数填 nil，非对象参数（source 这类枚举）填全 0。
-// 只读签名、不猜参数个数，所以不会把整数当对象传。
-static BOOL TBSetAlarmEnabled(id mgr, id alarm, BOOL enabled) {
-    if (!mgr || !alarm) return NO;
+static BOOL TBAlarmApply(id mgr, id alarm, void (^mutate)(id mutable)) {
+    if (!mgr || !alarm || !mutate) return NO;
 
     id mutable = nil;
     @try {
-        SEL copySel = @selector(mutableCopy);
-        if ([alarm respondsToSelector:copySel]) {
-            mutable = ((id (*)(id, SEL))objc_msgSend)(alarm, copySel);
-        }
+        if ([alarm respondsToSelector:@selector(mutableCopy)]) mutable = [alarm mutableCopy];
     } @catch (__unused NSException *e) {}
     if (!mutable) return NO;
 
-    SEL setEnabled = NSSelectorFromString(@"setEnabled:");
-    if (![mutable respondsToSelector:setEnabled]) return NO;
     @try {
-        ((void (*)(id, SEL, BOOL))objc_msgSend)(mutable, setEnabled, enabled);
+        mutate(mutable);
     } @catch (__unused NSException *e) {
         return NO;
     }
@@ -1616,7 +1755,6 @@ static BOOL TBSetAlarmEnabled(id mgr, id alarm, BOOL enabled) {
                     id nilArgument = nil;
                     [inv setArgument:&nilArgument atIndex:i];
                 } else {
-                    // 枚举 / 整数：8 字节 0，任何宽度读出来都是 0。
                     unsigned long long zero = 0;
                     [inv setArgument:&zero atIndex:i];
                 }
@@ -1628,45 +1766,19 @@ static BOOL TBSetAlarmEnabled(id mgr, id alarm, BOOL enabled) {
     return NO;
 }
 
-// 上一次匹配到、并且被我们调整过的闹钟 ID。
-//
-// 为什么需要它：枚举接口理论上返回全部闹钟，但要是有哪个版本的 -alarms
-// 也只给「启用中」的闹钟，那我们关掉的那个就会从列表里消失，然后永远
-// 开不回来 —— 用户会发现放完假闹钟不响，而且没有任何报错。
-// 记下 ID 之后，一旦「一个都没匹配到」就按 ID 逐个取回来（alarmWithIDString:），
-// 这条兜底与枚举行为无关，纯粹是保险。
-#define TB_WORKDAY_IDS_PATH \
-    @"/var/mobile/Library/Preferences/com.zengyong.ios16toolbox.workdayids.plist"
-
-static NSArray *TBWorkdayKnownIDs(void) {
-    @try {
-        id list = [NSArray arrayWithContentsOfFile:TB_WORKDAY_IDS_PATH];
-        if ([list isKindOfClass:[NSArray class]]) return list;
-    } @catch (__unused NSException *e) {}
-    return nil;
+static NSDictionary *TBWorkdayAlarmMap(NSArray *alarms) {
+    NSMutableDictionary *map = [NSMutableDictionary dictionary];
+    if (![alarms isKindOfClass:[NSArray class]]) return map;
+    for (id alarm in alarms) {
+        NSString *aid = TBAlarmID(alarm);
+        if (aid.length) map[aid] = alarm;
+    }
+    return map;
 }
 
-static void TBWorkdaySaveKnownIDs(NSArray *ids) {
-    if (![ids isKindOfClass:[NSArray class]]) return;
-    @try {
-        NSArray *old = TBWorkdayKnownIDs();
-        if ([old isEqualToArray:ids]) return;      // 没变就不写盘
-        if ([ids writeToFile:TB_WORKDAY_IDS_PATH atomically:YES]) {
-            chmod(TB_WORKDAY_IDS_PATH.UTF8String, 0644);
-        }
-    } @catch (__unused NSException *e) {}
-}
-
-static NSString *TBAlarmID(id alarm) {
-    if (!alarm) return nil;
-    SEL sel = NSSelectorFromString(@"alarmIDString");
-    if (![alarm respondsToSelector:sel]) return nil;
-    @try {
-        id value = ((id (*)(id, SEL))objc_msgSend)(alarm, sel);
-        if ([value isKindOfClass:[NSString class]] && [(NSString *)value length]) return value;
-    } @catch (__unused NSException *e) {}
-    return nil;
-}
+// ---------------------------------------------------------------------------
+// 状态文件（设置页读它显示「今天/明天」和「识别到几个」）
+// ---------------------------------------------------------------------------
 
 void TBWorkdayRecordStatus(NSString *todayKey, BOOL todayWorkday,
                            NSString *targetKey, BOOL targetWorkday,
@@ -1689,10 +1801,6 @@ void TBWorkdayRecordStatus(NSString *todayKey, BOOL todayWorkday,
         // 不比较就会变成一天 48 次无意义的写入。
         NSDictionary *old = [NSDictionary dictionaryWithContentsOfFile:path];
         if ([old isKindOfClass:[NSDictionary class]] && old.count) {
-            // 两边都要比：
-            //   · 只看新字典的键，旧版本留下的键（例如早期的 isWorkday）
-            //     会永远判成「没变化」，于是那个旧键一直留在文件里；
-            //   · 先比 count 是因为下面两个循环只查包含关系，不查多余项。
             BOOL same = (old.count == info.count);
             if (same) {
                 for (NSString *key in info) {
@@ -1713,151 +1821,172 @@ void TBWorkdayRecordStatus(NSString *todayKey, BOOL todayWorkday,
     } @catch (__unused NSException *e) {}
 }
 
+// ---------------------------------------------------------------------------
+// 主应用逻辑
+// ---------------------------------------------------------------------------
+
+static BOOL gTBWorkdayApplying = NO;
+
+// 列表里找不到的 ID 不能马上删：刚标记的闹钟可能还没落进 mobiletimerd
+// （标记是保存后 0.6 秒才写的，这一轮可能正好卡在中间）。
+// 连续两轮（≈ 1 小时）都找不到，才当作用户真的删掉了。
+static NSMutableDictionary *gTBWorkdayMiss = nil;
+
+static BOOL TBWorkdayShouldDropID(NSString *alarmID) {
+    if (![alarmID isKindOfClass:[NSString class]] || !alarmID.length) return YES;
+    if (!gTBWorkdayMiss) gTBWorkdayMiss = [NSMutableDictionary dictionary];
+    NSInteger miss = [gTBWorkdayMiss[alarmID] integerValue] + 1;
+    gTBWorkdayMiss[alarmID] = @(miss);
+    return miss >= 2;
+}
+
 void TBWorkdayApplyNow(BOOL force) {
     if (!TBIsSpringBoard()) return;
+    if (gTBWorkdayApplying) return;         // Darwin 通知与定时器可能撞在一起
+    gTBWorkdayApplying = YES;
 
     @try {
-        if (!TBool(kWorkdayAlarm)) {
-            TBWorkdayRecordStatus(nil, NO, nil, NO, NO, 0, 0, @"开关已关闭，闹钟保持原样");
-            return;
-        }
+        NSArray<NSString *> *ids = TBWorkdayMarkedIDs();
+        BOOL on = TBWorkdayFeatureEnabled();
 
         NSCalendar *cal = TBWorkdayCalendar();
         NSDate *now = [NSDate date];
-        NSDictionary *days = TBHolidayDays();
-
         NSString *todayKey = TBWorkdayDateKey(now);
+        NSDictionary *days = TBHolidayDays();
         BOOL todayWorkday = TBWorkdayIsWorkday(now, days);
 
         id mgr = TBAlarmManagerInstance();
-        if (!mgr) {
-            TBWorkdayRecordStatus(todayKey, todayWorkday, nil, NO, NO, 0, 0,
-                                  @"这台系统的时钟接口不可用（闹钟不会被改动）");
-            TBLogThrottled(@"workday", @"no-mgr", 3600.0, @"工作日闹钟：拿不到 MTAlarmManager");
-            return;
-        }
-
-        // available 区分两种「列表是空的」：
-        //   · 接口根本拿不到（MobileTimer 还没加载 / 方法名不对）→ 说明清楚，功能不生效；
-        //   · 接口正常但里面没有闹钟 → 用户时钟本来就是空的，或者缓存还在路上。
         BOOL available = NO;
-        NSArray *alarms = TBAlarmArray(mgr, &available);
-        if (!available) {
+        NSArray *alarms = mgr ? TBAlarmArray(mgr, &available) : nil;
+
+        // ---- 开关关掉：把掩码归一成周一至周五，并恢复我们静音过的 ----
+        // 标记本身保留，这样用户再打开开关时立刻恢复自动，不用重选一遍。
+        if (!on) {
+            if (mgr && available && alarms.count && ids.count) {
+                NSDictionary *byID = TBWorkdayAlarmMap(alarms);
+                NSMutableArray *muted = [TBWorkdayMutedIDs() mutableCopy];
+                for (NSString *aid in ids) {
+                    id alarm = byID[aid];
+                    if (!alarm) continue;
+                    BOOL isMuted = [muted containsObject:aid];
+                    BOOL enabled = TBAlarmIsEnabled(alarm);
+                    if (TBAlarmRepeatSchedule(alarm) == 0x3E && enabled && !isMuted) continue;
+                    __block BOOL isMutedCopy = isMuted;
+                    TBAlarmApply(mgr, alarm, ^(id m) {
+                        TBSetRepeatMaskOn(m, 0x3E);
+                        if (isMutedCopy) TBSetEnabledOn(m, YES);
+                    });
+                    [muted removeObject:aid];
+                }
+                TBWorkdaySetMutedIDs(muted);
+            }
             TBWorkdayRecordStatus(todayKey, todayWorkday, nil, NO, NO, 0, 0,
-                                  @"读不到闹钟列表（时钟接口没有可用方法，闹钟不会被改动）");
-            TBLogThrottled(@"workday", @"no-list", 3600.0,
-                           @"工作日闹钟：拿不到取全量闹钟的接口");
+                                  @"开关已关闭，闹钟按周一至周五");
             return;
         }
 
-        if (alarms.count == 0) {
-            // 第一次读经常还是空缓存（与 mobiletimerd 的连接是异步建好的）。
-            // 让 manager 主动拉一次，1.5 秒后重跑。最多补两次 ——
-            // 用户时钟里真的没有闹钟时，不能每分钟都来拉一次。
-            static int kickTimes = 0;
-            static CFAbsoluteTime lastKick = 0;
+        if (ids.count == 0) {
+            TBWorkdayRecordStatus(todayKey, todayWorkday, nil, NO, NO, 0, 0,
+                                  @"还没有闹钟选择「工作日（含调休）」");
+            return;
+        }
+
+        // ---- 拿不到闹钟列表：稍后重试（与 mobiletimerd 的连接是异步建好的）----
+        if (!mgr || !available || !alarms) {
+            static CFAbsoluteTime lastRetry = 0;
             CFAbsoluteTime nowTime = CFAbsoluteTimeGetCurrent();
-            if (kickTimes < 2 && (nowTime - lastKick) > 30.0 && TBAlarmKickLoad(mgr)) {
-                lastKick = nowTime;
-                kickTimes++;
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+            if ((nowTime - lastRetry) > 60.0) {
+                lastRetry = nowTime;
+                if (mgr) TBAlarmKickLoad(mgr);
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
                                dispatch_get_main_queue(), ^{
                     @try { TBWorkdayApplyNow(YES); } @catch (__unused NSException *e) {}
                 });
-                TBWorkdayRecordStatus(todayKey, todayWorkday, nil, NO, NO, 0, 0,
-                                      @"还没读到闹钟列表（正在重试）");
-                return;
             }
-            TBWorkdayRecordStatus(todayKey, todayWorkday, nil, NO, NO, 0, 0,
-                                  @"时钟里还没有名称带「工作日」的闹钟");
+            TBWorkdayRecordStatus(todayKey, todayWorkday, nil, NO, NO, ids.count, 0,
+                                  @"还没读到闹钟列表（会自动重试）");
             return;
         }
 
-        NSMutableArray *targets = [NSMutableArray array];
-        NSMutableSet *ids = [NSMutableSet set];
-        for (id alarm in alarms) {
-            NSString *title = TBAlarmTitle(alarm);
-            if (![title isKindOfClass:[NSString class]] || !title.length) continue;
-            if ([title rangeOfString:@"工作日"].location == NSNotFound) continue;
-            [targets addObject:alarm];
-            NSString *ident = TBAlarmID(alarm);
-            if (ident) [ids addObject:ident];
-        }
+        NSDictionary *byID = TBWorkdayAlarmMap(alarms);
+        uint64_t mask = TBWorkdayMaskForNextSevenDays();
+        BOOL allOff = (mask == 0);          // 未来 7 天全休（最长假期）
+        if (allOff) mask = 0x3E;            // 只用于显示，实际靠静音
 
-        // 兜底：万一这个版本的枚举接口只给「启用中」的闹钟，被我们关掉的那些
-        // 就查不到了 —— 这时按上次记下的 ID 用 alarmWithIDString: 取回来。
-        if (targets.count == 0) {
-            NSArray *known = TBWorkdayKnownIDs();
-            SEL byIDSel = NSSelectorFromString(@"alarmWithIDString:");
-            if (known.count && [mgr respondsToSelector:byIDSel]) {
-                for (id ident in known) {
-                    if (![ident isKindOfClass:[NSString class]] || [(NSString *)ident length] == 0) continue;
-                    @try {
-                        id alarm = ((id (*)(id, SEL, id))objc_msgSend)(mgr, byIDSel, ident);
-                        if (!alarm) continue;
-                        [targets addObject:alarm];
-                        [ids addObject:ident];
-                    } @catch (__unused NSException *e) {}
+        NSMutableArray *muted = [TBWorkdayMutedIDs() mutableCopy];
+        NSMutableArray *live = [NSMutableArray array];
+        NSInteger matched = 0, changed = 0;
+
+        for (NSString *aid in ids) {
+            id alarm = byID[aid];
+            if (!alarm) {
+                // 找不到：还不一定是被删了，见 TBWorkdayShouldDropID 的注释
+                if (!TBWorkdayShouldDropID(aid)) [live addObject:aid];
+                continue;
+            }
+            if (gTBWorkdayMiss) [gTBWorkdayMiss removeObjectForKey:aid];
+            matched++;
+            [live addObject:aid];
+
+            BOOL isMuted = [muted containsObject:aid];
+            BOOL enabled = TBAlarmIsEnabled(alarm);
+            uint64_t current = TBAlarmRepeatSchedule(alarm);
+
+            // 假期里：临时静音；假期外：把「我们静音过的」恢复回来，
+            // 但用户自己关掉的（不在 muted 里）保持关闭。
+            BOOL wantEnabled = allOff ? NO : (isMuted ? YES : enabled);
+            BOOL needEnabled = (wantEnabled != enabled);
+            BOOL needMask = (current != mask);
+            if (!needEnabled && !needMask) continue;
+
+            __block uint64_t maskCopy = mask;
+            __block BOOL wantEnabledCopy = wantEnabled;
+            __block BOOL needMaskCopy = needMask;
+            __block BOOL needEnabledCopy = needEnabled;
+
+            if (TBAlarmApply(mgr, alarm, ^(id m) {
+                    if (needMaskCopy) TBSetRepeatMaskOn(m, maskCopy);
+                    if (needEnabledCopy) TBSetEnabledOn(m, wantEnabledCopy);
+                })) {
+                changed++;
+                if (allOff) {
+                    if (!isMuted) [muted addObject:aid];
+                } else if (isMuted) {
+                    [muted removeObject:aid];
                 }
-                TBLogThrottled(@"workday", @"byid", 3600.0,
-                               @"工作日闹钟：列表里没匹配到，按记录的 ID 取回 %ld 个",
-                               (long)targets.count);
             }
         }
 
-        if (targets.count == 0) {
-            TBWorkdayRecordStatus(todayKey, todayWorkday, nil, NO, NO, 0, 0,
-                                  @"时钟里还没有名称带「工作日」的闹钟");
-            return;
+        if (live.count != ids.count) TBWorkdayPrefSet(CFSTR("ids"), live);
+        TBWorkdaySetMutedIDs(muted);
+
+        NSDate *next = [cal dateByAddingUnit:NSCalendarUnitDay value:1 toDate:now options:0];
+        NSString *nextKey = TBWorkdayDateKey(next);
+        BOOL nextWorkday = TBWorkdayIsWorkday(next, days);
+        // 「明天到底会不会响」= 明天那个 weekday 的位是不是 1（假期里一律不响）
+        BOOL tomorrowWillRing = !allOff && ((mask & TBWorkdayWeekdayBit(next)) != 0);
+
+        NSString *note;
+        if (allOff) {
+            note = @"假期中：未来 7 天都不响，已临时静音";
+        } else if (changed > 0) {
+            note = [NSString stringWithFormat:@"已按节假日调整 %ld 个闹钟", (long)changed];
+        } else {
+            note = @"状态已是最新";
         }
 
-        TBWorkdaySaveKnownIDs(ids.allObjects);
+        TBWorkdayRecordStatus(todayKey, todayWorkday, nextKey, nextWorkday,
+                              tomorrowWillRing, matched, changed, note);
 
-        // 时序（这个功能能不能可靠，全在这几行）：
-        // 某个闹钟的时刻一过，就把它的状态切成「下一次要响的那天」。
-        // 于是无论哪一刻执行 —— 早上响完、白天、睡前、甚至凌晨 ——
-        // 设置的都是「明天要不要响」，只要一天里执行过一次就是对的。
-        //
-        // ★ 必须逐个闹钟算，不能用「最早的那个」统一算：
-        //   同时有 7:00 和 7:30 两个闹钟时，7:10 执行的话 7:00 那个已经响过、
-        //   7:30 那个还没响 —— 按最早时刻统一判断会把 7:30 的提前关掉。
-        NSDateComponents *comp = [cal components:(NSCalendarUnitHour | NSCalendarUnitMinute)
-                                         fromDate:now];
-        NSInteger nowMinutes = comp.hour * 60 + comp.minute;
-        NSDate *tomorrow = [cal dateByAddingUnit:NSCalendarUnitDay value:1 toDate:now options:0];
-
-        NSInteger changed = 0;
-        NSString *targetKey = nil;
-        BOOL targetWorkday = NO;
-
-        for (id alarm in targets) {
-            NSInteger minutes = TBAlarmMinutes(alarm);
-            BOOL passed = (minutes >= 0) && (nowMinutes >= minutes);
-            NSDate *target = (passed && tomorrow) ? tomorrow : now;
-            BOOL want = TBWorkdayIsWorkday(target, days);
-
-            if (!targetKey) {
-                targetKey = TBWorkdayDateKey(target);
-                targetWorkday = want;
-            }
-            if (TBAlarmIsEnabled(alarm) == want) continue;
-            if (TBSetAlarmEnabled(mgr, alarm, want)) changed++;
-        }
-
-        NSString *note = changed > 0
-            ? [NSString stringWithFormat:@"已按 %@ 调整 %ld 个闹钟", targetKey, (long)changed]
-            : @"状态已是最新";
-
-        TBWorkdayRecordStatus(todayKey, todayWorkday, targetKey, targetWorkday,
-                              targetWorkday, targets.count, changed, note);
-
-        TBLogThrottled(@"workday", @"apply", 60.0,
-                       @"工作日闹钟：今天 %@(%@) · 目标 %@(%@) · 匹配 %ld · 改动 %ld",
+        TBLogThrottled(@"workday", @"apply", 120.0,
+                       @"工作日闹钟：今天 %@(%@) · 明天 %@(%@) · 掩码 0x%llx · 匹配 %ld · 改动 %ld",
                        todayKey, todayWorkday ? @"班" : @"休",
-                       targetKey, targetWorkday ? @"班" : @"休",
-                       (long)targets.count, (long)changed);
+                       nextKey, nextWorkday ? @"班" : @"休",
+                       (unsigned long long)mask, (long)matched, (long)changed);
     } @catch (__unused NSException *e) {
         TBLogThrottled(@"workday", @"exception", 3600.0, @"工作日闹钟：执行时抛出异常（已忽略）");
+    } @finally {
+        gTBWorkdayApplying = NO;
     }
 }
 
@@ -1874,24 +2003,33 @@ void TBWorkdayStart(void) {
     started = YES;
 
     @try {
+        // 设置页的「立即检查一次」
         CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
                                         NULL,
                                         TBOnWorkdaySync,
                                         (__bridge CFStringRef)TB_NOTIFY_WORKDAY_SYNC,
                                         NULL,
                                         CFNotificationSuspensionBehaviorDeliverImmediately);
+        // 时钟里刚点了「工作日（含调休）」
+        CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
+                                        NULL,
+                                        TBOnWorkdaySync,
+                                        (__bridge CFStringRef)TB_NOTIFY_WORKDAY_CHANGED,
+                                        NULL,
+                                        CFNotificationSuspensionBehaviorDeliverImmediately);
     } @catch (__unused NSException *e) {}
 
     // 首次稍等：桌面刚起来时与 mobiletimerd 的连接还没建好，
-    // tbnetd 也可能才刚开始下载数据。
+    // tbnetd 也可能才刚开始下载节假日数据。
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         @try { TBWorkdayApplyNow(NO); } @catch (__unused NSException *e) {}
     });
 
-    // 半小时一次。开销是「stat 一个文件 + 命中缓存后只比几个数」；
-    // 只有状态真的要变时才发一次 XPC，所以不构成性能负担。
-    // 不用更密的定时器：这个功能的最小粒度是「天」。
+    // 半小时一次。开销是「stat 一个文件 + 算 7 个日期」；
+    // 只有掩码真的要变时才发 XPC，所以不构成负担。
+    // 这个功能的最小粒度是「天」，不需要更密。
+    // 必须挂主 run loop：构造器不一定在主线程上。
     @try {
         CFRunLoopTimerRef timer = CFRunLoopTimerCreateWithHandler(
             kCFAllocatorDefault,
@@ -1901,9 +2039,6 @@ void TBWorkdayStart(void) {
             ^(CFRunLoopTimerRef t) {
                 @try { TBWorkdayApplyNow(NO); } @catch (__unused NSException *e) {}
             });
-        // ★ 必须挂到主 run loop：dylib 的构造器在哪个线程被 dlopen 进来是不确定的，
-        //   用 CFRunLoopGetCurrent() 一旦不是主线程，这个定时器就永远不会触发
-        //   （而 dispatch_after 那条路仍然正常，所以症状会是「只有开机那次生效」）。
         if (timer) CFRunLoopAddTimer(CFRunLoopGetMain(), timer, kCFRunLoopDefaultMode);
     } @catch (__unused NSException *e) {}
 }
