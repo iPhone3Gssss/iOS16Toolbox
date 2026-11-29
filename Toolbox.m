@@ -1649,14 +1649,11 @@ void TBWorkdayApplyNow(BOOL force) {
         }
 
         NSMutableArray *targets = [NSMutableArray array];
-        NSInteger earliest = -1;
         for (id alarm in alarms) {
             NSString *title = TBAlarmTitle(alarm);
             if (![title isKindOfClass:[NSString class]] || !title.length) continue;
             if ([title rangeOfString:@"工作日"].location == NSNotFound) continue;
             [targets addObject:alarm];
-            NSInteger minutes = TBAlarmMinutes(alarm);
-            if (minutes >= 0 && (earliest < 0 || minutes < earliest)) earliest = minutes;
         }
 
         if (targets.count == 0) {
@@ -1666,25 +1663,34 @@ void TBWorkdayApplyNow(BOOL force) {
         }
 
         // 时序（这个功能能不能可靠，全在这几行）：
-        // 闹钟响过之后，就把状态切成「下一次要响的那天」。
+        // 某个闹钟的时刻一过，就把它的状态切成「下一次要响的那天」。
         // 于是无论哪一刻执行 —— 早上响完、白天、睡前、甚至凌晨 ——
         // 设置的都是「明天要不要响」，只要一天里执行过一次就是对的。
+        //
+        // ★ 必须逐个闹钟算，不能用「最早的那个」统一算：
+        //   同时有 7:00 和 7:30 两个闹钟时，7:10 执行的话 7:00 那个已经响过、
+        //   7:30 那个还没响 —— 按最早时刻统一判断会把 7:30 的提前关掉。
         NSDateComponents *comp = [cal components:(NSCalendarUnitHour | NSCalendarUnitMinute)
                                          fromDate:now];
         NSInteger nowMinutes = comp.hour * 60 + comp.minute;
-        BOOL passed = (earliest >= 0) && (nowMinutes >= earliest);
-
-        NSDate *target = passed ? [cal dateByAddingUnit:NSCalendarUnitDay value:1 toDate:now options:0]
-                                : now;
-        if (!target) target = now;
-
-        NSString *targetKey = TBWorkdayDateKey(target);
-        BOOL targetWorkday = TBWorkdayIsWorkday(target, days);
+        NSDate *tomorrow = [cal dateByAddingUnit:NSCalendarUnitDay value:1 toDate:now options:0];
 
         NSInteger changed = 0;
+        NSString *targetKey = nil;
+        BOOL targetWorkday = NO;
+
         for (id alarm in targets) {
-            if (TBAlarmIsEnabled(alarm) == targetWorkday) continue;
-            if (TBSetAlarmEnabled(mgr, alarm, targetWorkday)) changed++;
+            NSInteger minutes = TBAlarmMinutes(alarm);
+            BOOL passed = (minutes >= 0) && (nowMinutes >= minutes);
+            NSDate *target = (passed && tomorrow) ? tomorrow : now;
+            BOOL want = TBWorkdayIsWorkday(target, days);
+
+            if (!targetKey) {
+                targetKey = TBWorkdayDateKey(target);
+                targetWorkday = want;
+            }
+            if (TBAlarmIsEnabled(alarm) == want) continue;
+            if (TBSetAlarmEnabled(mgr, alarm, want)) changed++;
         }
 
         NSString *note = changed > 0
