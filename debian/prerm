@@ -33,9 +33,10 @@ if [ -n "$LC" ]; then
     "$LC" remove com.zengyong.ios16toolbox.netd 2>/dev/null
 fi
 
-# 3) 清掉工作日闹钟的两份运行时文件：节假日缓存与判定状态。
+# 3) 清掉工作日闹钟的三份运行时文件：节假日缓存、判定状态、匹配过的闹钟 ID。
 #    都不含用户设置，留着只会在重装后显示上一次的结论。
 rm -f /var/mobile/Library/Preferences/com.zengyong.ios16toolbox.holidays.plist 2>/dev/null
 rm -f /var/mobile/Library/Preferences/com.zengyong.ios16toolbox.workday.plist 2>/dev/null
+rm -f /var/mobile/Library/Preferences/com.zengyong.ios16toolbox.workdayids.plist 2>/dev/null
 
 exit 0

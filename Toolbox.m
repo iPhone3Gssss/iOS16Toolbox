@@ -1628,6 +1628,46 @@ static BOOL TBSetAlarmEnabled(id mgr, id alarm, BOOL enabled) {
     return NO;
 }
 
+// 上一次匹配到、并且被我们调整过的闹钟 ID。
+//
+// 为什么需要它：枚举接口理论上返回全部闹钟，但要是有哪个版本的 -alarms
+// 也只给「启用中」的闹钟，那我们关掉的那个就会从列表里消失，然后永远
+// 开不回来 —— 用户会发现放完假闹钟不响，而且没有任何报错。
+// 记下 ID 之后，一旦「一个都没匹配到」就按 ID 逐个取回来（alarmWithIDString:），
+// 这条兜底与枚举行为无关，纯粹是保险。
+#define TB_WORKDAY_IDS_PATH \
+    @"/var/mobile/Library/Preferences/com.zengyong.ios16toolbox.workdayids.plist"
+
+static NSArray *TBWorkdayKnownIDs(void) {
+    @try {
+        id list = [NSArray arrayWithContentsOfFile:TB_WORKDAY_IDS_PATH];
+        if ([list isKindOfClass:[NSArray class]]) return list;
+    } @catch (__unused NSException *e) {}
+    return nil;
+}
+
+static void TBWorkdaySaveKnownIDs(NSArray *ids) {
+    if (![ids isKindOfClass:[NSArray class]]) return;
+    @try {
+        NSArray *old = TBWorkdayKnownIDs();
+        if ([old isEqualToArray:ids]) return;      // 没变就不写盘
+        if ([ids writeToFile:TB_WORKDAY_IDS_PATH atomically:YES]) {
+            chmod(TB_WORKDAY_IDS_PATH.UTF8String, 0644);
+        }
+    } @catch (__unused NSException *e) {}
+}
+
+static NSString *TBAlarmID(id alarm) {
+    if (!alarm) return nil;
+    SEL sel = NSSelectorFromString(@"alarmIDString");
+    if (![alarm respondsToSelector:sel]) return nil;
+    @try {
+        id value = ((id (*)(id, SEL))objc_msgSend)(alarm, sel);
+        if ([value isKindOfClass:[NSString class]] && [(NSString *)value length]) return value;
+    } @catch (__unused NSException *e) {}
+    return nil;
+}
+
 void TBWorkdayRecordStatus(NSString *todayKey, BOOL todayWorkday,
                            NSString *targetKey, BOOL targetWorkday,
                            BOOL alarmOn, NSInteger matched,
@@ -1734,11 +1774,35 @@ void TBWorkdayApplyNow(BOOL force) {
         }
 
         NSMutableArray *targets = [NSMutableArray array];
+        NSMutableSet *ids = [NSMutableSet set];
         for (id alarm in alarms) {
             NSString *title = TBAlarmTitle(alarm);
             if (![title isKindOfClass:[NSString class]] || !title.length) continue;
             if ([title rangeOfString:@"工作日"].location == NSNotFound) continue;
             [targets addObject:alarm];
+            NSString *ident = TBAlarmID(alarm);
+            if (ident) [ids addObject:ident];
+        }
+
+        // 兜底：万一这个版本的枚举接口只给「启用中」的闹钟，被我们关掉的那些
+        // 就查不到了 —— 这时按上次记下的 ID 用 alarmWithIDString: 取回来。
+        if (targets.count == 0) {
+            NSArray *known = TBWorkdayKnownIDs();
+            SEL byIDSel = NSSelectorFromString(@"alarmWithIDString:");
+            if (known.count && [mgr respondsToSelector:byIDSel]) {
+                for (id ident in known) {
+                    if (![ident isKindOfClass:[NSString class]] || [(NSString *)ident length] == 0) continue;
+                    @try {
+                        id alarm = ((id (*)(id, SEL, id))objc_msgSend)(mgr, byIDSel, ident);
+                        if (!alarm) continue;
+                        [targets addObject:alarm];
+                        [ids addObject:ident];
+                    } @catch (__unused NSException *e) {}
+                }
+                TBLogThrottled(@"workday", @"byid", 3600.0,
+                               @"工作日闹钟：列表里没匹配到，按记录的 ID 取回 %ld 个",
+                               (long)targets.count);
+            }
         }
 
         if (targets.count == 0) {
@@ -1746,6 +1810,8 @@ void TBWorkdayApplyNow(BOOL force) {
                                   @"时钟里还没有名称带「工作日」的闹钟");
             return;
         }
+
+        TBWorkdaySaveKnownIDs(ids.allObjects);
 
         // 时序（这个功能能不能可靠，全在这几行）：
         // 某个闹钟的时刻一过，就把它的状态切成「下一次要响的那天」。

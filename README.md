@@ -29,6 +29,11 @@ iPhone 13 Pro · iOS 16.6.1 · Dopamine 3.0.13（rootless）适配的整合插�
 | 5 | 半小时定时器挂在 `CFRunLoopGetCurrent()` | dylib 构造器不一定在主线程跑，挂在别的 run loop 上就永远不触发（症状是「只有开机那一次生效」） | 固定挂 `CFRunLoopGetMain()` |
 | 6 | 状态文件「有没有变化」只比新字典里的键 | 旧版本留下的键永远判成「没变化」，那个键再也清不掉 | 双向比较 + 先比键数量 |
 
+另外补了一条纯保险的兜底：把匹配过的闹钟 ID 记在 `...workdayids.plist` 里，
+万一某次枚举列表里一个都没匹配到（说明这个版本的 `-alarms` 可能也只给启用中的），
+就按 ID 用 `alarmWithIDString:` 逐个取回来再判定。它不影响正常路径，
+只在「本该匹配到却匹配不到」时才生效。
+
 另外两处与功能无关的修正：
 
 - tbnetd 取节假日数据的镜像顺序改成 **jsDelivr 优先**，`raw.githubusercontent.com`
@@ -1539,7 +1544,7 @@ drwxr-xr-x  /var/jb/Library/PreferenceLoader/Preferences
 
 | 版本 | 大小 | 说明 |
 |---|---|---|
-| **[1.5.1](packages/com.zengyong.ios16toolbox_1.5.1_iphoneos-arm64.deb)** | 185750 B | **推荐**。工作日闹钟的 6 处实现缺陷修正（枚举接口、重试、时序兜底、写回参数、定时器 run loop、状态比较） |
+| **[1.5.1](packages/com.zengyong.ios16toolbox_1.5.1_iphoneos-arm64.deb)** | 187430 B | **推荐**。工作日闹钟的 6 处实现缺陷修正（枚举接口、重试、时序兜底、写回参数、定时器 run loop、状态比较） |
 | [1.5.0](packages/com.zengyong.ios16toolbox_1.5.0_iphoneos-arm64.deb) | 184102 B | 新增工作日（含调休）闹钟；删除 Safari 探针与「重启 Safari」；文案精简（工作日闹钟有缺陷，仅存档） |
 | [1.4.0](packages/com.zengyong.ios16toolbox_1.4.0_iphoneos-arm64.deb) | 169134 B | 移除浮动 Dock 与最近使用；Root.plist 仍有残留开关（仅存档） |
 | [1.3.0](packages/com.zengyong.ios16toolbox_1.3.0_iphoneos-arm64.deb) | 190796 B | 浮动 Dock 按 FloatingDockXVI 重写（**仍错位**，仅存档） |
@@ -1567,7 +1572,7 @@ drwxr-xr-x  /var/jb/Library/PreferenceLoader/Preferences
 
 ```bash
 shasum -a 256 com.zengyong.ios16toolbox_1.5.1_iphoneos-arm64.deb
-# 2915c399dcd29e4e15ac82f03fabf1db7a70f37898fd4f255256904bc1e4bbb6
+# d61ef5aa3aa1ca03afe078d79b9ff523e847ded68a04d3de623723db795fb370
 ```
 
 在 iPhone 上可以用 Filza 长按文件 → 属性查看大小，或直接用 Sileo 安装
