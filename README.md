@@ -1098,7 +1098,7 @@ drwxr-xr-x  /var/jb/Library/PreferenceLoader/Preferences
 
 | 版本 | 大小 | 说明 |
 |---|---|---|
-| **[1.2.9](packages/com.zengyong.ios16toolbox_1.2.9_iphoneos-arm64.deb)** | 184462 B | **推荐**。无条件全类扫描 + `maximumIconCount` 定容量 + 布局前纠正 `_numberOfRecents` |
+| **[1.2.9](packages/com.zengyong.ios16toolbox_1.2.9_iphoneos-arm64.deb)** | 184460 B | **推荐**。无条件全类扫描 + `maximumIconCount` 定容量 + 布局前纠正 `_numberOfRecents` |
 | [1.2.8](packages/com.zengyong.ios16toolbox_1.2.8_iphoneos-arm64.deb) | 182402 B | 对照 FloatingDockXVI 在 init 注入容量（**视图侧没装上**，仅存档） |
 | [1.2.7](packages/com.zengyong.ios16toolbox_1.2.7_iphoneos-arm64.deb) | 187012 B | 摘掉飞行中的图标动画（**仍会错位**，仅存档） |
 | [1.2.6](packages/com.zengyong.ios16toolbox_1.2.6_iphoneos-arm64.deb) | 183564 B | 删掉 1.2.5 自己引入的强制补布局（那是「闪」的来源）；开关/数量改 0.6s 快照；修日志乱码 |
@@ -1116,7 +1116,7 @@ drwxr-xr-x  /var/jb/Library/PreferenceLoader/Preferences
 
 ```bash
 shasum -a 256 com.zengyong.ios16toolbox_1.2.9_iphoneos-arm64.deb
-# d8f04d181c8bb9fb15a1fcc3363c3d951679cd989b253cb6224b0d2a7a7d10cb
+# fe66f386c143b0b6fbc6a1b239e698035872f503a09fe197e2c10e76ef5afd9b
 ```
 
 在 iPhone 上可以用 Filza 长按文件 → 属性查看大小，或直接用 Sileo 安装

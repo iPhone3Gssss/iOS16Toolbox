@@ -1264,12 +1264,15 @@ static unsigned long long tb_maximumIconCount(id self, SEL _cmd) {
 
     @try {
         NSString *name = NSStringFromClass([self class]);
+        // 先把「名字里带 Suggest」的列表全部记一遍（只记一次 / 每个类）：
+        // 这是确认 recents 列表真实类名的唯一手段，即使下面没命中也能看到。
+        if (![name containsString:@"Suggest"]) return orig;
+        TBLogMaxIconClassOnce(name, orig);
+
         // 固定 Dock 的列表是 SBFloatingDockIconListView（名字里没有 Suggest），
         // 桌面 / 文件夹的列表也不含 Dock —— 这个组合只命中 recents 那一块。
-        BOOL isRecentsList = ([name containsString:@"Dock"] && [name containsString:@"Suggest"]);
+        BOOL isRecentsList = [name containsString:@"Dock"];
         if (!isRecentsList) return orig;
-
-        TBLogMaxIconClassOnce(name, orig);
 
         NSInteger want = TBRecentCountProvider();
         if (want > 0 && (unsigned long long)want != orig) {
