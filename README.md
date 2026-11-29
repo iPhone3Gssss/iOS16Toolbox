@@ -4,7 +4,7 @@ iPhone 13 Pro · iOS 16.6.1 · Dopamine 3.0.13（rootless）适配的整合插�
 一个插件、一个设置入口，每个功能一个独立开关。
 
 - 包名：`com.zengyong.ios16toolbox`
-- 版本：1.2.7
+- 版本：1.2.8
 - 架构：`iphoneos-arm64`（arm64 + arm64e 双切片，rootless 路径 `/var/jb`）
 - 依赖：无第三方运行时依赖（不链接 CydiaSubstrate / libhooker，只用系统库）
 - 下载：<https://github.com/iPhone3Gssss/iOS16Toolbox> → `packages/` 目录，或见文末「版本与下载」
@@ -14,7 +14,80 @@ iPhone 13 Pro · iOS 16.6.1 · Dopamine 3.0.13（rootless）适配的整合插�
 
 ---
 
-## 0-0000. 1.2.7 修了什么（Dock 图标「错位一下」真正的原因：动画起止帧）
+## 0-00000. 1.2.8 修了什么（对照 FloatingDockXVI：容量必须「创建时」就注入）
+
+1.2.7 摘掉动画后**仍然错位**，说明那一帧不是补间画出来的。于是把开源实现
+[nahtedetihw/FloatingDockXVI](https://github.com/nahtedetihw/FloatingDockXVI)
+的 `Tweak.xm` 拉下来逐行对照 —— 它在同一台机器上实测不闪、不错位。
+
+### 它到底做了什么（只有 4 件事，一行都不碰布局）
+
+| # | 位置 | 做法 |
+|---|---|---|
+| 1 | `+[SBFloatingDockController isFloatingDockSupported]` | 返回 `YES`（iPhone 上开启浮动 Dock） |
+| 2 | `-recentsEnabled` / `-appLibraryEnabled`（`SBFloatingDockDefaults`） | 按样式返回常量 |
+| 3 | `-[SBFloatingDockSuggestionsModel initWithMaximumNumberOfSuggestions:iconController:recentsController:recentsDataStore:recentsDefaults:floatingDockDefaults:appSuggestionManager:applicationController:]` | **把第一个参数换成 `maxRecents` 常量**；`-maxSuggestions` 也返回同一个常量 |
+| 4 | `-[SBFloatingDockSuggestionsViewController initWithNumberOfRecents:iconController:applicationController:layoutStateTransitionCoordinator:suggestionsModel:iconViewProvider:]` | **把第一个参数换成同一个常量** |
+
+关键差异：**它从不接管 `currentDisplayItems` / `currentRecentDisplayItems`，从不改
+ivar，也从不摘动画。** 它只是在对象「出生」的那一刻，把「这块按几个槽位排版」
+这个数字改掉。
+
+### 我们以前漏的那一层
+
+系统里有两个数字是在**创建对象时当参数传进去**的：
+
+- `SBFloatingDockSuggestionsModel` 的「最多给几个建议」；
+- `SBFloatingDockSuggestionsViewController` 的「按几个 recent 槽位排版」。
+
+1.2.7 及以前，我们只把 `maxSuggestions` 这个 **getter** 改成 1，初始化时传进去的
+仍是系统默认值（iPad 布局下通常是 4）。于是「槽位 4 个」和「实际图标 1 个」
+长期不一致：平时看不出来，一旦横竖屏切换要重算布局，系统先按 4 个槽位铺一遍、
+再按 1 个收一遍 —— 用户看到的就是**错位一下再归位**。
+
+### 1.2.8 的改法
+
+**新增**（全部集中在 `Hooks.m` 的 Dock 段）：
+
+1. 接管上面 ③ ④ 两个 `init`，把第一个参数替换成用户选的数量（关闭 / 1 / 2 / 3）；
+2. 加一个「容量」`gTBDockPinnedCount`：初始化时定下来后，`maxSuggestions`、
+   `_maxSuggestions`、`recentsEnabled` 全部返回同一个数字，布局永远看到常量；
+3. 参数个数严格校验（iOS 16 model init 是 8 参 + self + _cmd = 10；VC init 是
+   6 参 + 2 = 8），对不上就跳过，getter 那条路继续兜底，绝不硬调。
+
+**删除**（这三处正是 1.2.5~1.2.7 反复失效的原因）：
+
+| 删掉的 | 为什么 |
+|---|---|
+| `currentDisplayItems` / `currentRecentDisplayItems` 的截断 hook | 真机日志里 `集合 …` 一行都没出现，说明从来没裁过；只会在过渡时给系统塞不同身份的集合 |
+| 1.2.7 的「摘掉飞行中图层动画」 | 摘了照样错位，证明问题不在动画 |
+| `-init` / `-setMaxSuggestions:` 的 hook | 改由「创建时注入」解决，不再需要在运行时反复纠正 |
+
+**保留的**：改设置仍然立即生效 —— `TBDockApplyNow` 会把模型 `_maxSuggestions`
+和视图 `_numberOfRecents` 一起改写再重建列表，不用注销桌面。
+
+### 日志新增的三行（判断依据）
+
+```
+建议模型创建：容量 4 → 1
+建议视图创建：槽位 4 → 1
+Dock 出现：容量 1（maxSuggestions 现存 1）
+```
+
+- 三行都在、旋转不再错位 → 容量路径生效；
+- 「建议视图创建」一次都不出现 → 说明 16.6.1 上这个 `init` 的 selector 对不上，
+  需要按真实类名再定位（不会再靠猜）。
+
+**没动的**：图标数量逻辑（关闭/1/2/3 的选择界面与偏好键）、透明 Dock、手势横条、
+资源库、电池健康、Safari 拦截链路、诊断日志页面 —— 全部保持 1.2.7 的行为。
+
+---
+
+## 0-0000. 1.2.7 修了什么（Dock 图标「错位一下」的第一次尝试：动画起止帧）
+
+> 结论：这一版的假设（错位来自补间动画）**已被真机否定**，1.2.8 已改为容量注入，
+> 下面的「摘动画」代码也已删除。保留此节只为记录排查过程。
+
 
 **先看证据。** 1.2.6 的真机日志里，旋转、回桌面、Dock 出现的全过程只有这些：
 
@@ -734,7 +807,7 @@ MobileSafari（沙盒内，任何 App 都能调 notify_get_state）
 
 ## 二、安装
 
-1. 用 Sileo / Zebra 打开 `com.zengyong.ios16toolbox_1.2.7_iphoneos-arm64.deb` → 安装；
+1. 用 Sileo / Zebra 打开 `com.zengyong.ios16toolbox_1.2.8_iphoneos-arm64.deb` → 安装；
    或者 Filza 里点开 deb → 用 Sileo 打开。
 2. 安装完成后**注销一次桌面**（Sileo 会提示「重启 SpringBoard」，或打开 Dopamine 点「注销」）。
 3. 打开 `设置` → 最下方出现 **「iOS16 工具箱」**，逐项打开开关。
@@ -962,12 +1035,13 @@ drwxr-xr-x  /var/jb/Library/PreferenceLoader/Preferences
 所有安装包都在 [`packages/`](packages/) 目录里，点文件名即可下载（也可以在 Sileo 里
 添加本地源 / 直接「用 Sileo 打开」下载下来的 deb）。
 
-**推荐装最新版 1.2.7** —— 它是第一个「Safari 禁用网址自动补全 + 浮动 Dock 最近使用
-（关闭/1/2/3）+ 旋转回桌面不错位」全部正常的版本。
+**推荐装最新版 1.2.8** —— 它在 1.2.7 的基础上换成「创建时注入容量」，
+横竖屏切换回桌面不再错位。
 
 | 版本 | 大小 | 说明 |
 |---|---|---|
-| **[1.2.7](packages/com.zengyong.ios16toolbox_1.2.7_iphoneos-arm64.deb)** | 187012 B | **推荐**。Dock 图标错位真正修好（摘掉飞行中的图标动画）；Safari 诊断回传修正累积到 1.2.4 |
+| **[1.2.8](packages/com.zengyong.ios16toolbox_1.2.8_iphoneos-arm64.deb)** | 182402 B | **推荐**。对照 FloatingDockXVI：在建议模型/视图创建时注入容量，删掉无效的集合裁剪与摘动画 |
+| [1.2.7](packages/com.zengyong.ios16toolbox_1.2.7_iphoneos-arm64.deb) | 187012 B | 摘掉飞行中的图标动画（**仍会错位**，已被 1.2.8 取代，仅存档） |
 | [1.2.6](packages/com.zengyong.ios16toolbox_1.2.6_iphoneos-arm64.deb) | 183564 B | 删掉 1.2.5 自己引入的强制补布局（那是「闪」的来源）；开关/数量改 0.6s 快照；修日志乱码 |
 | [1.2.5](packages/com.zengyong.ios16toolbox_1.2.5_iphoneos-arm64.deb) | 183092 B | 旋转补偿（**反而更花，已被 1.2.6 撤掉**，仅存档） |
 | [1.2.4](packages/com.zengyong.ios16toolbox_1.2.4_iphoneos-arm64.deb) | 179734 B | Safari 诊断通道 4/5 回传修正、分层接管改累计 |
@@ -982,8 +1056,8 @@ drwxr-xr-x  /var/jb/Library/PreferenceLoader/Preferences
 ### 校验下载到的包
 
 ```bash
-shasum -a 256 com.zengyong.ios16toolbox_1.2.7_iphoneos-arm64.deb
-# 3fa0f4fe29236605e6b683dfea957b2d2ddd8553c8d9670e8ee262a99f819436
+shasum -a 256 com.zengyong.ios16toolbox_1.2.8_iphoneos-arm64.deb
+# 76e868f86a33c0f53281bb05c6adc9b9d333d18b865b24e34e2a7f88af271231
 ```
 
 在 iPhone 上可以用 Filza 长按文件 → 属性查看大小，或直接用 Sileo 安装
