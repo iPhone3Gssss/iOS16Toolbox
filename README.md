@@ -4,7 +4,7 @@ iPhone 13 Pro · iOS 16.6.1 · Dopamine 3.0.13（rootless）适配的整合插�
 一个插件、一个设置入口，每个功能一个独立开关。
 
 - 包名：`com.zengyong.ios16toolbox`
-- 版本：1.2.14
+- 版本：1.2.15
 - 架构：`iphoneos-arm64`（arm64 + arm64e 双切片，rootless 路径 `/var/jb`）
 - 依赖：无第三方运行时依赖（不链接 CydiaSubstrate / libhooker，只用系统库）
 - 下载：<https://github.com/iPhone3Gssss/iOS16Toolbox> → `packages/` 目录，或见文末「版本与下载」
@@ -13,6 +13,68 @@ iPhone 13 Pro · iOS 16.6.1 · Dopamine 3.0.13（rootless）适配的整合插�
 > Safari 禁用网址自动补全的实现原理单独写在下面「一·五」一节。
 
 ---
+
+## 0-0000000. 1.2.15：把「透明 Dock」的样式应用移出 layoutSubviews（错位是「整排横向滑一下」）
+
+1.2.14 的日志证明了一件事：**数值这条路彻底走完了**。
+
+```
+20:43:21.923  建议模型创建：容量 3 → 3        ← 系统自己就是 3，我们没改
+20:43:21.926  _numberOfRecents(Q)=3
+20:43:21.988  _maxSuggestions(Q)=3 · _recentsEnabled(B)=1
+20:43:21.988  Dock 出现：容量 3（模型 3 · 视图槽位 3）
+```
+
+**模型、视图槽位、实际图标数三者完全一致 —— 仍然错位。** 所以这不是
+「数字不一致」问题，而是纯几何问题。
+
+### 用户确认的症状
+
+「图标先在偏左/偏右的位置，再滑到正确位置；最终完全正确，只有那一下不对。」
+—— 是**整排图标横向滑动**，不是内容错乱。
+
+### 宽度一算就对上了
+
+| 状态 | platter | 主列表 | 建议列表 | 图标间距 |
+|---|---|---|---|---|
+| 关闭最近使用 | 343×94 | 325（4 个） | — | 77 |
+| 开启 3 个 | 343×56 | 194 | 148 | 46 |
+
+`194 : 148 ≈ 4 : 3`，也就是 **主列表宽度 = platter 宽 × 4/7**。
+只要有一次布局把建议块当成 0 个图标，主列表就独占 343pt，4 个图标立刻散成
+77 间距；下一次布局按 4:3 收回 194 → **整排图标横向滑回去**。
+这与用户描述的「先偏左/偏右，再滑到正确」完全吻合。
+
+### 为什么会有两次布局
+
+`TBDockApplyStyle`（透明 Dock）会改 `backgroundView` 的 `hidden` / `alpha`。
+它原来是在 **`SBFloatingDockView -layoutSubviews` 内部同步**执行的 ——
+在布局回调**正在跑**的时候改子视图的 `hidden`，会立刻让这次布局失效，
+系统于是在同一次过渡里再跑一遍布局，Dock 就按两套宽度各摆一次图标。
+
+改动：
+
+| # | 改动 |
+|---|---|
+| 1 | `tb_dockLayoutSubviews` 里不再同步调 `TBDockApplyStyle`，改成 `TBScheduleDockStyle` 推到下一轮 runloop（用 pending 标志合并，一次过渡最多排一个）。`hidden` 最终结果完全一样，但不再有「布局中途改视图状态」 |
+| 2 | 几何自检以前只盯 Dock **尺寸**变化 —— 而旋转回桌面时 Dock 尺寸一直是 390×77，变的只有 y（856 → 767），所以「横向滑一下」那一帧六轮都没采到过。现在**位置变化也触发**，节流 0.12s → 0.06s，上限 120 → 240 条 |
+
+`TBDockApplyStyle` 在 `didMoveToWindow` 里仍然同步执行（那不是布局回调，
+样式要尽早生效），所以「透明 Dock 关掉后恢复背景」不受影响。
+
+### 安全性
+
+- **hook 安装集合与 1.2.14 完全一致**（`git diff` 无一行 `TBInstallHook` 变化）。
+- 这次改动是**减少**在系统回调里做的事（同步改状态 → 延迟一拍），不是增加。
+- 危险 selector 双切片仍为 0。
+
+### 请这样验证
+
+1. 3 个最近使用 → 横屏 App → 转竖屏 → 回桌面，看整排是否还会横向滑。
+2. 如果还滑，日志里新增的 `Dock 位置变化` 快照会抓到那一帧 ——
+   直接看两件事：**是不是出现了一次 `SBFloatingDockIconListView (24,… 325x94)`**
+   （那就是建议块瞬时归零），以及那次快照里 `SBDockSuggestionsIconListView` 的宽度。
+3. 顺便确认「透明 Dock」开关仍然正常（开 → 背景消失；关 → 背景回来）。
 
 ## 0-00000000. 1.2.14：修掉「切换最近使用开关偶发进安全模式」，并缩小写 ivar 的作用面
 
@@ -1067,7 +1129,7 @@ MobileSafari（沙盒内，任何 App 都能调 notify_get_state）
 
 ## 二、安装
 
-1. 用 Sileo / Zebra 打开 `com.zengyong.ios16toolbox_1.2.14_iphoneos-arm64.deb` → 安装；
+1. 用 Sileo / Zebra 打开 `com.zengyong.ios16toolbox_1.2.15_iphoneos-arm64.deb` → 安装；
    或者 Filza 里点开 deb → 用 Sileo 打开。
 2. 安装完成后**注销一次桌面**（Sileo 会提示「重启 SpringBoard」，或打开 Dopamine 点「注销」）。
 3. 打开 `设置` → 最下方出现 **「iOS16 工具箱」**，逐项打开开关。
@@ -1295,11 +1357,12 @@ drwxr-xr-x  /var/jb/Library/PreferenceLoader/Preferences
 所有安装包都在 [`packages/`](packages/) 目录里，点文件名即可下载（也可以在 Sileo 里
 添加本地源 / 直接「用 Sileo 打开」下载下来的 deb）。
 
-**推荐装最新版 1.2.14** —— 修掉「切换最近使用开关偶发进安全模式」，并缩小写 ivar 的作用面。
+**推荐装最新版 1.2.15** —— 把透明 Dock 的样式应用移出 layoutSubviews，避免同一次过渡里跑两遍布局。
 
 | 版本 | 大小 | 说明 |
 |---|---|---|
-| **[1.2.14](packages/com.zengyong.ios16toolbox_1.2.14_iphoneos-arm64.deb)** | 193012 B | **推荐**。改容量不再与重建挤在同一轮 runloop；删掉「视图加载之后」那次槽位改写；应用流程加防重入；`Dock 出现` 日志补上视图槽位 |
+| **[1.2.15](packages/com.zengyong.ios16toolbox_1.2.15_iphoneos-arm64.deb)** | 193336 B | **推荐**。样式应用延后一拍，不再在布局中途改 `hidden`；几何自检同时盯位置变化 |
+| [1.2.14](packages/com.zengyong.ios16toolbox_1.2.14_iphoneos-arm64.deb) | 193012 B | 修掉切换最近使用开关偶发安全模式（仅存档） |
 | [1.2.13](packages/com.zengyong.ios16toolbox_1.2.13_iphoneos-arm64.deb) | 191958 B | 只读几何自检（行为零变化，仅存档） |
 | [1.2.12](packages/com.zengyong.ios16toolbox_1.2.12_iphoneos-arm64.deb) | 185396 B | 图标间距回归系统原值；`recentsEnabled` getter+setter 一起接管（**仍错位**，仅存档） |
 | [1.2.11](packages/com.zengyong.ios16toolbox_1.2.11_iphoneos-arm64.deb) | 184798 B | `viewDidLoad` 前后纠正槽位 + 只读 ivar 自检（**仍错位**，仅存档） |
@@ -1321,8 +1384,8 @@ drwxr-xr-x  /var/jb/Library/PreferenceLoader/Preferences
 ### 校验下载到的包
 
 ```bash
-shasum -a 256 com.zengyong.ios16toolbox_1.2.14_iphoneos-arm64.deb
-# 244d83f081b08c0d0ae6c3ea24ecd32f4620f9a47be3d60868ad6464d35b2bf1
+shasum -a 256 com.zengyong.ios16toolbox_1.2.15_iphoneos-arm64.deb
+# 0ae160f87ac09a27a0f2315c6b2a1916f25db6f2ed832407e7747a15e26d569c
 ```
 
 在 iPhone 上可以用 Filza 长按文件 → 属性查看大小，或直接用 Sileo 安装

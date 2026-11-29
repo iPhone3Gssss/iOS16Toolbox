@@ -1,8 +1,8 @@
 Package: com.zengyong.ios16toolbox
 Name: iOS16 Toolbox
-Version: 1.2.14
+Version: 1.2.15
 Architecture: iphoneos-arm64
-Description: 整合型小工具：禁用 App 资源库、隐藏桌面底部手势横条、控制中心真实关闭 Wi-Fi/蓝牙、透明 Dock、iPad 风格浮动 Dock、禁用 Safari 地址栏网址自动补全（保留密码填充，1.2.4 修正 Safari 诊断回传、1.2.5~1.2.14 修正旋转回桌面时 Dock 最近使用图标错位与闪烁、日志乱码。1.2.13 加入只读几何自检定位错位；1.2.14 修复切换最近使用开关时偶发进安全模式：模型容量与视图槽位不再在同一轮 runloop 里改完就重建列表，槽位写入推迟到列表收敛之后，并加应用流程防重入；同时删掉「视图加载之后」那次槽位改写，它是「错位一下才正确」的来源）、Safari 注入探针与一键重启 Safari、浮动 Dock 最近使用主页内联可选 关闭/1/2/3，诊断日志（可复制/分享/导出文件）、隐藏"未知部件"提示并显示真实电池健康。
+Description: 整合型小工具：禁用 App 资源库、隐藏桌面底部手势横条、控制中心真实关闭 Wi-Fi/蓝牙、透明 Dock、iPad 风格浮动 Dock、禁用 Safari 地址栏网址自动补全（保留密码填充，1.2.4 修正 Safari 诊断回传、1.2.5~1.2.15 修正旋转回桌面时 Dock 最近使用图标错位与闪烁、日志乱码。1.2.14 修复切换最近使用开关偶发进安全模式；1.2.15 把「透明 Dock」的样式应用移出 layoutSubviews 同步路径，避免布局中途改视图状态导致 Dock 在同一次过渡里跑两遍布局、整排图标横向滑一下；几何自检同时盯位置变化）、Safari 注入探针与一键重启 Safari、浮动 Dock 最近使用主页内联可选 关闭/1/2/3，诊断日志（可复制/分享/导出文件）、隐藏"未知部件"提示并显示真实电池健康。
 Maintainer: zengyong
 Author: zengyong
 Section: Tweaks

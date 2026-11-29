@@ -116,17 +116,42 @@ static void tb_homeGrabberLayout(id self, SEL _cmd) {
 // 定义在文件后面「1.2.13：只读几何自检」一节。
 // 这里只做一次尺寸比较 + 延迟调度，遍历和落盘都推到下一轮 runloop ——
 // 布局回调里不能做任何可能阻塞的事（1.2.5 的教训）。
-static void TBDockGeoOnLayout(CGSize size);
+static void TBDockGeoOnLayout(CGRect frame);
+
+// 1.2.15：把「透明 Dock」的样式应用移出 layoutSubviews 的同步路径。
+//
+// TBDockApplyStyle 会改 backgroundView 的 hidden / alpha。在 layoutSubviews
+// **正在执行**的时候改子视图的 hidden，会立刻让这次布局失效 —— 系统于是在
+// 同一次过渡里再跑一遍布局，Dock 就按两套宽度各摆一次图标（主列表先独占
+// 全宽、再按 4:3 收回），用户看到的就是「整排图标先偏左/偏右，再滑到正确」。
+//
+// 这里只把「应用时机」推到下一轮 runloop：hidden 的最终结果完全一样，但不再
+// 有「布局中途改视图状态」这一步。用 pending 标志合并，一次过渡里最多排一个。
+static BOOL gTBStylePending = NO;
+static void TBScheduleDockStyle(UIView *dockView) {
+    if (!dockView || gTBStylePending) return;
+    gTBStylePending = YES;
+    __weak UIView *weakDock = dockView;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        gTBStylePending = NO;
+        UIView *dock = weakDock;
+        if (!dock) return;
+        @try {
+            TBDockApplyStyle(dock);
+        } @catch (__unused NSException *e) {}
+    });
+}
 
 static void (*tb_orig_dockLayoutSubviews)(id, SEL);
 static void tb_dockLayoutSubviews(id self, SEL _cmd) {
     if (tb_orig_dockLayoutSubviews) tb_orig_dockLayoutSubviews(self, _cmd);
+    // 1.2.15：不再在布局回调里同步改视图状态（见 TBScheduleDockStyle）。
     @try {
-        TBDockApplyStyle((UIView *)self);
+        TBScheduleDockStyle((UIView *)self);
     } @catch (__unused NSException *e) {}
-    // 1.2.13：只观测。Dock 尺寸变了（= 出现 / 旋转）就补一张快照。
+    // 1.2.14：只观测。Dock 的尺寸**或位置**变了就补一张快照。
     @try {
-        TBDockGeoOnLayout(((UIView *)self).bounds.size);
+        TBDockGeoOnLayout(((UIView *)self).frame);
     } @catch (__unused NSException *e) {}
 }
 
@@ -1366,8 +1391,10 @@ static void tb_suggVCViewDidLoad(id self, SEL _cmd) {
 //   · 只读 class / 窗口坐标 frame / 缩放 / hidden / 容量 / 方向适配标志；
 //   · 不写任何属性、不调 layout、不请求任何会重算的东西；
 //   · 两个触发点：Dock 出现（前 4 次回调 + 0.10s / 0.35s 各一张）、
-//     Dock 的 bounds 变化（≥0.12s 一张，覆盖「桌面自己在转、Dock 已在屏上」）；
-//   · 每条最多 22 行，内容完全相同就跳过，全程最多 120 条。
+//     Dock 的 bounds **或位置**变化（1.2.15 起 ≥0.06s 一张，覆盖「桌面自己在转、
+//     Dock 已在屏上」以及「整排图标横向滑一下」这两种不会触发
+//     dockViewDidBecomeVisible 的情况）；
+//   · 每条最多 22 行，内容完全相同就跳过，全程最多 240 条。
 // 这批日志只用于定位，不带任何行为改变。
 static NSInteger gTBGeoBurst = 0;
 static CFAbsoluteTime gTBGeoBurstAt = 0;
@@ -1492,7 +1519,10 @@ static void TBGeoWalk(UIView *view, int depth, NSMutableString *out,
 }
 
 static void TBDockGeoCapture(NSString *tag) {
-    if (gTBGeoTotal >= 120) return;
+    // 1.2.15：位置变化也采样之后，一次旋转会多出 4~5 张，上限提到 240。
+    //   内容完全相同的快照仍然会被丢掉（见下面的 gTBGeoLastText 去重），
+    //   所以实际日记增量只有十几张。
+    if (gTBGeoTotal >= 240) return;
 
     @try {
         UIApplication *app = [UIApplication sharedApplication];
@@ -1548,23 +1578,34 @@ static void TBDockGeoCapture(NSString *tag) {
     } @catch (__unused NSException *e) {}
 }
 
-// Dock 的 bounds 变了（出现 / 旋转 / 缩放）时补一张快照。
+// Dock 的 bounds 或位置变了（出现 / 旋转 / 缩放 / 上下滑动）时补一张快照。
 // 只在布局回调里做「比较 + 调度」，遍历与落盘全部推迟到下一轮 runloop。
 static CGSize gTBGeoLastDockSize = {0, 0};
+static CGFloat gTBGeoLastDockY = -100000;
 static CFAbsoluteTime gTBGeoLayoutAt = 0;
 
-static void TBDockGeoOnLayout(CGSize size) {
+// ★ 1.2.15：以前只盯「尺寸变化」。但旋转回桌面时 Dock 的尺寸一直是 390×77，
+//   变的只有 y（856 → 767 那一下），所以「整排图标横向滑一下」的那一帧
+//   从来没被采到过 —— 六轮日志里 x 永远是最终的 22/68/114/160。
+//   现在位置变化也算一次触发，节流从 0.12s 收紧到 0.06s：
+//   一次 0.3s 的过渡大致能采到 4~5 帧，足以看清 x 到底变没变。
+static void TBDockGeoOnLayout(CGRect frame) {
+    CGSize size = frame.size;
     if (size.width < 1 || size.height < 1) return;
-    BOOL changed = (fabs(size.width - gTBGeoLastDockSize.width) > 0.5 ||
-                    fabs(size.height - gTBGeoLastDockSize.height) > 0.5);
-    if (!changed) return;
+
+    BOOL sizeChanged = (fabs(size.width - gTBGeoLastDockSize.width) > 0.5 ||
+                        fabs(size.height - gTBGeoLastDockSize.height) > 0.5);
+    BOOL posChanged = (fabs(frame.origin.y - gTBGeoLastDockY) > 1.0);
+    if (!sizeChanged && !posChanged) return;
     gTBGeoLastDockSize = size;
+    gTBGeoLastDockY = frame.origin.y;
 
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (now - gTBGeoLayoutAt < 0.12) return;   // 旋转 / 出现时一秒最多 8 张
+    if (now - gTBGeoLayoutAt < 0.06) return;
     gTBGeoLayoutAt = now;
+    NSString *tag = sizeChanged ? @"Dock 尺寸变化" : @"Dock 位置变化";
     dispatch_async(dispatch_get_main_queue(), ^{
-        TBDockGeoCapture(@"Dock 尺寸变化");
+        TBDockGeoCapture(tag);
     });
 }
 
