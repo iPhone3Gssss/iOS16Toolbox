@@ -31,8 +31,10 @@ iPhone 13 Pro · iOS 16.6.1 · Dopamine 3.0.13（rootless）适配的整合插�
 
 两者不一致 → 是动画还没走到位；两者一致但位置都不对 → 是布局算错了。
 
-采样点：Dock 出现时的前 4 次回调，外加 `+0.10s` / `+0.35s` 两张。
-每次出现最多 6 张快照、每张最多 22 行，内容完全相同就丢弃（不刷屏）。
+采样点有两个触发源：Dock 出现时的前 4 次回调（外加 `+0.10s` / `+0.35s` 两张），
+以及 Dock 的 bounds 变化（每 0.12 秒最多一张）—— 后者专门覆盖「桌面自己在转、
+Dock 已经在屏上」这种不会触发 `dockViewDidBecomeVisible` 的情况。
+每张最多 22 行，内容完全相同就丢弃（不刷屏），全程最多 120 张。
 
 安全性：全部只读 —— 不写任何属性、不调用 layout、不接管任何布局方法；
 `maximumIconCount` 这个可能触发惰性度量的 getter 每个类只问一次。
@@ -1245,7 +1247,7 @@ drwxr-xr-x  /var/jb/Library/PreferenceLoader/Preferences
 
 | 版本 | 大小 | 说明 |
 |---|---|---|
-| **[1.2.13](packages/com.zengyong.ios16toolbox_1.2.13_iphoneos-arm64.deb)** | 191468 B | **推荐（诊断版）**。Dock 出现时记录真实几何 + 屏幕实际位置；逐条记录额外 hook 是否装上 |
+| **[1.2.13](packages/com.zengyong.ios16toolbox_1.2.13_iphoneos-arm64.deb)** | 191958 B | **推荐（诊断版）**。Dock 出现时记录真实几何 + 屏幕实际位置；逐条记录额外 hook 是否装上 |
 | [1.2.12](packages/com.zengyong.ios16toolbox_1.2.12_iphoneos-arm64.deb) | 185396 B | 图标间距回归系统原值；`recentsEnabled` getter+setter 一起接管（**仍错位**，仅存档） |
 | [1.2.11](packages/com.zengyong.ios16toolbox_1.2.11_iphoneos-arm64.deb) | 184798 B | `viewDidLoad` 前后纠正槽位 + 只读 ivar 自检（**仍错位**，仅存档） |
 | [1.2.10](packages/com.zengyong.ios16toolbox_1.2.10_iphoneos-arm64.deb) | 182892 B | 撤回 1.2.9 的布局链 hook（**仍错位**，仅存档） |
@@ -1267,7 +1269,7 @@ drwxr-xr-x  /var/jb/Library/PreferenceLoader/Preferences
 
 ```bash
 shasum -a 256 com.zengyong.ios16toolbox_1.2.13_iphoneos-arm64.deb
-# 6f768f39a8b523722b809ebc7cb1b529e6ce0d991ab11d27d27578543b087d4b
+# 9c3c9a17891bf3fd6e237e02fd3de58d546ce3bfde5b20b56ea05532fd0b6510
 ```
 
 在 iPhone 上可以用 Filza 长按文件 → 属性查看大小，或直接用 Sileo 安装

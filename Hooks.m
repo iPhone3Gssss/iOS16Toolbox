@@ -113,11 +113,20 @@ static void tb_homeGrabberLayout(id self, SEL _cmd) {
 // 30 秒内触发了 6 次（17:12:12 / :14 / :19 / :23 / :38 / :41），
 // 每一次都插在系统自己的过渡动画中间 —— 用户看到的「闪一下」就是这么来的。
 // 结论：Dock 的布局只能由系统自己决定，我们一行都不碰。
+// 定义在文件后面「1.2.13：只读几何自检」一节。
+// 这里只做一次尺寸比较 + 延迟调度，遍历和落盘都推到下一轮 runloop ——
+// 布局回调里不能做任何可能阻塞的事（1.2.5 的教训）。
+static void TBDockGeoOnLayout(CGSize size);
+
 static void (*tb_orig_dockLayoutSubviews)(id, SEL);
 static void tb_dockLayoutSubviews(id self, SEL _cmd) {
     if (tb_orig_dockLayoutSubviews) tb_orig_dockLayoutSubviews(self, _cmd);
     @try {
         TBDockApplyStyle((UIView *)self);
+    } @catch (__unused NSException *e) {}
+    // 1.2.13：只观测。Dock 尺寸变了（= 出现 / 旋转）就补一张快照。
+    @try {
+        TBDockGeoOnLayout(((UIView *)self).bounds.size);
     } @catch (__unused NSException *e) {}
 }
 
@@ -1337,8 +1346,9 @@ static void tb_suggVCViewDidLoad(id self, SEL _cmd) {
 // 直接把那一刻的视图几何打出来：
 //   · 只读 class / 窗口坐标 frame / 缩放 / hidden / 容量 / 方向适配标志；
 //   · 不写任何属性、不调 layout、不请求任何会重算的东西；
-//   · 每次 Dock 出现最多 6 条（前 4 次 + 0.10s / 0.35s 各一张），
-//     每条最多 22 行，内容完全相同就跳过。
+//   · 两个触发点：Dock 出现（前 4 次回调 + 0.10s / 0.35s 各一张）、
+//     Dock 的 bounds 变化（≥0.12s 一张，覆盖「桌面自己在转、Dock 已在屏上」）；
+//   · 每条最多 22 行，内容完全相同就跳过，全程最多 120 条。
 // 这批日志只用于定位，不带任何行为改变。
 static NSInteger gTBGeoBurst = 0;
 static CFAbsoluteTime gTBGeoBurstAt = 0;
@@ -1463,7 +1473,7 @@ static void TBGeoWalk(UIView *view, int depth, NSMutableString *out,
 }
 
 static void TBDockGeoCapture(NSString *tag) {
-    if (gTBGeoTotal >= 72) return;
+    if (gTBGeoTotal >= 120) return;
 
     @try {
         UIApplication *app = [UIApplication sharedApplication];
@@ -1517,6 +1527,26 @@ static void TBDockGeoCapture(NSString *tag) {
         NSString *text = [NSString stringWithFormat:@"%@ 方向=%lld\n%@", tag, orient, out];
         TBLog(@"geo", @"%@", text);
     } @catch (__unused NSException *e) {}
+}
+
+// Dock 的 bounds 变了（出现 / 旋转 / 缩放）时补一张快照。
+// 只在布局回调里做「比较 + 调度」，遍历与落盘全部推迟到下一轮 runloop。
+static CGSize gTBGeoLastDockSize = {0, 0};
+static CFAbsoluteTime gTBGeoLayoutAt = 0;
+
+static void TBDockGeoOnLayout(CGSize size) {
+    if (size.width < 1 || size.height < 1) return;
+    BOOL changed = (fabs(size.width - gTBGeoLastDockSize.width) > 0.5 ||
+                    fabs(size.height - gTBGeoLastDockSize.height) > 0.5);
+    if (!changed) return;
+    gTBGeoLastDockSize = size;
+
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now - gTBGeoLayoutAt < 0.12) return;   // 旋转 / 出现时一秒最多 8 张
+    gTBGeoLayoutAt = now;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        TBDockGeoCapture(@"Dock 尺寸变化");
+    });
 }
 
 // 一次「Dock 出现」里被调用 4~6 次，这里取前 4 次；
