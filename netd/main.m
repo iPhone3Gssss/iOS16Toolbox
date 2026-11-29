@@ -344,20 +344,28 @@ static void TBSyncPolicies(NSMutableSet<NSString *> *applied) {
 // ---------------------------------------------------------------------------
 // 工作日（含调休）闹钟 —— 节假日数据
 //
-// 桌面（SpringBoard）负责按数据开关系统闹钟，但它不该做「可能长时间阻塞的
-// 网络请求」；本服务本来就是常驻 root 守护，由它负责取数据。
+// 桌面（SpringBoard）负责按数据维护闹钟，但它不该做「可能长时间阻塞的
+// 网络请求」；本服务是常驻 root 守护，顺带把数据取回来。
 //
-// 数据源：holiday-cn（公开仓库，每年国务院公告后更新，含调休补班日）。
-// 三个镜像依次尝试，全失败就继续用上一次的缓存 —— 没有数据时桌面按
-// 「周一到周五」兜底，功能不会因此停摆。
+// 1.6.1 起数据源在设置里可选（4 个预置镜像 + 自定义地址），这里跟着走：
+//   · 先用设置里选的那个源，取不到再依次退到其它预置镜像；
+//   · 合并写回（不覆盖）：11、12 月会连明年的数据一起取，两次写入不能互相冲掉；
+//   · 顺手存一份 names（节日名），只给设置页显示，桌面不读它。
 //
 // 缓存格式（桌面与设置页都读这一份）：
 //   { year: 2026, updated: 时间戳, count: 39,
-//     days: { "2026-01-01": 1(休息) / 0(上班调休) } }
+//     days:  { "2026-01-01": 1(休息) / 0(上班调休) },
+//     names: { "2026-01-01": "元旦" } }
+// 全失败就继续用上一次的缓存 —— 没有数据时桌面按「周一到周五」兜底，
+// 功能不会因此停摆。
 // ---------------------------------------------------------------------------
 #define TB_WORKDAY_PREF   @"WorkdayAlarm"
+#define TB_HOLIDAY_SOURCE @"HolidaySource"
+#define TB_HOLIDAY_CUSTOM @"HolidayCustomURL"
 #define TB_HOLIDAY_PATH   @"/var/mobile/Library/Preferences/com.zengyong.ios16toolbox.holidays.plist"
 #define TB_PREFS_PATH     @"/var/mobile/Library/Preferences/com.zengyong.ios16toolbox.plist"
+// 拿不到新数据时也要让桌面按（可能已经变了的）日期重算一次
+#define TB_WORKDAY_SYNC_STR "com.zengyong.ios16toolbox/workdaysync"
 
 static BOOL TBWorkdayPrefOn(void) {
     @try {
@@ -381,6 +389,81 @@ static NSInteger TBCurrentYearCN(void) {
     } @catch (__unused NSException *e) {
         return 0;
     }
+}
+
+static NSInteger TBCurrentMonthCN(void) {
+    @try {
+        NSCalendar *cal = [[NSCalendar alloc] initWithCalendarIdentifier:NSCalendarIdentifierGregorian];
+        NSTimeZone *tz = [NSTimeZone timeZoneWithName:@"Asia/Shanghai"];
+        if (tz) cal.timeZone = tz;
+        return [cal component:NSCalendarUnitMonth fromDate:[NSDate date]];
+    } @catch (__unused NSException *e) {
+        return 0;
+    }
+}
+
+// 以 root 身份读 mobile 的偏好：直接读文件最稳（CFPreferences 会读成 root 自己的域）。
+static NSString *TBWorkdayPrefString(NSString *key) {
+    if (key.length == 0) return nil;
+    @try {
+        NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:TB_PREFS_PATH];
+        id value = [prefs isKindOfClass:[NSDictionary class]] ? prefs[key] : nil;
+        if ([value isKindOfClass:[NSString class]] && [(NSString *)value length]) return value;
+    } @catch (__unused NSException *e) {}
+    return nil;
+}
+
+// 预置镜像：编号 → 地址模板（%ld = 年份）。和设置页里那份必须保持一致。
+static NSString *TBHolidayTemplate(NSString *source) {
+    if ([source isEqualToString:@"fastly"]) {
+        return @"https://fastly.jsdelivr.net/gh/NateScarlet/holiday-cn@master/%ld.json";
+    }
+    if ([source isEqualToString:@"gcore"]) {
+        return @"https://gcore.jsdelivr.net/gh/NateScarlet/holiday-cn@master/%ld.json";
+    }
+    if ([source isEqualToString:@"github"]) {
+        return @"https://raw.githubusercontent.com/NateScarlet/holiday-cn/master/%ld.json";
+    }
+    if ([source isEqualToString:@"custom"]) return nil;      // 自定义走 CustomURL
+    return @"https://cdn.jsdelivr.net/gh/NateScarlet/holiday-cn@master/%ld.json";
+}
+
+// 这一年的候选地址：设置里选的排第一，其余镜像兜底。任何一个能取到就够。
+static NSArray<NSString *> *TBHolidayURLList(NSInteger year) {
+    NSMutableArray *urls = [NSMutableArray array];
+
+    NSString *source = TBWorkdayPrefString(TB_HOLIDAY_SOURCE);
+    NSString *custom = TBWorkdayPrefString(TB_HOLIDAY_CUSTOM);
+
+    if ([source isEqualToString:@"custom"] && custom.length) {
+        NSString *url = custom;
+        if ([url containsString:@"{year}"]) {
+            url = [url stringByReplacingOccurrencesOfString:@"{year}"
+                                                 withString:[NSString stringWithFormat:@"%ld", (long)year]];
+        }
+        url = [url stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (url.length) [urls addObject:url];
+    }
+
+    NSArray *order = @[ source.length ? source : @"jsdelivr",
+                        @"jsdelivr", @"fastly", @"gcore", @"github" ];
+    NSMutableSet *seen = [NSMutableSet set];
+    for (NSString *ident in order) {
+        if (![ident isKindOfClass:[NSString class]] || ident.length == 0) continue;
+        if ([seen containsObject:ident]) continue;
+        [seen addObject:ident];
+
+        NSString *tpl = TBHolidayTemplate(ident);
+        if (!tpl.length) continue;
+        NSString *url = nil;
+        @try {
+            url = [NSString stringWithFormat:tpl, (long)year];
+        } @catch (__unused NSException *e) {
+            url = nil;
+        }
+        if (url.length && ![urls containsObject:url]) [urls addObject:url];
+    }
+    return urls;
 }
 
 static NSInteger TBHolidayCachedYear(void) {
@@ -416,37 +499,121 @@ static NSData *TBHTTPGet(NSString *urlString, NSTimeInterval timeout) {
     return result;
 }
 
-// 解析并落盘。任何一步不符合预期就返回 NO，绝不留半份文件。
-static BOOL TBWorkdaySaveHolidayData(NSData *data) {
-    if (![data isKindOfClass:[NSData class]] || data.length == 0) return NO;
+// 解析。任何一步不符合预期就返回 nil，绝不写入半份数据。
+// 兼容两种常见写法：
+//   { "year": 2026, "days": [ {"date":"2026-01-01","isOffDay":true}, … ] }   ← holiday-cn
+//   { "days": { "2026-01-01": true, … } }                                     ← 手写的接口
+static NSDictionary *TBHolidayParse(NSData *data, NSInteger year) {
+    if (![data isKindOfClass:[NSData class]] || data.length == 0) return nil;
 
-    id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
-    if (![json isKindOfClass:[NSDictionary class]]) return NO;
-
-    NSArray *days = json[@"days"];
-    if (![days isKindOfClass:[NSArray class]] || days.count == 0) return NO;
-
-    NSMutableDictionary *map = [NSMutableDictionary dictionary];
-    for (id item in days) {
-        if (![item isKindOfClass:[NSDictionary class]]) continue;
-        NSString *date = item[@"date"];
-        NSNumber *offDay = item[@"isOffDay"];
-        if (![date isKindOfClass:[NSString class]] || date.length != 10) continue;
-        if (![offDay isKindOfClass:[NSNumber class]]) continue;
-        map[date] = [offDay boolValue] ? @1 : @0;
+    id json = nil;
+    @try {
+        json = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+    } @catch (__unused NSException *e) {
+        return nil;
     }
-    if (map.count == 0) return NO;
+    if (![json isKindOfClass:[NSDictionary class]]) return nil;
 
-    NSInteger year = [json[@"year"] integerValue];
-    if (year <= 0) year = TBCurrentYearCN();
+    id rawDays = json[@"days"];
+    NSMutableDictionary *map = [NSMutableDictionary dictionary];
+    NSMutableDictionary *names = [NSMutableDictionary dictionary];
 
-    NSDictionary *out = @{ @"year": @(year),
-                           @"updated": @([[NSDate date] timeIntervalSince1970]),
-                           @"count": @(map.count),
-                           @"days": map };
-    BOOL ok = [out writeToFile:TB_HOLIDAY_PATH atomically:YES];
-    if (ok) chmod(TB_HOLIDAY_PATH.UTF8String, 0644);
-    return ok;
+    if ([rawDays isKindOfClass:[NSArray class]]) {
+        for (id item in (NSArray *)rawDays) {
+            if (![item isKindOfClass:[NSDictionary class]]) continue;
+            NSString *date = item[@"date"];
+            id offDay = item[@"isOffDay"];
+            if (![date isKindOfClass:[NSString class]] || date.length != 10) continue;
+            if (![offDay isKindOfClass:[NSNumber class]]) continue;
+            map[date] = [offDay boolValue] ? @1 : @0;
+            id name = item[@"name"];
+            if ([name isKindOfClass:[NSString class]] && [(NSString *)name length]) {
+                names[date] = name;
+            }
+        }
+    } else if ([rawDays isKindOfClass:[NSDictionary class]]) {
+        for (id key in (NSDictionary *)rawDays) {
+            if (![key isKindOfClass:[NSString class]] || [(NSString *)key length] != 10) continue;
+            id value = ((NSDictionary *)rawDays)[key];
+            if ([value isKindOfClass:[NSNumber class]]) {
+                map[key] = [value boolValue] ? @1 : @0;
+            } else if ([value isKindOfClass:[NSDictionary class]]) {
+                id offDay = ((NSDictionary *)value)[@"isOffDay"];
+                if ([offDay isKindOfClass:[NSNumber class]]) {
+                    map[key] = [offDay boolValue] ? @1 : @0;
+                }
+            }
+        }
+    }
+
+    if (map.count == 0) return nil;
+
+    // 只认「确实包含这一年」的数据：防止某个接口回一份别的年份的东西。
+    NSString *prefix = [NSString stringWithFormat:@"%04ld-", (long)year];
+    BOOL matched = NO;
+    for (NSString *key in map) {
+        if ([key hasPrefix:prefix]) { matched = YES; break; }
+    }
+    if (!matched) return nil;
+
+    return @{ @"days": map, @"names": names };
+}
+
+// 合并落盘。读旧文件 → 合并 → 一次性写回；任何一步失败都不动旧文件。
+static BOOL TBHolidayMergeSave(NSDictionary *parsed, NSInteger year) {
+    if (![parsed isKindOfClass:[NSDictionary class]]) return NO;
+
+    NSMutableDictionary *days = [NSMutableDictionary dictionary];
+    NSMutableDictionary *names = [NSMutableDictionary dictionary];
+    @try {
+        NSDictionary *old = [NSDictionary dictionaryWithContentsOfFile:TB_HOLIDAY_PATH];
+        if ([old isKindOfClass:[NSDictionary class]]) {
+            id oldDays = old[@"days"];
+            if ([oldDays isKindOfClass:[NSDictionary class]]) {
+                [days addEntriesFromDictionary:oldDays];
+            }
+            id oldNames = old[@"names"];
+            if ([oldNames isKindOfClass:[NSDictionary class]]) {
+                [names addEntriesFromDictionary:oldNames];
+            }
+        }
+    } @catch (__unused NSException *e) {}
+
+    id newDays = parsed[@"days"];
+    if (![newDays isKindOfClass:[NSDictionary class]]) return NO;
+    [days addEntriesFromDictionary:newDays];
+
+    id newNames = parsed[@"names"];
+    if ([newNames isKindOfClass:[NSDictionary class]]) {
+        [names addEntriesFromDictionary:newNames];
+    }
+
+    if (days.count == 0) return NO;
+
+    @try {
+        // year 字段只用来判断「今年到底有没有数据」，决定多久重试一次：
+        // 只要表里确实有今年的日期就算有，否则记成这次取到的年份（明年），
+        // 于是仍然按 6 小时重试，不会因为存了明年的数据就误以为今年齐了。
+        NSInteger currentYear = TBCurrentYearCN();
+        NSString *prefix = [NSString stringWithFormat:@"%04ld-", (long)currentYear];
+        BOOL hasCurrentYear = NO;
+        for (NSString *key in days) {
+            if ([key hasPrefix:prefix]) { hasCurrentYear = YES; break; }
+        }
+
+        NSMutableDictionary *out = [NSMutableDictionary dictionary];
+        out[@"year"] = @(hasCurrentYear ? currentYear : year);
+        out[@"updated"] = @([[NSDate date] timeIntervalSince1970]);
+        out[@"count"] = @(days.count);
+        out[@"days"] = days;
+        if (names.count) out[@"names"] = names;
+
+        BOOL ok = [out writeToFile:TB_HOLIDAY_PATH atomically:YES];
+        if (ok) chmod(TB_HOLIDAY_PATH.UTF8String, 0644);
+        return ok;
+    } @catch (__unused NSException *e) {
+        return NO;
+    }
 }
 
 static void TBWorkdayRefreshIfNeeded(BOOL force) {
@@ -469,31 +636,44 @@ static void TBWorkdayRefreshIfNeeded(BOOL force) {
     lastTry = now;
     fetching = YES;
 
+    NSInteger month = TBCurrentMonthCN();
+
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         @autoreleasepool {
-            // 镜像顺序按「国内可达性」排：jsDelivr 的 CDN 在国内基本可用，
-            // raw.githubusercontent.com 经常被 DNS 污染 / 直接超时。
-            // 每次失败都要等满 15 秒超时，所以最差的那条必须放最后。
-            NSArray *urls = @[
-                [NSString stringWithFormat:
-                 @"https://cdn.jsdelivr.net/gh/NateScarlet/holiday-cn@master/%ld.json", (long)year],
-                [NSString stringWithFormat:
-                 @"https://fastly.jsdelivr.net/gh/NateScarlet/holiday-cn@master/%ld.json", (long)year],
-                [NSString stringWithFormat:
-                 @"https://raw.githubusercontent.com/NateScarlet/holiday-cn/master/%ld.json", (long)year],
-            ];
+            // 11、12 月顺手把明年的也取回来：未来 7 天的窗口会跨年，
+            // 元旦那几天没有明年的数据就会被当成普通工作日。
+            NSMutableArray *years = [NSMutableArray arrayWithObject:@(year)];
+            if (month >= 11) [years addObject:@(year + 1)];
 
-            BOOL ok = NO;
-            for (NSString *url in urls) {
-                NSData *data = TBHTTPGet(url, 15.0);
-                if (!data) continue;
-                if (TBWorkdaySaveHolidayData(data)) {
-                    ok = YES;
-                    NSLog(@"[tbnetd] holiday data updated via %@", url);
-                    break;
+            BOOL gotThisYear = NO;
+            BOOL gotAny = NO;
+
+            for (NSNumber *item in years) {
+                NSInteger targetYear = [item integerValue];
+                for (NSString *url in TBHolidayURLList(targetYear)) {
+                    NSData *data = TBHTTPGet(url, 15.0);
+                    if (!data) continue;
+
+                    NSDictionary *parsed = TBHolidayParse(data, targetYear);
+                    if (!parsed) continue;
+
+                    if (TBHolidayMergeSave(parsed, year)) {
+                        gotAny = YES;
+                        if (targetYear == year) gotThisYear = YES;
+                        NSLog(@"[tbnetd] holiday %ld updated via %@", (long)targetYear, url);
+                        break;
+                    }
                 }
             }
-            if (!ok) NSLog(@"[tbnetd] holiday data unavailable, keep previous cache");
+
+            if (!gotAny) {
+                NSLog(@"[tbnetd] holiday data unavailable, keep previous cache");
+            } else if (gotThisYear) {
+                // 让桌面立刻用新数据重算一次，不用等 30 分钟心跳。
+                CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+                                                     CFSTR(TB_WORKDAY_SYNC_STR),
+                                                     NULL, NULL, true);
+            }
             fetching = NO;
         }
     });

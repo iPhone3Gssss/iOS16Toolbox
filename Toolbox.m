@@ -2003,7 +2003,7 @@ void TBWorkdayStart(void) {
     started = YES;
 
     @try {
-        // 设置页的「立即检查一次」
+        // 设置页取到新数据 / 时钟里刚点了「工作日（含调休）」
         CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
                                         NULL,
                                         TBOnWorkdaySync,

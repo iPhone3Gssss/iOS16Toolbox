@@ -14,7 +14,7 @@
 			<key>id</key>
 			<string>versionFooter</string>
 			<key>footerText</key>
-			<string>版本 1.6.0 · iOS 16.0 – 16.6.1（Dopamine rootless）
+			<string>版本 1.6.1 · iOS 16.0 – 16.6.1（Dopamine rootless）
 改动立即保存；标「需注销」的项目需重启一次桌面。</string>
 		</dict>
 
@@ -151,8 +151,9 @@
 			<key>label</key>
 			<string>工作日（含调休）闹钟</string>
 			<key>footerText</key>
-			<string>打开开关后，在「时钟」新建或编辑闹钟 →「重复」→ 勾选「工作日（含调休）」。
-之后不用再管：法定节假日与周末自动不响，调休上班日照常响；闹钟本身一直是开着的。</string>
+			<string>在「时钟」→ 闹钟 →「重复」里勾选「工作日（含调休）」即可。
+法定节假日与周末不响，调休上班日照响；闹钟本身始终是「开着」的。
+节假日数据可在下面的「节假日数据与数据源」里查看 / 更换来源 / 手动获取。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -169,6 +170,26 @@
 			<false/>
 			<key>PostNotification</key>
 			<string>com.zengyong.ios16toolbox/changed</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>id</key>
+			<string>tb_row_holidayfetch</string>
+			<key>label</key>
+			<string>立即获取节假日数据</string>
+			<key>alignment</key>
+			<integer>1</integer>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>id</key>
+			<string>tb_row_holidaydata</string>
+			<key>label</key>
+			<string>节假日数据与数据源  ›</string>
+			<key>alignment</key>
+			<integer>1</integer>
 		</dict>
 
 		<!-- ===== 电池 ===== -->

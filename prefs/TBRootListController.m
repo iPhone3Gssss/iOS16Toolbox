@@ -27,6 +27,7 @@
 #import "TBRootListController.h"
 #import "TBNetworkController.h"
 #import "TBLogController.h"
+#import "TBHolidayController.h"
 
 // 只为了拿 TB_VERSION_STRING 和偏好键定义；这里不调用 Toolbox.h 里声明的
 // 任何函数（它们在主 dylib 里，prefs bundle 不链接它，调用会链接失败）。
@@ -66,7 +67,9 @@ extern char **environ;
 #define TBRowRefreshBatt @"tb_row_refreshbattery"
 #define TBRowNetworkApps @"tb_row_networkapps"
 #define TBRowLogs        @"tb_row_logs"
-#define TBRowWorkdaySync @"tb_row_workdaysync"
+// 1.6.1：「立即检查一次」改成真的联网取数据；另开一页管数据源
+#define TBRowHolidayFetch @"tb_row_holidayfetch"
+#define TBRowHolidayData  @"tb_row_holidaydata"
 
 #pragma mark - 偏好读写（1.2.1 重写）
 
@@ -420,6 +423,7 @@ static BOOL TBReadBoolPref(NSString *key) {
 - (void)tb_ensureContent;
 - (PSSpecifier *)tb_button:(NSString *)title action:(NSString *)actionName id:(NSString *)identifier;
 - (void)tb_alert:(NSString *)message;
+- (void)tb_fetchHolidaysNow;
 - (void)tb_installRespringButton;
 - (UITableView *)tb_tableView;
 - (void)tbRefreshBattery:(id)sender;
@@ -440,6 +444,31 @@ static BOOL TBReadBoolPref(NSString *key) {
 }
 
 #pragma mark 构建
+
+// 1.6.1：节假日数据的两个文件级状态。
+//   gTBRootFetching       —— 正在联网取数据（把按钮标题换成「正在获取…」）
+//   gTBRootHolidayStamp   —— 上次构建时「数据 + 数据源 + 桌面判定结果」的指纹，
+//                            用来判断从时钟 / 数据页回来要不要重画
+static BOOL gTBRootFetching = NO;
+static NSString *gTBRootHolidayStamp = nil;
+
+// 桌面写下的判定结果（有没有闹钟在用、开关状态、note）
+static NSString *TBWorkdayStatusPath(void) {
+    return @"/var/mobile/Library/Preferences/com.zengyong.ios16toolbox.workday.plist";
+}
+
+// 只要这三样里任何一样变了，主页 footer 就该重画：
+// 节假日数据 / 数据源、桌面判定结果的时间戳。
+static NSString *TBRootRefreshStamp(void) {
+    id time = nil;
+    @try {
+        NSDictionary *status = [NSDictionary dictionaryWithContentsOfFile:TBWorkdayStatusPath()];
+        if ([status isKindOfClass:[NSDictionary class]]) time = status[@"time"];
+    } @catch (__unused NSException *e) {}
+    return [NSString stringWithFormat:@"%@|%@",
+            TBHolidaySignature() ?: @"",
+            [time isKindOfClass:[NSNumber class]] ? time : @0];
+}
 
 - (PSSpecifier *)tb_group:(NSString *)title footer:(NSString *)footer {
     @try {
@@ -614,6 +643,27 @@ static void TBAppend(NSMutableArray *array, id object) {
     } @catch (__unused NSException *e) {}
 }
 
+// 1.6.1：「立即获取节假日数据」。
+// 以前这一行只发一条通知让桌面重算（不会联网），所以永远看不到数据更新。
+// 现在真的去取，取完弹结果；失败时 TBHolidayFetchNow 会自己转交后台服务再试。
+- (void)tb_fetchHolidaysNow {
+    if (gTBRootFetching) {
+        [self tb_alert:@"正在获取，请稍候…"];
+        return;
+    }
+    gTBRootFetching = YES;
+    dispatch_async(dispatch_get_main_queue(), ^{ [self tb_reloadRows]; });
+
+    __weak TBRootListController *weakSelf = self;
+    TBHolidayFetchNow(^(BOOL ok, NSString *message) {
+        TBRootListController *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        gTBRootFetching = NO;
+        [strongSelf tb_reloadRows];
+        [strongSelf tb_alert:message.length ? message : (ok ? @"已更新。" : @"获取失败。")];
+    });
+}
+
 #pragma mark 行定位 / 点击派发
 
 // 不调用私有的 -cellType（不同版本返回类型宽度不一致，按 long long 读会读进垃圾）：
@@ -688,14 +738,16 @@ static void TBAppend(NSMutableArray *array, id object) {
             } @catch (__unused NSException *e) {}
             return;
         }
-        if ([identifier isEqualToString:TBRowWorkdaySync]) {
+        if ([identifier isEqualToString:TBRowHolidayData]) {
             @try {
-                // 让桌面立刻重算一次「今天要不要响」，不用等它自己的定时器。
-                CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
-                                                     (__bridge CFStringRef)TB_NOTIFY_WORKDAY_SYNC,
-                                                     NULL, NULL, true);
-                [self tb_alert:@"已让桌面重新检查一次。\n\n"
-                             @"退出这一页再进来，就能看到最新的「今天」「明天」与使用中的闹钟数。"];
+                TBHolidayController *controller = [[TBHolidayController alloc] init];
+                [self.navigationController pushViewController:controller animated:YES];
+            } @catch (__unused NSException *e) {}
+            return;
+        }
+        if ([identifier isEqualToString:TBRowHolidayFetch]) {
+            @try {
+                [self tb_fetchHolidaysNow];
             } @catch (__unused NSException *e) {}
             return;
         }
@@ -725,53 +777,53 @@ static void TBAppend(NSMutableArray *array, id object) {
 }
 
 - (NSString *)tb_workdaySummary {
+    // 1.6.1：这一段只讲「怎么用」和「现在到底会不会响」，不超过 8 行。
+    // 数据的取用、换源、7 天对照都挪到了「节假日数据」子页，主页保持干净。
     NSMutableString *out = [NSMutableString stringWithString:
-        @"打开开关后，在「时钟」新建或编辑闹钟 →「重复」→ 勾选「工作日（含调休）」。\n"
-        @"之后不用再管：法定节假日与周末自动不响，调休上班日照常响；"
-        @"闹钟本身一直是开着的，不会自己变成「已关闭」。"];
+        @"在「时钟」→ 闹钟 →「重复」里勾选「工作日（含调休）」即可。\n"
+        @"法定节假日与周末不响，调休上班日照响；闹钟本身始终是「开着」的。"];
 
-    // 桌面写下的判定结果
+    // 按同一份数据算出「今天 / 明天」，和桌面用的规则完全一致
     @try {
-        NSDictionary *status = [NSDictionary dictionaryWithContentsOfFile:
-                                @"/var/mobile/Library/Preferences/com.zengyong.ios16toolbox.workday.plist"];
+        NSArray *week = [TBHolidayWeekTable() componentsSeparatedByString:@"\n"];
+        NSMutableArray *lines = [NSMutableArray array];
+        for (NSString *line in week) {
+            if (line.length == 0) continue;
+            if ([line hasPrefix:@"今天"] || [line hasPrefix:@"明天"]) [lines addObject:line];
+        }
+        if (lines.count) {
+            [out appendFormat:@"\n\n%@", [lines componentsJoinedByString:@"\n"]];
+        }
+    } @catch (__unused NSException *e) {}
+
+    // 节假日数据一行：有没有数据、覆盖到哪年、什么时候更新的
+    @try {
+        if (TBHolidayDayMap().count == 0) {
+            [out appendString:@"\n\n节假日数据：还没有"
+                              @"\n没有数据时只能按「周一到周五」判断，点下面的按钮取一次。"];
+        } else {
+            NSString *line = TBHolidayDataLine();
+            if (line.length) [out appendFormat:@"\n\n节假日数据：%@", line];
+        }
+    } @catch (__unused NSException *e) {}
+
+    // 桌面写下的判定结果：有没有闹钟在用、开关状态
+    @try {
+        NSDictionary *status = [NSDictionary dictionaryWithContentsOfFile:TBWorkdayStatusPath()];
         if ([status isKindOfClass:[NSDictionary class]] && status.count) {
-            NSString *today = [status[@"today"] isKindOfClass:[NSString class]] ? status[@"today"] : nil;
-            NSString *target = [status[@"target"] isKindOfClass:[NSString class]] ? status[@"target"] : nil;
-            BOOL todayWorkday = [status[@"todayWorkday"] boolValue];
-            BOOL targetWorkday = [status[@"targetWorkday"] boolValue];
-            BOOL alarmOn = [status[@"alarmOn"] boolValue];
             NSInteger matched = [status[@"matched"] integerValue];
             NSString *note = [status[@"note"] isKindOfClass:[NSString class]] ? status[@"note"] : nil;
 
-            if (today.length) {
-                [out appendFormat:@"\n\n今天 %@：%@", today, todayWorkday ? @"工作日" : @"休息日"];
-            }
-            if (target.length) {
-                [out appendFormat:@"\n明天 %@：%@ · 闹钟%@",
-                 target, targetWorkday ? @"上班" : @"休息", alarmOn ? @"会响" : @"不响"];
-            }
             if (matched > 0) {
                 [out appendFormat:@"\n已有 %ld 个闹钟在用「工作日（含调休）」", (long)matched];
+            } else {
+                [out appendString:@"\n还没有闹钟选「工作日（含调休）」"];
             }
             if (note.length) [out appendFormat:@"\n%@", note];
         }
     } @catch (__unused NSException *e) {}
 
-    // tbnetd 下载的节假日数据覆盖到哪一年
-    @try {
-        NSDictionary *table = [NSDictionary dictionaryWithContentsOfFile:
-                               @"/var/mobile/Library/Preferences/com.zengyong.ios16toolbox.holidays.plist"];
-        id days = [table isKindOfClass:[NSDictionary class]] ? table[@"days"] : nil;
-        if ([days isKindOfClass:[NSDictionary class]] && [days count]) {
-            id year = table[@"year"];
-            NSString *yearText = [year isKindOfClass:[NSNumber class]]
-                                 ? [NSString stringWithFormat:@"%@ 年", year] : @"当年";
-            [out appendFormat:@"\n节假日数据：%@ · %lu 天", yearText, (unsigned long)[days count]];
-        } else {
-            [out appendString:@"\n节假日数据：还没有（后台服务联网后自动获取）"];
-        }
-    } @catch (__unused NSException *e) {}
-
+    gTBRootHolidayStamp = TBRootRefreshStamp();
     return out;
 }
 
@@ -809,9 +861,13 @@ static void TBAppend(NSMutableArray *array, id object) {
     // ---------- 工作日（含调休）闹钟 ----------
     // 1.6.0：改成仿 iOS 27 的形态 —— 选项放在时钟 App 的「重复」里，
     // 这里只负责总开关与状态显示。1.5.x 的「名称里写工作日」已经废弃。
+    // 1.6.1：加一行「节假日数据与数据源」，并把「立即检查一次」换成真的联网获取 ——
+    // 原来那一行只让桌面重算，根本不联网，所以看起来永远是「没有数据」。
     TBAppend(list, [self tb_group:@"工作日（含调休）闹钟" footer:[self tb_workdaySummary]]);
     TBAppend(list, [self tb_switch:@"按法定节假日自动开关" key:kWorkdayAlarm]);
-    TBAppend(list, [self tb_button:@"立即检查一次" action:nil id:TBRowWorkdaySync]);
+    TBAppend(list, [self tb_button:(gTBRootFetching ? @"正在获取节假日数据…" : @"立即获取节假日数据")
+                            action:nil id:TBRowHolidayFetch]);
+    TBAppend(list, [self tb_button:@"节假日数据与数据源  ›" action:nil id:TBRowHolidayData]);
 
     // ---------- App 联网控制（国行「无线数据」） ----------
     TBAppend(list, [self tb_group:@"App 联网控制"
@@ -915,6 +971,18 @@ static void TBAppend(NSMutableArray *array, id object) {
     // _specifiers 被换回空数组 → 标题和「注销」还在、内容区全黑。
     // 每次出现都检查一次，空就重新灌数据。
     [self tb_ensureContent];
+
+    // 1.6.1：从「节假日数据」页回来时，如果数据或数据源变了就重画一次，
+    // footer 里的「今天 / 明天」和「节假日数据」那一行要跟着更新。
+    // 用指纹比较：没变就不动，不打断用户已经滚动到的位置。
+    @try {
+        NSString *now = TBRootRefreshStamp();
+        if (gTBRootHolidayStamp.length && now.length &&
+            ![gTBRootHolidayStamp isEqualToString:now]) {
+            [self tb_reloadRows];
+        }
+        gTBRootHolidayStamp = now;
+    } @catch (__unused NSException *e) {}
 }
 
 - (void)viewDidAppear:(BOOL)animated {
