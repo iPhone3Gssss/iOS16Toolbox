@@ -4,7 +4,7 @@ iPhone 13 Pro · iOS 16.6.1 · Dopamine 3.0.13（rootless）适配的整合插�
 一个插件、一个设置入口，每个功能一个独立开关。
 
 - 包名：`com.zengyong.ios16toolbox`
-- 版本：1.2.11
+- 版本：1.2.12
 - 架构：`iphoneos-arm64`（arm64 + arm64e 双切片，rootless 路径 `/var/jb`）
 - 依赖：无第三方运行时依赖（不链接 CydiaSubstrate / libhooker，只用系统库）
 - 下载：<https://github.com/iPhone3Gssss/iOS16Toolbox> → `packages/` 目录，或见文末「版本与下载」
@@ -13,6 +13,45 @@ iPhone 13 Pro · iOS 16.6.1 · Dopamine 3.0.13（rootless）适配的整合插�
 > Safari 禁用网址自动补全的实现原理单独写在下面「一·五」一节。
 
 ---
+
+## 0-000000000. 1.2.12 修了什么（删掉写死的图标间距；让「最近使用」开关的 ivar 与 getter 一致）
+
+1.2.11 的只读自检给出一条决定性的反证：把「最近使用」设成 **3** —— 也就是系统
+默认值、我们一个数字都没改 —— 错位照样 100% 出现：
+
+```
+19:56:20.954  建议模型创建：容量 3 → 3          ← 没改动
+19:56:20.967  _numberOfRecents(Q)=3            ← 没改动
+19:56:21.032  Dock 出现：容量 3（maxSuggestions 现存 3）
+```
+
+也就是说：**数量、槽位、集合、动画这四条路全部可以排除。** 既然如此，还能让
+图标落到错位置的东西，只剩「我们自己造的几何量」。
+
+1.2.12 只动两处，都是「把我们自己加的东西退回给系统」：
+
+| # | 原来 | 现在 | 为什么 |
+|---|---|---|---|
+| 1 | `-[SBFloatingDockView maximumInterIconSpacing]` 固定返回 **12.0** | 原样返回系统的值，并记一行「系统原值」 | 这是整个工程里最后一个凭空造出来的几何常量。间距直接决定浮动 Dock 的内容宽度、图标落点与缩放比例；一旦和系统自己的算法对不上，横竖屏各自重算一次就会「先按一个宽度铺、再按另一个宽度收」 |
+| 2 | 只接管 `recentsEnabled` 的 **getter** | getter + setter 都接管，并把模型里的 `_recentsEnabled` ivar 对齐一次 | 读 getter 的代码看到 YES、直接读 ivar 的代码看到 NO —— 同一个开关两个答案，排版自然对不上。对照实现 FloatingDockXVI 就是 getter + setter 一起接管 |
+
+顺手去掉一处副作用：`currentDisplayItems` / `currentRecentDisplayItems` 这两个
+「惰性计算入口」以前会在每次 Dock 出现时被我们调用来写日志，现在改成直接读 ivar
+（纯内存读，不触发任何计算）。
+
+**没有新增任何布局 hook**：没有 `numberOfPortraitColumns`、没有 `maximumIconCount`、
+没有 `viewWillLayoutSubviews`，也没有全类扫描。hook 集合 = 1.2.11 的集合 + 一个
+`-setRecentsEnabled:`（`id, SEL, BOOL` 三个参数，最简单的那种 setter）。
+
+### 装好后看这两行
+
+```
+dock | Dock 图标间距：系统原值 XX.XX（1.2.12 起不再改写）
+dock |   SBFloatingDockDefaults 的 setRecentsEnabled: 已接管（与 getter 一致）
+```
+
+第一次出现「最近使用开关 ivar 已对齐：0 → 1」也是正常的 —— 那说明系统存的
+原始值和 getter 确实不一致，这次被我们对齐了。
 
 ## 0-00000000. 1.2.11 修了什么（只挂一次 `viewDidLoad`，外加一份只读自检）
 
@@ -941,7 +980,7 @@ MobileSafari（沙盒内，任何 App 都能调 notify_get_state）
 
 ## 二、安装
 
-1. 用 Sileo / Zebra 打开 `com.zengyong.ios16toolbox_1.2.11_iphoneos-arm64.deb` → 安装；
+1. 用 Sileo / Zebra 打开 `com.zengyong.ios16toolbox_1.2.12_iphoneos-arm64.deb` → 安装；
    或者 Filza 里点开 deb → 用 Sileo 打开。
 2. 安装完成后**注销一次桌面**（Sileo 会提示「重启 SpringBoard」，或打开 Dopamine 点「注销」）。
 3. 打开 `设置` → 最下方出现 **「iOS16 工具箱」**，逐项打开开关。
@@ -1169,11 +1208,13 @@ drwxr-xr-x  /var/jb/Library/PreferenceLoader/Preferences
 所有安装包都在 [`packages/`](packages/) 目录里，点文件名即可下载（也可以在 Sileo 里
 添加本地源 / 直接「用 Sileo 打开」下载下来的 deb）。
 
-**推荐装最新版 1.2.11** —— 只挂一次 `viewDidLoad` 纠正 recents 槽位，并附带一份只读 ivar 自检。
+**推荐装最新版 1.2.12** —— 取消写死的图标间距（最后一个自造几何常量），并让「最近使用」
+开关的 ivar 与 getter 保持一致。
 
 | 版本 | 大小 | 说明 |
 |---|---|---|
-| **[1.2.11](packages/com.zengyong.ios16toolbox_1.2.11_iphoneos-arm64.deb)** | 184798 B | **推荐**。`viewDidLoad` 前后各纠正一次槽位 ivar；Dock 出现时打印 ivar 清单（只读）；修好「改设置时同步槽位一直空转」 |
+| **[1.2.12](packages/com.zengyong.ios16toolbox_1.2.12_iphoneos-arm64.deb)** | 185396 B | **推荐**。图标间距回归系统原值；`recentsEnabled` 的 getter+setter 一起接管并对齐 ivar；日志不再调用 `currentDisplayItems` |
+| [1.2.11](packages/com.zengyong.ios16toolbox_1.2.11_iphoneos-arm64.deb) | 184798 B | `viewDidLoad` 前后纠正槽位 + 只读 ivar 自检（**仍错位**，仅存档） |
 | [1.2.10](packages/com.zengyong.ios16toolbox_1.2.10_iphoneos-arm64.deb) | 182892 B | 撤回 1.2.9 的布局链 hook（**仍错位**，仅存档） |
 | [1.2.9](packages/com.zengyong.ios16toolbox_1.2.9_iphoneos-arm64.deb) | 184460 B | **会导致安全模式，请勿安装**（仅存档） |
 | [1.2.8](packages/com.zengyong.ios16toolbox_1.2.8_iphoneos-arm64.deb) | 182402 B | 对照 FloatingDockXVI 在 init 注入容量（**视图侧没装上**，仅存档） |
@@ -1192,8 +1233,8 @@ drwxr-xr-x  /var/jb/Library/PreferenceLoader/Preferences
 ### 校验下载到的包
 
 ```bash
-shasum -a 256 com.zengyong.ios16toolbox_1.2.11_iphoneos-arm64.deb
-# a29ce039b9c3f345accfdea3ca280500d4d129339720828525d652263d4fdc6a
+shasum -a 256 com.zengyong.ios16toolbox_1.2.12_iphoneos-arm64.deb
+# 6904644d1f0a35198b0a7cf6c589671ccd113a8d30c6b783d34a9441e5cc6420
 ```
 
 在 iPhone 上可以用 Filza 长按文件 → 属性查看大小，或直接用 Sileo 安装

@@ -151,9 +151,26 @@ static unsigned long long tb_floatingDockMaxIcons(id self, SEL _cmd) {
     return 8;
 }
 
+// ★ 1.2.12：原样返回系统的值，不再硬编码 12.0。
+//
+// 这是整个工程里最后一个「凭空造出来的几何常量」。它直接决定浮动 Dock 的
+// 内容宽度、图标落点与整体缩放比例 —— 也就是说，只要它和系统自己的算法
+// 有一点不一致，横竖屏各自重算一次时就会先按一个宽度铺、再按另一个宽度收。
+//
+// 为什么现在才动它：真机证据已经把「数量」那条路彻底排除掉了 ——
+//   · 选 1 个错位，选 3 个（= 系统默认值，我们一个数字都没改）照样错位；
+//   · 日志里 maxSuggestions / _maxSuggestions / _numberOfRecents 全程一致；
+//   · 对照的 FloatingDockXVI 从不动间距，也从不接管本方法。
+// 剩下的差异里，只有这一条是「我们自己造的常量」。
 static double (*tb_orig_floatingDockSpacing)(id, SEL);
 static double tb_floatingDockSpacing(id self, SEL _cmd) {
-    return 12.0;
+    double orig = tb_orig_floatingDockSpacing ? tb_orig_floatingDockSpacing(self, _cmd) : 12.0;
+    static BOOL logged = NO;
+    if (!logged) {
+        logged = YES;
+        TBLog(@"dock", @"Dock 图标间距：系统原值 %.2f（1.2.12 起不再改写）", orig);
+    }
+    return orig;
 }
 
 // 1.2.6：这里原来挂着 SBFloatingDockView 的 layoutSubviews（1.2.5 加的
@@ -934,6 +951,23 @@ static BOOL TBRecentEnabledProvider(void) {
     return TBRecentCountProvider() > 0;
 }
 
+// ---- 1.2.12：recentsEnabled 的 setter 也接管 ----
+//
+// 老问题：我们只改了 getter，对象里**真正存下来的** `_recentsEnabled` 还是
+// 系统写进去的那个值。于是「读 getter 的代码」看到 YES，「直接读 ivar 的代码」
+// 看到 NO —— 同一个开关两个答案，排版自然对不上。
+// 对照实现 FloatingDockXVI 是 getter + setter 一起接管，把存下来的值也钉住。
+//
+// 这个 hook 只做一件事：把「要写进去的布尔」换成当前设置对应的值。
+// 签名最简单（id, SEL, BOOL），不碰布局、不碰控件。
+static void (*tb_orig_setRecentsEnabled)(id, SEL, BOOL);
+static void tb_setRecentsEnabled(id self, SEL _cmd, BOOL value) {
+    if (TBFloatingDockGateOn()) {
+        value = (TBRecentCountProvider() > 0);
+    }
+    if (tb_orig_setRecentsEnabled) tb_orig_setRecentsEnabled(self, _cmd, value);
+}
+
 // 交给 Toolbox.m 里的实时 getter 用：让它们的开关判定也走同一份快照。
 // 不接管这个的话，getter 内部还是直接 TBool()，快照就白做了。
 static BOOL TBDockGateResolver(NSString *key) {
@@ -1045,12 +1079,39 @@ static void TBWriteIntegerIvar(id obj, const char *name, unsigned long long valu
             *(unsigned long long *)base = value;       // 8 字节整数
         } else if (type[0] == 'I' || type[0] == 'i' || type[0] == 'S' || type[0] == 's') {
             *(uint32_t *)base = (uint32_t)value;       // 4 字节整数
+        } else if (type[0] == 'B' || type[0] == 'c' || type[0] == 'C') {
+            *(uint8_t *)base = (uint8_t)(value ? 1 : 0);   // 1 字节布尔
         }
     } @catch (__unused NSException *e) {}
 }
 
 static void TBDockApplyMaxSuggestionsIvar(id model) {
     TBWriteIntegerIvar(model, "_maxSuggestions", (unsigned long long)TBRecentCountProvider());
+}
+
+// ---- 1.2.12：让「最近使用开关」的 ivar 与 getter 说同一句话 ----
+//
+// 以前我们只接管了 `recentsEnabled` 这个 **getter**（返回 YES/NO），
+// 对象里的 `_recentsEnabled` 布尔 ivar 一直是系统写进去的原值。
+// SpringBoard 里读这个开关的地方不止一处：有的走 getter（拿到 YES），
+// 有的直接读 ivar（拿到 NO）。两拨代码对「有没有最近使用」的判断不一致时，
+// 排版就会先按 4 个图标铺、再按 5 个图标铺 —— 用户看到的就是错位一下再归位。
+//
+// `SBFloatingDockSuggestionsModel` 的 ivar 清单里确实有 `_recentsEnabled(B)`。
+// 对照实现 FloatingDockXVI 是同时接管 getter 和 setter、把「存下来的值」
+// 也钉成 YES，所以它没有这个问题。这里补齐同一件事。
+//
+// 只在「第一次 Dock 出现」和「用户改设置」两个时机写，不在过渡动画里反复写。
+static long long TBReadIntegerIvar(id obj, const char *name);   // 定义在下面
+
+static void TBDockSyncRecentsFlag(id model) {
+    if (!model) return;
+    long long cur = TBReadIntegerIvar(model, "_recentsEnabled");
+    if (cur < 0) return;                                  // 没有这个 ivar，跳过
+    unsigned long long want = (TBRecentCountProvider() > 0) ? 1 : 0;
+    if ((unsigned long long)cur == want) return;          // 已经一致，一个字节都不写
+    TBWriteIntegerIvar(model, "_recentsEnabled", want);
+    TBLog(@"dock", @"  最近使用开关 ivar 已对齐：%lld → %llu", cur, want);
 }
 
 // 读当前 ivar 值（既用于日志，也用于「值没变就不写」的判断）。
@@ -1067,6 +1128,11 @@ static long long TBReadIntegerIvar(id obj, const char *name) {
         }
         if (type[0] == 'I' || type[0] == 'i' || type[0] == 'S' || type[0] == 's') {
             return (long long)(*(uint32_t *)base);
+        }
+        // 1.2.12：BOOLean / char 也要能读 —— 建议模型里的 _recentsEnabled 是 (B)，
+        // 以前这里返回 -1，日志里就看不到它到底是 0 还是 1（那正是本轮要看的）。
+        if (type[0] == 'B' || type[0] == 'c' || type[0] == 'C') {
+            return (long long)(*(uint8_t *)base);
         }
     } @catch (__unused NSException *e) {}
     return -1;
@@ -1137,19 +1203,14 @@ static void TBLogDockCounts(id model, NSString *tag) {
     lastLog = now;
 
     @try {
-        NSUInteger all = 0, recent = 0;
-        SEL allSel = sel_registerName("currentDisplayItems");
-        SEL recentSel = sel_registerName("currentRecentDisplayItems");
-        if ([model respondsToSelector:allSel]) {
-            id value = ((id (*)(id, SEL))objc_msgSend)(model, allSel);
-            if ([value respondsToSelector:@selector(count)]) all = (NSUInteger)[value count];
-        }
-        if ([model respondsToSelector:recentSel]) {
-            id value = ((id (*)(id, SEL))objc_msgSend)(model, recentSel);
-            if ([value respondsToSelector:@selector(count)]) recent = (NSUInteger)[value count];
-        }
-        TBLog(@"dock", @"%@：显示项 %lu 个 · 最近使用项 %lu 个（目标 %ld）",
-              tag, (unsigned long)all, (unsigned long)recent, (long)TBRecentCountProvider());
+        // ★ 1.2.12：不再调用 currentDisplayItems / currentRecentDisplayItems。
+        //   这两个是建议模型的「惰性计算入口」，在过渡动画中间问一次，就可能
+        //   让它顺手把显示项重算一遍 —— 我们只是想写日志，不该有这种副作用。
+        //   改成直接读 ivar（纯内存读，不触发任何计算）。
+        long long maxSug = TBReadIntegerIvar(model, "_maxSuggestions");
+        long long enabled = TBReadIntegerIvar(model, "_recentsEnabled");
+        TBLog(@"dock", @"%@：容量 %lld · recentsEnabled=%lld · 目标 %ld",
+              tag, maxSug, enabled, (long)TBRecentCountProvider());
     } @catch (__unused NSException *e) {}
 }
 
@@ -1275,6 +1336,15 @@ static void tb_dockDidBecomeVisible(id self, SEL _cmd) {
         // init hook 没装上（机型 / 小版本参数不同）时的兜底：
         // 在这里把容量钉住，保证 getter 和布局看到的是同一个数字。
         if (gTBDockPinnedCount < 0) gTBDockPinnedCount = TBRecentCountNow();
+
+        // ★ 1.2.12：让模型里的 _recentsEnabled 与 getter 一致。
+        //   写在原实现之前 —— 后面那次重建读到的就是一致的值。
+        //   每个进程只做一次，绝不在过渡动画里反复写这个字节。
+        static BOOL syncedOnce = NO;
+        if (!syncedOnce) {
+            syncedOnce = YES;
+            TBDockSyncRecentsFlag(self);
+        }
     }
 
     if (tb_orig_dockDidBecomeVisible) tb_orig_dockDidBecomeVisible(self, _cmd);
@@ -1318,7 +1388,10 @@ static void TBDockApplyNow(NSString *reason) {
             return;
         }
         long long before = TBReadMaxSuggestionsIvar(model);
-        if (model) TBDockApplyMaxSuggestionsIvar(model);
+        if (model) {
+            TBDockApplyMaxSuggestionsIvar(model);
+            TBDockSyncRecentsFlag(model);       // 1.2.12：开关与容量一起对齐
+        }
         if (vc) TBDockFixVCSlots(vc, reason);
         TBLog(@"dock", @"%@：目标 %ld 个（读到 %ld · 通道 %d），maxSuggestions %lld → %lld",
               reason, (long)want, (long)TBInteger(kRecentCount, -1), TBPreferencesChannel(),
@@ -1531,6 +1604,18 @@ void TBIInstallSpringBoardHooks(void) {
         TB_TRY_HOOK(cls, "SBRootFolderWithDock", "supportsDock", 2, tb_rootFolderWithDockSupportsDock, &tb_orig_rootFolderWithDockSupportsDock, NO);
         TB_TRY_HOOK(cls, "SBFloatingDockIconListView", "maxIcons", 2, tb_floatingDockMaxIcons, &tb_orig_floatingDockMaxIcons, YES);
         TB_TRY_HOOK(cls, "SBFloatingDockView", "maximumInterIconSpacing", 2, tb_floatingDockSpacing, &tb_orig_floatingDockSpacing, NO);
+
+        // ★ 1.2.12：recentsEnabled 的 setter。
+        //   只改 getter 会让「getter 说开、ivar 说关」长期并存；
+        //   一起接管才能真正一致。装不上也不影响任何已有功能。
+        {
+            Class defaultsCls = objc_getClass("SBFloatingDockDefaults");
+            if (defaultsCls &&
+                TBInstallHook(defaultsCls, "setRecentsEnabled:", 3, (IMP)tb_setRecentsEnabled,
+                              (IMP *)&tb_orig_setRecentsEnabled, NO)) {
+                TBLog(@"dock", @"  SBFloatingDockDefaults 的 setRecentsEnabled: 已接管（与 getter 一致）");
+            }
+        }
 
         // ★ 1.2.11：recents 视图的槽位数。
         //   只在 -viewDidLoad 里纠正一次，不碰排版、不在布局链上加东西。
