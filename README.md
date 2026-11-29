@@ -4,13 +4,63 @@ iPhone 13 Pro · iOS 16.6.1 · Dopamine 3.0.13（rootless）适配的整合插�
 一个插件、一个设置入口，每个功能一个独立开关。
 
 - 包名：`com.zengyong.ios16toolbox`
-- 版本：1.2.15
+- 版本：1.3.0
 - 架构：`iphoneos-arm64`（arm64 + arm64e 双切片，rootless 路径 `/var/jb`）
 - 依赖：无第三方运行时依赖（不链接 CydiaSubstrate / libhooker，只用系统库）
 - 下载：<https://github.com/iPhone3Gssss/iOS16Toolbox> → `packages/` 目录，或见文末「版本与下载」
 
 > 本文档重点记两件事：**每个功能怎么实现的**、**每一版为什么改**。
 > Safari 禁用网址自动补全的实现原理单独写在下面「一·五」一节。
+
+---
+
+## 0-000000. 1.3.0：浮动 Dock 整段按 FloatingDockXVI 重写（删掉我们自己的做法）
+
+1.2.5 ~ 1.2.15 一共十一版在调「旋转回桌面时最近使用图标错位」，用户的原话是
+「在这个上面浪费了太多时间了」。所以这一版不再调参数，而是**把我们自己那套
+实现整段删掉，按对照实现 FloatingDockXVI 的原理重写**。
+
+### 删掉了什么（每条都在真机日志里证明过没有作用，或只有风险）
+
+| 删除项 | 原因 |
+|---|---|
+| `SBDockView -layoutSubviews` hook | 我们在系统排版回调里改视图状态 —— 这是「同一次过渡跑两遍布局」唯一的可能来源 |
+| `SBFloatingDockSuggestionsViewController -viewDidLoad` hook | 运行时改视图容量；1.2.13 日志里 `_numberOfRecents 3 → 0` 之后紧跟着 3 个孤儿 `SBIconView(-2,-2)` 和那次安全模式 |
+| 所有 `_numberOfRecents` / `_maxRecents` / `_recentCount` 写入 | FloatingDockXVI 从不写这些字段；容量只在 init 注入一次 |
+| `TBHookRecentGetters` 名字扫描 | 扫五个类、凡名字带 recent 的 getter 都试一遍 —— 作用面十几个未知方法，1.2.9 安全模式的地基 |
+| `SBRootFolder` / `SBRootFolderWithDock -supportsDock` | 日志：`方法不存在` / `不存在（跳过）` |
+| `SBFloatingDockIconListView +maxIcons` → 8 | 日志：`未接管（方法不存在）` |
+| `SBFloatingDockView -maximumInterIconSpacing` | 1.2.12 起就只是原样返回系统值，hook 是纯负担 |
+| 几何自检里的 `maximumIconCount` 探针 | 注释自己写着「可能触发惰性布局度量」，却在过渡动画里问它 |
+
+### 现在剩下的 hook（与 FloatingDockXVI 一一对应）
+
+```
+SBFloatingDockController                +isFloatingDockSupported  → YES
+SBFloatingDockPlatterView               -setBackgroundView:       → 透明 Dock
+SBFloatingDockDefaults                  -recentsEnabled / -setRecentsEnabled:
+SBFloatingDockSuggestionsModel          -initWithMaximumNumberOfSuggestions:…   容量注入
+                                        -maxSuggestions                          数量
+                                        -recentDisplayItemsController:shouldAddItem:  排除 Handoff
+SBFloatingDockSuggestionsViewController -initWithNumberOfRecents:…              槽位注入
+```
+
+外加一个**只读**观测点 `-dockViewDidBecomeVisible`（只写诊断日志，不改任何状态）。
+
+### 透明 Dock 换成 FloatingDockXVI 的做法
+
+原来是「每跑一次布局就去找背景、改 `hidden`」。现在照搬：
+
+```objc
+- (void)setBackgroundView:(id)v {
+    %orig;
+    if (hideDockBG) self.backgroundView.hidden = YES;
+}
+```
+
+也就是「换背景的那一刻顺手把它藏掉」，之后不论排版怎么跑背景都不会再冒出来，
+而且完全不碰布局。开关在运行时切换时，由 `TBRefreshSpringBoardVisuals`
+主动走一遍所有 `SBFloatingDockPlatterView`（不依赖任何布局回调）。
 
 ---
 
@@ -1129,7 +1179,7 @@ MobileSafari（沙盒内，任何 App 都能调 notify_get_state）
 
 ## 二、安装
 
-1. 用 Sileo / Zebra 打开 `com.zengyong.ios16toolbox_1.2.15_iphoneos-arm64.deb` → 安装；
+1. 用 Sileo / Zebra 打开 `com.zengyong.ios16toolbox_1.3.0_iphoneos-arm64.deb` → 安装；
    或者 Filza 里点开 deb → 用 Sileo 打开。
 2. 安装完成后**注销一次桌面**（Sileo 会提示「重启 SpringBoard」，或打开 Dopamine 点「注销」）。
 3. 打开 `设置` → 最下方出现 **「iOS16 工具箱」**，逐项打开开关。
@@ -1357,11 +1407,12 @@ drwxr-xr-x  /var/jb/Library/PreferenceLoader/Preferences
 所有安装包都在 [`packages/`](packages/) 目录里，点文件名即可下载（也可以在 Sileo 里
 添加本地源 / 直接「用 Sileo 打开」下载下来的 deb）。
 
-**推荐装最新版 1.2.15** —— 把透明 Dock 的样式应用移出 layoutSubviews，避免同一次过渡里跑两遍布局。
+**推荐装最新版 1.3.0** —— 浮动 Dock 按 FloatingDockXVI 的原理重写，删掉全部布局链 hook 与运行时改视图槽位。
 
 | 版本 | 大小 | 说明 |
 |---|---|---|
-| **[1.2.15](packages/com.zengyong.ios16toolbox_1.2.15_iphoneos-arm64.deb)** | 193336 B | **推荐**。样式应用延后一拍，不再在布局中途改 `hidden`；几何自检同时盯位置变化 |
+| **[1.3.0](packages/com.zengyong.ios16toolbox_1.3.0_iphoneos-arm64.deb)** | 190796 B | **推荐**。浮动 Dock 只剩 6 条 hook（与 FloatingDockXVI 一一对应）+ 1 个只读观测；透明 Dock 改在 Platter 的 `setBackgroundView:` 里做；不再 hook `SBDockView -layoutSubviews`、`viewDidLoad`，不再写 `_numberOfRecents`，不再按名字扫 recent getter |
+| [1.2.15](packages/com.zengyong.ios16toolbox_1.2.15_iphoneos-arm64.deb) | 193336 B | 样式应用延后一拍（**仍错位**，仅存档） |
 | [1.2.14](packages/com.zengyong.ios16toolbox_1.2.14_iphoneos-arm64.deb) | 193012 B | 修掉切换最近使用开关偶发安全模式（仅存档） |
 | [1.2.13](packages/com.zengyong.ios16toolbox_1.2.13_iphoneos-arm64.deb) | 191958 B | 只读几何自检（行为零变化，仅存档） |
 | [1.2.12](packages/com.zengyong.ios16toolbox_1.2.12_iphoneos-arm64.deb) | 185396 B | 图标间距回归系统原值；`recentsEnabled` getter+setter 一起接管（**仍错位**，仅存档） |
@@ -1384,8 +1435,8 @@ drwxr-xr-x  /var/jb/Library/PreferenceLoader/Preferences
 ### 校验下载到的包
 
 ```bash
-shasum -a 256 com.zengyong.ios16toolbox_1.2.15_iphoneos-arm64.deb
-# 0ae160f87ac09a27a0f2315c6b2a1916f25db6f2ed832407e7747a15e26d569c
+shasum -a 256 com.zengyong.ios16toolbox_1.3.0_iphoneos-arm64.deb
+# da45489e8920655b1dfb1cb296e35dc66b8b3ce819988ecb284cb7215dd6380c
 ```
 
 在 iPhone 上可以用 Filza 长按文件 → 属性查看大小，或直接用 Sileo 安装
