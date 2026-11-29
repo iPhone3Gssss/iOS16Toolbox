@@ -1,0 +1,236 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>title</key>
+	<string>iOS16 工具箱</string>
+	<key>items</key>
+	<array>
+
+		<!-- ===== 顶部版本信息（无标题分组，只显示一段说明）===== -->
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>id</key>
+			<string>versionFooter</string>
+			<key>footerText</key>
+			<string>版本 1.1.0 · 适用 iOS 16.0 – 16.6.1（Dopamine rootless）
+所有开关默认关闭，按需开启即可。改动会立即保存，标注「需注销」的项目需要重启一次桌面才会生效。</string>
+		</dict>
+
+		<!-- ===== 桌面 ===== -->
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>桌面</string>
+			<key>footerText</key>
+			<string>透明 Dock 与浮动 Dock 需要在桌面确认效果。浮动 Dock 为「类 iPad」布局，若与其它桌面插件冲突，关掉开关再重启桌面即可恢复。</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>id</key>
+			<string>appLibrary</string>
+			<key>label</key>
+			<string>禁用 App 资源库</string>
+			<key>defaults</key>
+			<string>com.zengyong.ios16toolbox</string>
+			<key>key</key>
+			<string>DisableAppLibrary</string>
+			<key>default</key>
+			<false/>
+			<key>PostNotification</key>
+			<string>com.zengyong.ios16toolbox/changed</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>id</key>
+			<string>homeBar</string>
+			<key>label</key>
+			<string>隐藏底部手势横条</string>
+			<key>defaults</key>
+			<string>com.zengyong.ios16toolbox</string>
+			<key>key</key>
+			<string>HideHomeBar</string>
+			<key>default</key>
+			<false/>
+			<key>PostNotification</key>
+			<string>com.zengyong.ios16toolbox/changed</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>id</key>
+			<string>transparentDock</string>
+			<key>label</key>
+			<string>透明 Dock</string>
+			<key>defaults</key>
+			<string>com.zengyong.ios16toolbox</string>
+			<key>key</key>
+			<string>TransparentDock</string>
+			<key>default</key>
+			<false/>
+			<key>PostNotification</key>
+			<string>com.zengyong.ios16toolbox/changed</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>id</key>
+			<string>floatingDock</string>
+			<key>label</key>
+			<string>iPad 风格浮动 Dock（需注销）</string>
+			<key>defaults</key>
+			<string>com.zengyong.ios16toolbox</string>
+			<key>key</key>
+			<string>FloatingDockStyle</string>
+			<key>default</key>
+			<false/>
+			<key>PostNotification</key>
+			<string>com.zengyong.ios16toolbox/changed</string>
+		</dict>
+
+		<!-- ===== 控制中心 ===== -->
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>控制中心</string>
+			<key>footerText</key>
+			<string>开启后，控制中心里的 Wi-Fi / 蓝牙按钮会真正断电（等同在设置里关闭），而不是原来的「只断开当前连接」。若系统限制了断电调用，按钮会退回普通行为，不会报错。</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>id</key>
+			<string>realWiFi</string>
+			<key>label</key>
+			<string>真实关闭 Wi-Fi</string>
+			<key>defaults</key>
+			<string>com.zengyong.ios16toolbox</string>
+			<key>key</key>
+			<string>RealWiFiToggle</string>
+			<key>default</key>
+			<false/>
+			<key>PostNotification</key>
+			<string>com.zengyong.ios16toolbox/changed</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>id</key>
+			<string>realBluetooth</string>
+			<key>label</key>
+			<string>真实关闭蓝牙</string>
+			<key>defaults</key>
+			<string>com.zengyong.ios16toolbox</string>
+			<key>key</key>
+			<string>RealBluetoothToggle</string>
+			<key>default</key>
+			<false/>
+			<key>PostNotification</key>
+			<string>com.zengyong.ios16toolbox/changed</string>
+		</dict>
+
+		<!-- ===== Safari ===== -->
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>Safari</string>
+			<key>footerText</key>
+			<string>禁用后 Safari 不再主动建议填充网址与账号信息。改动后请彻底关闭 Safari 再打开。</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>id</key>
+			<string>safariAutoFill</string>
+			<key>label</key>
+			<string>禁用网址自动填充</string>
+			<key>defaults</key>
+			<string>com.zengyong.ios16toolbox</string>
+			<key>key</key>
+			<string>DisableSafariAutoFill</string>
+			<key>default</key>
+			<false/>
+			<key>PostNotification</key>
+			<string>com.zengyong.ios16toolbox/changed</string>
+		</dict>
+
+		<!-- ===== 电池 ===== -->
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>电池</string>
+			<key>id</key>
+			<string>batteryGroup</string>
+			<key>footerText</key>
+			<string>正在读取电池信息…</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>id</key>
+			<string>unknownPart</string>
+			<key>label</key>
+			<string>隐藏未验证部件与电池提示</string>
+			<key>defaults</key>
+			<string>com.zengyong.ios16toolbox</string>
+			<key>key</key>
+			<string>HideUnknownPart</string>
+			<key>default</key>
+			<false/>
+			<key>PostNotification</key>
+			<string>com.zengyong.ios16toolbox/changed</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>id</key>
+			<string>refreshBattery</string>
+			<key>label</key>
+			<string>刷新电池数据</string>
+			<key>action</key>
+			<string>tbRefreshBattery:</string>
+			<key>alignment</key>
+			<integer>1</integer>
+		</dict>
+
+		<!-- ===== 维护 ===== -->
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>维护</string>
+			<key>footerText</key>
+			<string>「注销桌面」只重启 SpringBoard，不会丢失数据，也不需要重新越狱。改了「禁用 App 资源库」或「浮动 Dock」后用它生效。</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>id</key>
+			<string>respring</string>
+			<key>label</key>
+			<string>注销桌面</string>
+			<key>action</key>
+			<string>tbRespring:</string>
+			<key>alignment</key>
+			<integer>1</integer>
+		</dict>
+
+		<!-- ===== 页脚 ===== -->
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>footerText</key>
+			<string>iOS16Toolbox · by zengyong
+只修改运行时显示与系统开关行为，不写入电池、不修改硬件信息。在 Sileo 里卸载插件即完全恢复原状。</string>
+		</dict>
+
+	</array>
+</dict>
+</plist>

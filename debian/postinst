@@ -1,0 +1,217 @@
+#!/bin/sh
+# 安装后自修复脚本。
+#
+# 做四件事：
+#   1) 纠正权限。打包环境是 ExFAT 盘，权限可能是 700 —— 「设置」以 mobile 运行，
+#      读不到 700 的文件，表现就是「设置里看不到 / 点进去空白」；
+#   2) 给 dylib 重新签名。macOS 上 codesign 做的 adhoc 签名对 arm64e 切片不合规，
+#      ElleKit dlopen 会失败 —— 表现就是「装好了但一点效果都没有」；
+#      设备上没有 ldid 时退化为 jbctl trustcache；
+#   3) 清掉从电脑传过来的隔离属性；
+#   4) 重启设置与桌面，让入口和 dylib 都重新加载。
+#
+# 全程写日志到 /var/mobile/ios16toolbox-install.log，用户不需要终端也能自查。
+
+set +e
+
+JB=/var/jb
+[ -d "$JB" ] || JB=""
+
+LIB="$JB/Library"
+DL="$LIB/MobileSubstrate/DynamicLibraries"
+PB="$LIB/PreferenceBundles/iOS16ToolboxPrefs.bundle"
+PL="$LIB/PreferenceLoader/Preferences"
+LOG=/var/mobile/ios16toolbox-install.log
+
+# 日志写不出来就照常继续，绝不能让安装脚本因为日志失败而中断
+if : > "$LOG" 2>/dev/null; then
+    exec >>"$LOG" 2>&1
+fi
+
+echo "=== iOS16 Toolbox postinst $(date) ==="
+echo "JB=$JB"
+
+# ---------------------------------------------------------------- 1) 权限
+for d in \
+    "$LIB" \
+    "$LIB/MobileSubstrate" \
+    "$DL" \
+    "$LIB/PreferenceBundles" \
+    "$PB" \
+    "$LIB/PreferenceLoader" \
+    "$PL"
+do
+    [ -d "$d" ] && chmod 755 "$d"
+done
+
+[ -f "$DL/iOS16Toolbox.dylib" ]  && chmod 755 "$DL/iOS16Toolbox.dylib"
+[ -f "$DL/iOS16Toolbox.plist" ]  && chmod 644 "$DL/iOS16Toolbox.plist"
+[ -f "$PB/Info.plist" ]          && chmod 644 "$PB/Info.plist"
+[ -f "$PB/iOS16ToolboxPrefs" ]   && chmod 755 "$PB/iOS16ToolboxPrefs"
+[ -f "$PB/Root.plist" ]          && chmod 644 "$PB/Root.plist"
+[ -f "$PL/iOS16Toolbox.plist" ]  && chmod 644 "$PL/iOS16Toolbox.plist"
+for f in "$PL"/iOS16Toolbox*.png; do
+    [ -f "$f" ] && chmod 644 "$f"
+done
+
+# App 联网控制的后台服务
+NETD_DIR="$JB/usr/libexec/ios16toolbox"
+NETD="$NETD_DIR/tbnetd"
+NETD_ENT="$NETD_DIR/tbnetd.entitlements"
+NETD_JOB="$JB/Library/LaunchDaemons/com.zengyong.ios16toolbox.netd.plist"
+
+[ -d "$JB/usr" ]        && chmod 755 "$JB/usr"
+[ -d "$JB/usr/libexec" ] && chmod 755 "$JB/usr/libexec"
+[ -d "$NETD_DIR" ]       && chmod 755 "$NETD_DIR"
+[ -f "$NETD" ]           && chmod 755 "$NETD"
+[ -f "$NETD_ENT" ]       && chmod 644 "$NETD_ENT"
+[ -f "$NETD_JOB" ]       && chmod 644 "$NETD_JOB"
+
+# ---------------------------------------------------------------- 2) 签名
+sign_one() {
+    target="$1"
+    [ -f "$target" ] || return 0
+
+    for l in \
+        /var/jb/usr/bin/ldid \
+        /usr/bin/ldid \
+        /var/jb/usr/local/bin/ldid \
+        /var/jb/opt/procursus/bin/ldid \
+        /var/jb/usr/libexec/ldid \
+        /var/jb/basebin/ldid
+    do
+        if [ -x "$l" ]; then
+            if "$l" -S "$target"; then
+                echo "签名成功（ldid: $l）: $target"
+                return 0
+            else
+                echo "签名失败（ldid: $l）: $target"
+            fi
+        fi
+    done
+
+    # 设备上没有 ldid：退化为把它塞进 trust cache。
+    # ElleKit 加载时就不必再验签。
+    for j in /var/jb/usr/bin/jbctl /var/jb/basebin/jbctl /usr/bin/jbctl; do
+        if [ -x "$j" ]; then
+            if "$j" trustcache add "$target" 2>/dev/null; then
+                echo "已加入 trust cache（jbctl: $j）: $target"
+            else
+                echo "jbctl trustcache 失败: $target"
+            fi
+            return 0
+        fi
+    done
+
+    echo "没有 ldid 也没有 jbctl，保留原签名: $target"
+    echo "（ElleKit 通常会在注入时自行重签，先看功能有没有效果）"
+    return 0
+}
+
+sign_one "$DL/iOS16Toolbox.dylib"
+sign_one "$PB/iOS16ToolboxPrefs"
+
+# 后台服务的签名要**带权限**，这是它存在的唯一理由：
+# 写 App 网络策略需要 com.apple.CommCenter.fine-grained，
+# 而设置 App 自身没有这个权限，只能由这个独立进程去写。
+sign_with_entitlements() {
+    target="$1"
+    ent="$2"
+    [ -f "$target" ] || return 0
+
+    for l in \
+        /var/jb/usr/bin/ldid \
+        /usr/bin/ldid \
+        /var/jb/usr/local/bin/ldid \
+        /var/jb/opt/procursus/bin/ldid \
+        /var/jb/usr/libexec/ldid \
+        /var/jb/basebin/ldid
+    do
+        [ -x "$l" ] || continue
+        if [ -f "$ent" ] && "$l" -S"$ent" "$target" 2>/dev/null; then
+            echo "带权限签名成功（ldid: $l）: $target"
+            return 0
+        fi
+        if "$l" -S "$target" 2>/dev/null; then
+            echo "普通签名成功（缺权限文件，联网控制可能不生效）: $target"
+            return 0
+        fi
+    done
+
+    for j in /var/jb/usr/bin/jbctl /var/jb/basebin/jbctl /usr/bin/jbctl; do
+        if [ -x "$j" ] && "$j" trustcache add "$target" 2>/dev/null; then
+            echo "已加入 trust cache（jbctl）: $target"
+            return 0
+        fi
+    done
+    echo "后台服务签名失败: $target"
+    return 0
+}
+
+sign_with_entitlements "$NETD" "$NETD_ENT"
+
+# 把后台服务交给 launchd（App 联网控制靠它写系统策略）
+if [ -f "$NETD_JOB" ]; then
+    LC=""
+    for c in /var/jb/usr/bin/launchctl /bin/launchctl /usr/bin/launchctl; do
+        [ -x "$c" ] && LC="$c" && break
+    done
+    if [ -n "$LC" ]; then
+        "$LC" bootout system/com.zengyong.ios16toolbox.netd 2>/dev/null
+        if "$LC" bootstrap system "$NETD_JOB" 2>/dev/null; then
+            echo "后台服务已加载（launchctl bootstrap）"
+        elif "$LC" load -w "$NETD_JOB" 2>/dev/null; then
+            echo "后台服务已加载（launchctl load）"
+        else
+            echo "后台服务加载失败：App 联网控制暂时不可用（其它功能不受影响）"
+        fi
+    else
+        echo "找不到 launchctl：App 联网控制暂时不可用（其它功能不受影响）"
+    fi
+fi
+
+# ---------------------------------------------------------------- 3) 扩展属性
+if command -v xattr >/dev/null 2>&1; then
+    [ -f "$DL/iOS16Toolbox.dylib" ] && xattr -c "$DL/iOS16Toolbox.dylib" 2>/dev/null
+fi
+
+# ---------------------------------------------------------------- 4) 重载
+killall -9 Preferences 2>/dev/null
+
+echo "=== 目录权限 ==="
+ls -ld "$LIB" "$PL" "$PB" 2>&1
+
+echo "=== 入口（设置里能不能看到这一项） ==="
+ls -l "$PL" 2>&1
+
+echo "=== 设置界面 bundle（必须是编译型：Info.plist + 可执行文件） ==="
+ls -l "$PB" 2>&1
+echo "--- Info.plist 关键键 ---"
+grep -A1 "NSPrincipalClass\|CFBundleExecutable" "$PB/Info.plist" 2>&1
+
+echo "=== PreferenceLoader 是否安装（设置里显示入口的前提） ==="
+if dpkg -l 2>/dev/null | grep -qi "^ii.*preferenceloader"; then
+    echo "PreferenceLoader: 已安装"
+else
+    echo "PreferenceLoader: 未检测到（若其他插件能显示可忽略此行）"
+    dpkg -l 2>/dev/null | grep -i "loader" 2>&1 | head -5
+fi
+
+echo "=== 结论 ==="
+if [ -f "$PL/iOS16Toolbox.plist" ] && [ -f "$PB/Info.plist" ] && [ -f "$PB/iOS16ToolboxPrefs" ]; then
+    echo "文件齐全：入口 plist + 设置 bundle + 可执行文件都在。"
+else
+    echo "文件缺失！对照上面几段 ls 输出找缺哪个。"
+fi
+
+echo "=== 注入目录（DynamicLibraries 是符号链接，用 -L 跟随） ==="
+ls -lL "$DL" 2>&1 | head -20
+
+echo "=== 注入痕迹（存在说明 SpringBoard 已加载过插件） ==="
+ls -l /var/mobile/Library/Preferences/com.zengyong.ios16toolbox.status.plist 2>&1
+
+echo "=== respring ==="
+killall -9 SpringBoard 2>/dev/null
+
+echo "=== done ==="
+exit 0

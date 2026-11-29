@@ -1,0 +1,36 @@
+#!/bin/sh
+# 卸载前脚本。
+#
+# 必须做两件事：
+#   1) 把「App 联网控制」里封锁过的 App 全部恢复联网 ——
+#      策略写进的是系统（CommCenter），插件删掉之后策略还在，
+#      如果没有这一步，用户卸载后就再也找不到界面把它解开了；
+#   2) 停掉后台服务，避免它继续在后台跑。
+#
+# 全程失败也不阻塞卸载：每一步都 set +e，最坏情况只是功能残留，
+# 绝不能因为脚本报错让用户卸不掉插件。
+
+set +e
+
+JB=/var/jb
+[ -d "$JB" ] || JB=""
+
+NETD="$JB/usr/libexec/ios16toolbox/tbnetd"
+NETD_JOB="$JB/Library/LaunchDaemons/com.zengyong.ios16toolbox.netd.plist"
+
+# 1) 恢复所有被封锁的 App 的网络
+if [ -x "$NETD" ]; then
+    "$NETD" --allow-all 2>/dev/null
+fi
+
+# 2) 停掉后台服务
+LC=""
+for c in /var/jb/usr/bin/launchctl /bin/launchctl /usr/bin/launchctl; do
+    [ -x "$c" ] && LC="$c" && break
+done
+if [ -n "$LC" ]; then
+    "$LC" bootout system/com.zengyong.ios16toolbox.netd 2>/dev/null
+    "$LC" remove com.zengyong.ios16toolbox.netd 2>/dev/null
+fi
+
+exit 0

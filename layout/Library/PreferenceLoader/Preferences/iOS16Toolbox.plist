@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>entry</key>
+	<dict>
+		<key>cell</key>
+		<string>PSLinkCell</string>
+		<key>isController</key>
+		<integer>1</integer>
+		<key>label</key>
+		<string>iOS16 工具箱</string>
+		<key>bundle</key>
+		<string>iOS16ToolboxPrefs</string>
+		<key>detail</key>
+		<string>Root</string>
+		<key>id</key>
+		<string>iOS16Toolbox</string>
+		<key>icon</key>
+		<string>iOS16Toolbox.png</string>
+	</dict>
+</dict>
+</plist>

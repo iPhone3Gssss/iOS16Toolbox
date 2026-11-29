@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Filter</key>
+	<dict>
+		<!--
+		  按 bundle id 匹配（桌面、设置、Safari）。
+		-->
+		<key>Bundles</key>
+		<array>
+			<string>com.apple.springboard</string>
+			<string>com.apple.Preferences</string>
+			<string>com.apple.mobilesafari</string>
+			<string>com.apple.SafariViewService</string>
+		</array>
+		<!--
+		  1.2.1 新增：再按可执行文件名匹配一次。
+		  rootless 环境里 Safari 的 bundle 解析偶尔对不上（1.2.0 的日志里
+		  完全没有 MobileSafari 的注入记录，Safari 日志也不存在），
+		  而按可执行文件名匹配是最直接的一条路：进程叫 MobileSafari 就注入。
+		  两个键是「或」的关系，多匹配不会重复加载。
+		-->
+		<key>Executables</key>
+		<array>
+			<string>MobileSafari</string>
+			<string>SafariViewService</string>
+		</array>
+	</dict>
+</dict>
+</plist>

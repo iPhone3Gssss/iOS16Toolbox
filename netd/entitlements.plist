@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!--
+	  国行「无线数据」写入 App 网络策略所需的权限。
+	  设置 App 本身没有这个权限，所以策略必须由一个自带权限的独立进程
+	  （tbnetd，root 常驻）去写 —— 这就是这些 entitlement 的唯一用途。
+	-->
+	<key>com.apple.CommCenter.fine-grained</key>
+	<array>
+		<string>spi</string>
+		<string>data-usage</string>
+		<string>data-allowed</string>
+		<string>data-allowed-write</string>
+	</array>
+</dict>
+</plist>
