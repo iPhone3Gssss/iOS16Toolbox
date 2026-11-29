@@ -471,13 +471,16 @@ static void TBWorkdayRefreshIfNeeded(BOOL force) {
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         @autoreleasepool {
+            // 镜像顺序按「国内可达性」排：jsDelivr 的 CDN 在国内基本可用，
+            // raw.githubusercontent.com 经常被 DNS 污染 / 直接超时。
+            // 每次失败都要等满 15 秒超时，所以最差的那条必须放最后。
             NSArray *urls = @[
-                [NSString stringWithFormat:
-                 @"https://raw.githubusercontent.com/NateScarlet/holiday-cn/master/%ld.json", (long)year],
                 [NSString stringWithFormat:
                  @"https://cdn.jsdelivr.net/gh/NateScarlet/holiday-cn@master/%ld.json", (long)year],
                 [NSString stringWithFormat:
                  @"https://fastly.jsdelivr.net/gh/NateScarlet/holiday-cn@master/%ld.json", (long)year],
+                [NSString stringWithFormat:
+                 @"https://raw.githubusercontent.com/NateScarlet/holiday-cn/master/%ld.json", (long)year],
             ];
 
             BOOL ok = NO;

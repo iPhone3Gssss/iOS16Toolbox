@@ -1387,9 +1387,18 @@ static BOOL TBWorkdayIsWorkday(NSDate *date, NSDictionary *days) {
 
 static id TBAlarmManagerInstance(void) {
     static id mgr = nil;
-    static BOOL tried = NO;
-    if (tried) return mgr;
-    tried = YES;
+    static CFAbsoluteTime lastTry = 0;
+
+    if (mgr) return mgr;
+
+    // ★ 失败绝不能被永久记住：桌面刚起来（首次调用在启动 25 秒后）时
+    //   MobileTimer 有可能还没被 dlopen 进来，那时取到的 nil 只是「暂时没有」。
+    //   1.5.0 最初把「试过了」写死，一次失败就会让这个功能在整个桌面生命周期里
+    //   完全不再尝试 —— 表现就是「开关打开了，永远不动闹钟」。
+    //   现在允许重试，但 120 秒内只试一次，避免频繁 dlopen。
+    CFAbsoluteTime nowTime = CFAbsoluteTimeGetCurrent();
+    if (lastTry > 0 && (nowTime - lastTry) < 120.0) return nil;
+    lastTry = nowTime;
 
     @try {
         // MobileTimer 是系统私有框架。桌面通常已经加载过；没有就主动 dlopen。
@@ -1410,42 +1419,58 @@ static id TBAlarmManagerInstance(void) {
     return mgr;
 }
 
-static NSArray *TBAlarmArray(id mgr) {
+// 取「全部闹钟」（**包括已经被关掉的那些**）。
+//
+// ★ 这里有一条必须守住的约束（1.5.0 复核时发现的设计缺陷）：
+//   绝对不能用 nextAlarmsForDateSync: / nextAlarmsInRangeSync: 之类
+//   「下一次会响的闹钟」接口来枚举。那些接口只返回**启用中**的闹钟 ——
+//   我们把它关掉之后，它下一次就不再出现在列表里，于是永远也开不回来。
+//   表现会是：放假那天关掉 → 假期结束那天闹钟不响，而且再怎么点
+//   「立即检查一次」都不会恢复。这个功能就彻底废了，还是静默的。
+//   -alarms 返回的是全部闹钟（XenInfo 等插件也是遍历它再判 isEnabled），
+//   所以只认这一族接口；一个都拿不到就让功能不生效，绝不猜。
+//
+// available 用来说明「是接口拿不到」还是「接口正常但没有闹钟」：
+//   前者要重试（连接是异步建好的），后者是用户的时钟本来就是空的。
+static NSArray *TBAlarmArray(id mgr, BOOL *available) {
+    if (available) *available = NO;
     if (!mgr) return nil;
 
-    NSArray *propertyNames = @[ @"alarms", @"cachedAlarms", @"alarmsSync", @"allAlarms" ];
+    NSArray *propertyNames = @[ @"alarms", @"cachedAlarms", @"allAlarms" ];
     for (NSString *name in propertyNames) {
         SEL sel = NSSelectorFromString(name);
         if (![mgr respondsToSelector:sel]) continue;
         @try {
             id value = ((id (*)(id, SEL))objc_msgSend)(mgr, sel);
-            if ([value isKindOfClass:[NSArray class]] && [(NSArray *)value count]) return value;
+            if ([value isKindOfClass:[NSArray class]]) {
+                if (available) *available = YES;
+                return value;      // 空数组也是有效结果，不再往下猜
+            }
         } @catch (__unused NSException *e) {}
     }
 
-    // 有的版本只有一个同步查询接口：按「今天 + 未来 7 天」把会响的闹钟取出来。
-    // 它是同步返回的，比其他异步缓存更可靠。
-    SEL querySel = NSSelectorFromString(@"nextAlarmsForDateSync:maxCount:includeSleepAlarm:"
-                                        @"includeBedtimeNotification:");
-    if ([mgr respondsToSelector:querySel]) {
+    // 少数版本只暴露带参数的同步取全量接口。参数是 BOOL，
+    // 用 NSInvocation 传，避免把 int 当 BOOL 传坏。
+    SEL syncSel = NSSelectorFromString(@"alarmsSyncIncludingSleepAlarm:");
+    if ([mgr respondsToSelector:syncSel]) {
         @try {
-            NSMethodSignature *sig = [mgr methodSignatureForSelector:querySel];
-            if (sig && sig.numberOfArguments == 6) {
-                NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
-                inv.target = mgr;
-                inv.selector = querySel;
-                NSDate *date = [NSDate date];
-                int maxCount = 32;
-                BOOL includeSleep = NO;
-                BOOL includeBedtime = NO;
-                [inv setArgument:&date atIndex:2];
-                [inv setArgument:&maxCount atIndex:3];
-                [inv setArgument:&includeSleep atIndex:4];
-                [inv setArgument:&includeBedtime atIndex:5];
-                [inv invoke];
-                __unsafe_unretained id value = nil;
-                [inv getReturnValue:&value];
-                if ([value isKindOfClass:[NSArray class]]) return value;
+            NSMethodSignature *sig = [mgr methodSignatureForSelector:syncSel];
+            if (sig && sig.numberOfArguments == 3) {
+                const char *type = [sig getArgumentTypeAtIndex:2];
+                if (type && (type[0] == 'B' || type[0] == 'c')) {
+                    NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+                    inv.target = mgr;
+                    inv.selector = syncSel;
+                    BOOL includeSleep = NO;
+                    [inv setArgument:&includeSleep atIndex:2];
+                    [inv invoke];
+                    __unsafe_unretained id value = nil;
+                    [inv getReturnValue:&value];
+                    if ([value isKindOfClass:[NSArray class]]) {
+                        if (available) *available = YES;
+                        return value;
+                    }
+                }
             }
         } @catch (__unused NSException *e) {}
     }
@@ -1500,21 +1525,48 @@ static BOOL TBAlarmIsEnabled(id alarm) {
 // 返回 hour*60+minute；拿不到返回 -1。
 static NSInteger TBAlarmMinutes(id alarm) {
     if (!alarm) return -1;
+
     SEL hourSel = NSSelectorFromString(@"hour");
     SEL minuteSel = NSSelectorFromString(@"minute");
-    if (![alarm respondsToSelector:hourSel] || ![alarm respondsToSelector:minuteSel]) return -1;
-    @try {
-        NSInteger hour = ((NSInteger (*)(id, SEL))objc_msgSend)(alarm, hourSel);
-        NSInteger minute = ((NSInteger (*)(id, SEL))objc_msgSend)(alarm, minuteSel);
-        if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return -1;
-        return hour * 60 + minute;
-    } @catch (__unused NSException *e) {
-        return -1;
+    if ([alarm respondsToSelector:hourSel] && [alarm respondsToSelector:minuteSel]) {
+        @try {
+            NSInteger hour = ((NSInteger (*)(id, SEL))objc_msgSend)(alarm, hourSel);
+            NSInteger minute = ((NSInteger (*)(id, SEL))objc_msgSend)(alarm, minuteSel);
+            if (hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) return hour * 60 + minute;
+        } @catch (__unused NSException *e) {}
     }
+
+    // 兜底：少数版本不暴露 hour / minute，但一定暴露 nextFireDate。
+    // nextFireDate 的「日期」是下一次要响的那天，「时刻」就是闹钟时刻，
+    // 所以拿它的时分算「今天这个点过了没有」与被接管版本完全等价。
+    // 仍然只读，不写任何东西。
+    SEL fireSel = NSSelectorFromString(@"nextFireDate");
+    if ([alarm respondsToSelector:fireSel]) {
+        @try {
+            id fire = ((id (*)(id, SEL))objc_msgSend)(alarm, fireSel);
+            if ([fire isKindOfClass:[NSDate class]]) {
+                NSCalendar *cal = TBWorkdayCalendar();
+                if (cal) {
+                    NSDateComponents *c = [cal components:(NSCalendarUnitHour | NSCalendarUnitMinute)
+                                                  fromDate:(NSDate *)fire];
+                    if (c.hour >= 0 && c.hour <= 23 && c.minute >= 0 && c.minute <= 59) {
+                        return c.hour * 60 + c.minute;
+                    }
+                }
+            }
+        } @catch (__unused NSException *e) {}
+    }
+
+    return -1;
 }
 
-// 改 enabled 并发给 mobiletimerd。签名在 iOS 15/16 上有两种写法，
-// 这里只接受「除闹钟以外剩下的参数全是对象」的那种，避免把 int 当 id 传。
+// 改 enabled 并发给 mobiletimerd。
+// 不同版本的方法名 / 参数个数不一样，这里按「方法签名」逐字段填参：
+//   · 第 2 个参数必须是对象（闹钟本身），否则这个方法不能用；
+//   · block 参数（类型编码 @?）填一个空 block —— 有的版本内部会无条件调用它，
+//     传 nil 会在 mobiletimerd 里崩；
+//   · 其它对象参数填 nil，非对象参数（source 这类枚举）填全 0。
+// 只读签名、不猜参数个数，所以不会把整数当对象传。
 static BOOL TBSetAlarmEnabled(id mgr, id alarm, BOOL enabled) {
     if (!mgr || !alarm) return NO;
 
@@ -1535,7 +1587,10 @@ static BOOL TBSetAlarmEnabled(id mgr, id alarm, BOOL enabled) {
         return NO;
     }
 
-    NSArray *names = @[ @"updateAlarm:", @"updateAlarm:withCompletion:", @"updateAlarm:withCompletion:source:" ];
+    NSArray *names = @[ @"updateAlarm:",
+                        @"updateAlarm:withCompletion:",
+                        @"updateAlarm:completion:",
+                        @"updateAlarm:withCompletion:source:" ];
     for (NSString *name in names) {
         SEL sel = NSSelectorFromString(name);
         if (![mgr respondsToSelector:sel]) continue;
@@ -1543,27 +1598,27 @@ static BOOL TBSetAlarmEnabled(id mgr, id alarm, BOOL enabled) {
             NSMethodSignature *sig = [mgr methodSignatureForSelector:sel];
             if (!sig || sig.numberOfArguments < 3) continue;
 
-            BOOL objectsOnly = YES;
-            for (NSUInteger i = 3; i < sig.numberOfArguments; i++) {
-                const char *type = [sig getArgumentTypeAtIndex:i];
-                if (!type || (type[0] != '@' && type[0] != '#')) { objectsOnly = NO; break; }
-            }
-            if (!objectsOnly) continue;
+            const char *firstType = [sig getArgumentTypeAtIndex:2];
+            if (!firstType || firstType[0] != '@') continue;      // 第一个参数不是闹钟对象
 
             NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
             inv.target = mgr;
             inv.selector = sel;
             id argument = mutable;
             [inv setArgument:&argument atIndex:2];
+
             for (NSUInteger i = 3; i < sig.numberOfArguments; i++) {
-                // 第一个额外参数一定是 completion：给一个空 block 而不是 nil，
-                // 免得某个版本在内部无条件调用它。
-                if (i == 3) {
+                const char *type = [sig getArgumentTypeAtIndex:i];
+                if (type && type[0] == '@' && type[1] == '?') {
                     id completion = ^(id unused) {};
                     [inv setArgument:&completion atIndex:i];
-                } else {
+                } else if (type && (type[0] == '@' || type[0] == '#')) {
                     id nilArgument = nil;
                     [inv setArgument:&nilArgument atIndex:i];
+                } else {
+                    // 枚举 / 整数：8 字节 0，任何宽度读出来都是 0。
+                    unsigned long long zero = 0;
+                    [inv setArgument:&zero atIndex:i];
                 }
             }
             [inv invoke];
@@ -1594,10 +1649,22 @@ void TBWorkdayRecordStatus(NSString *todayKey, BOOL todayWorkday,
         // 不比较就会变成一天 48 次无意义的写入。
         NSDictionary *old = [NSDictionary dictionaryWithContentsOfFile:path];
         if ([old isKindOfClass:[NSDictionary class]] && old.count) {
-            BOOL same = YES;
-            for (NSString *key in info) {
-                if ([key isEqualToString:@"time"]) continue;
-                if (![old[key] isEqual:info[key]]) { same = NO; break; }
+            // 两边都要比：
+            //   · 只看新字典的键，旧版本留下的键（例如早期的 isWorkday）
+            //     会永远判成「没变化」，于是那个旧键一直留在文件里；
+            //   · 先比 count 是因为下面两个循环只查包含关系，不查多余项。
+            BOOL same = (old.count == info.count);
+            if (same) {
+                for (NSString *key in info) {
+                    if ([key isEqualToString:@"time"]) continue;
+                    if (![old[key] isEqual:info[key]]) { same = NO; break; }
+                }
+            }
+            if (same) {
+                for (NSString *key in old) {
+                    if ([key isEqualToString:@"time"]) continue;
+                    if (!info[key]) { same = NO; break; }
+                }
             }
             if (same) return;
         }
@@ -1630,21 +1697,39 @@ void TBWorkdayApplyNow(BOOL force) {
             return;
         }
 
-        NSArray *alarms = TBAlarmArray(mgr);
-        if (!alarms || alarms.count == 0) {
+        // available 区分两种「列表是空的」：
+        //   · 接口根本拿不到（MobileTimer 还没加载 / 方法名不对）→ 说明清楚，功能不生效；
+        //   · 接口正常但里面没有闹钟 → 用户时钟本来就是空的，或者缓存还在路上。
+        BOOL available = NO;
+        NSArray *alarms = TBAlarmArray(mgr, &available);
+        if (!available) {
+            TBWorkdayRecordStatus(todayKey, todayWorkday, nil, NO, NO, 0, 0,
+                                  @"读不到闹钟列表（时钟接口没有可用方法，闹钟不会被改动）");
+            TBLogThrottled(@"workday", @"no-list", 3600.0,
+                           @"工作日闹钟：拿不到取全量闹钟的接口");
+            return;
+        }
+
+        if (alarms.count == 0) {
             // 第一次读经常还是空缓存（与 mobiletimerd 的连接是异步建好的）。
-            // 让 manager 主动拉一次，1.5 秒后重跑；60 秒内不重复拉。
+            // 让 manager 主动拉一次，1.5 秒后重跑。最多补两次 ——
+            // 用户时钟里真的没有闹钟时，不能每分钟都来拉一次。
+            static int kickTimes = 0;
             static CFAbsoluteTime lastKick = 0;
             CFAbsoluteTime nowTime = CFAbsoluteTimeGetCurrent();
-            if ((nowTime - lastKick) > 60.0 && TBAlarmKickLoad(mgr)) {
+            if (kickTimes < 2 && (nowTime - lastKick) > 30.0 && TBAlarmKickLoad(mgr)) {
                 lastKick = nowTime;
+                kickTimes++;
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
                                dispatch_get_main_queue(), ^{
                     @try { TBWorkdayApplyNow(YES); } @catch (__unused NSException *e) {}
                 });
+                TBWorkdayRecordStatus(todayKey, todayWorkday, nil, NO, NO, 0, 0,
+                                      @"还没读到闹钟列表（正在重试）");
+                return;
             }
             TBWorkdayRecordStatus(todayKey, todayWorkday, nil, NO, NO, 0, 0,
-                                  @"还没读到闹钟列表（会自动重试）");
+                                  @"时钟里还没有名称带「工作日」的闹钟");
             return;
         }
 
@@ -1750,6 +1835,9 @@ void TBWorkdayStart(void) {
             ^(CFRunLoopTimerRef t) {
                 @try { TBWorkdayApplyNow(NO); } @catch (__unused NSException *e) {}
             });
-        if (timer) CFRunLoopAddTimer(CFRunLoopGetCurrent(), timer, kCFRunLoopDefaultMode);
+        // ★ 必须挂到主 run loop：dylib 的构造器在哪个线程被 dlopen 进来是不确定的，
+        //   用 CFRunLoopGetCurrent() 一旦不是主线程，这个定时器就永远不会触发
+        //   （而 dispatch_after 那条路仍然正常，所以症状会是「只有开机那次生效」）。
+        if (timer) CFRunLoopAddTimer(CFRunLoopGetMain(), timer, kCFRunLoopDefaultMode);
     } @catch (__unused NSException *e) {}
 }

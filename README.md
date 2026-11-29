@@ -4,13 +4,39 @@ iPhone 13 Pro · iOS 16.6.1 · Dopamine 3.0.13（rootless）适配的整合插�
 一个插件、一个设置入口，每个功能一个独立开关。
 
 - 包名：`com.zengyong.ios16toolbox`
-- 版本：1.5.0
+- 版本：1.5.1
 - 架构：`iphoneos-arm64`（arm64 + arm64e 双切片，rootless 路径 `/var/jb`）
 - 依赖：无第三方运行时依赖（不链接 CydiaSubstrate / libhooker，只用系统库）
 - 下载：<https://github.com/iPhone3Gssss/iOS16Toolbox> → `packages/` 目录，或见文末「版本与下载」
 
 > 本文档重点记两件事：**每个功能怎么实现的**、**每一版为什么改**。
 > Safari 禁用网址自动补全的实现原理单独写在下面「一·五」一节。
+
+---
+
+## 1.5.1：复核 1.5.0 后修掉 6 处「工作日闹钟会静默失效」的问题
+
+1.5.0 是照着头文件推的，没有真机验证。发出去之后又把整份代码过了一遍，
+发现六处会让这个功能**看起来在跑、实际永远不动闹钟**（或反过来把闹钟关到底）
+的问题。这一版只改这六处，其它功能一行没动。
+
+| # | 问题 | 后果 | 修法 |
+|---|---|---|---|
+| 1 | 枚举闹钟的兜底用了 `nextAlarmsForDateSync:` | 它只返回**启用中**的闹钟。插件把一个闹钟关掉后，它就从列表里消失 —— 放假结束后再也开不回来，而且没有任何报错 | 只认 `-alarms` 一族（返回全部闹钟，含已关闭的）；一个都拿不到就让功能不生效，绝不猜 |
+| 2 | `MTAlarmManager` 只尝试一次，失败结果被永久记住 | 桌面启动 25 秒时 MobileTimer 可能还没加载进来，那一次失败 = 整个桌面生命周期不再尝试 | 失败不缓存，120 秒内最多重试一次 |
+| 3 | `hour` / `minute` 读不到就直接返回 -1 | 于是永远按「今天」判定，放假前一晚把闹钟打开 → 假期当天照样响 | 增加 `nextFireDate` 兜底：它的时刻就是闹钟时刻，算「今天过没过」完全等价 |
+| 4 | `updateAlarm:` 的变体只接受「剩余参数全是对象」的签名 | `...withCompletion:source:` 这种（source 是枚举）会被整条跳过，一个闹钟都改不了 | 按方法签名逐字段填：block 填空 block、其它对象填 nil、枚举填 0 |
+| 5 | 半小时定时器挂在 `CFRunLoopGetCurrent()` | dylib 构造器不一定在主线程跑，挂在别的 run loop 上就永远不触发（症状是「只有开机那一次生效」） | 固定挂 `CFRunLoopGetMain()` |
+| 6 | 状态文件「有没有变化」只比新字典里的键 | 旧版本留下的键永远判成「没变化」，那个键再也清不掉 | 双向比较 + 先比键数量 |
+
+另外两处与功能无关的修正：
+
+- tbnetd 取节假日数据的镜像顺序改成 **jsDelivr 优先**，`raw.githubusercontent.com`
+  放最后 —— 后者在国内经常被污染，每次都要等满 15 秒超时。
+- 设置页文案补上一句必须做对的设置：**闹钟的「重复」要选「每天」**。
+  只勾周一到周五的话，调休上班那天它本来就不会响，插件也变不出来。
+
+（1.5.0 的内容见下一节。）
 
 ---
 
@@ -38,6 +64,14 @@ iOS 26/27 的「工作日（含调休）」闹钟在 iOS 16 上不存在。这�
 每次点设置页「立即检查一次」都会立刻重算）。
 
 判定规则：有当天数据就按数据（放假=关、调休上班=开）；没有数据按周一到周五。
+
+**用之前必须做对的一件事：** 闹钟的「重复」要选**每天**。只勾周一到周五的话，
+调休上班那天它照样不会响 —— 插件能把闹钟打开，但没法让一个「只在工作日重复」
+的闹钟在周六响。名称里要带「工作日」三个字（如「工作日 7:00」），插件按这个匹配。
+
+**实现上刻意避开的一个坑：** 枚举闹钟只认 `-alarms`（返回全部闹钟，含已关闭的）。
+不能用 `nextAlarmsForDateSync:` 这类「下次会响的闹钟」接口 —— 它们只返回启用中的
+闹钟，我们把它关掉之后它就消失，于是永远开不回来（放完假闹钟不响，还是静默的）。
 
 ### 删除：Safari 探针与「重启 Safari」
 
@@ -1250,14 +1284,14 @@ MobileSafari（沙盒内，任何 App 都能调 notify_get_state）
 
 | 位置 | 正常值 | 说明 |
 |---|---|---|
-| Safari 探针 | `✔ 有回应 · 接管 N 项` | 插件确实进了 Safari 进程（不依赖写盘，最可靠） |
+| Safari 注入 | `有过记录 · 接管 N 项` | 插件确实进了 Safari 进程（走通知通道，不依赖写盘） |
 | Safari 读到的开关 | `开 · 通道 4` | 4 = 跨沙盒通知通道正常；0 = 三条路全断，做什么都不会生效 |
 | 分层接管（累计） | ① / ② / ③ / ③-b 有非零 | 哪一层撞上了；全 0 说明一个补全类都没匹配到 |
 | 已拦截网址补全 | 打字后变大 | **硬指标**：只有 hook 真被系统调用、且开关判定为「开」才会累加 |
 
 `Safari 日志不存在` **不等于**没注入 —— Safari 是沙盒进程，只能写自己容器的
 `tmp`，再由 `tbnetd` 转发；转发服务看不到容器时这里就永远是空的。
-判断有没有注入只看「Safari 探针」那一节。
+判断有没有注入只看「Safari 注入」那一节。
 
 ### 8. 历史坑对照表（为什么以前「装了也像没装」）
 
@@ -1273,7 +1307,7 @@ MobileSafari（沙盒内，任何 App 都能调 notify_get_state）
 
 ## 二、安装
 
-1. 用 Sileo / Zebra 打开 `com.zengyong.ios16toolbox_1.4.1_iphoneos-arm64.deb` → 安装；
+1. 用 Sileo / Zebra 打开 `com.zengyong.ios16toolbox_1.5.1_iphoneos-arm64.deb` → 安装；
    或者 Filza 里点开 deb → 用 Sileo 打开。
 2. 安装完成后**注销一次桌面**（Sileo 会提示「重启 SpringBoard」，或打开 Dopamine 点「注销」）。
 3. 打开 `设置` → 最下方出现 **「iOS16 工具箱」**，逐项打开开关。
@@ -1501,11 +1535,12 @@ drwxr-xr-x  /var/jb/Library/PreferenceLoader/Preferences
 所有安装包都在 [`packages/`](packages/) 目录里，点文件名即可下载（也可以在 Sileo 里
 添加本地源 / 直接「用 Sileo 打开」下载下来的 deb）。
 
-**推荐装最新版 1.4.1** —— 移除浮动 Dock 与最近使用图标，并清掉随之而来的全部运行时探针。
+**推荐装最新版 1.5.1** —— 新增工作日（含调休）闹钟，并修掉 1.5.0 里 6 处会让它静默失效的问题。
 
 | 版本 | 大小 | 说明 |
 |---|---|---|
-| **[1.4.1](packages/com.zengyong.ios16toolbox_1.4.1_iphoneos-arm64.deb)** | 169040 B | **推荐**。同 1.4.0，并把 Root.plist 里残留的浮动 Dock 开关删掉 |
+| **[1.5.1](packages/com.zengyong.ios16toolbox_1.5.1_iphoneos-arm64.deb)** | 185750 B | **推荐**。工作日闹钟的 6 处实现缺陷修正（枚举接口、重试、时序兜底、写回参数、定时器 run loop、状态比较） |
+| [1.5.0](packages/com.zengyong.ios16toolbox_1.5.0_iphoneos-arm64.deb) | 184102 B | 新增工作日（含调休）闹钟；删除 Safari 探针与「重启 Safari」；文案精简（工作日闹钟有缺陷，仅存档） |
 | [1.4.0](packages/com.zengyong.ios16toolbox_1.4.0_iphoneos-arm64.deb) | 169134 B | 移除浮动 Dock 与最近使用；Root.plist 仍有残留开关（仅存档） |
 | [1.3.0](packages/com.zengyong.ios16toolbox_1.3.0_iphoneos-arm64.deb) | 190796 B | 浮动 Dock 按 FloatingDockXVI 重写（**仍错位**，仅存档） |
 | [1.2.15](packages/com.zengyong.ios16toolbox_1.2.15_iphoneos-arm64.deb) | 193336 B | 样式应用延后一拍（**仍错位**，仅存档） |
@@ -1531,8 +1566,8 @@ drwxr-xr-x  /var/jb/Library/PreferenceLoader/Preferences
 ### 校验下载到的包
 
 ```bash
-shasum -a 256 com.zengyong.ios16toolbox_1.4.1_iphoneos-arm64.deb
-# 022ca68f9feb22a3f8df3ea9b3a95c8c2115c7bace0a38e3d3fbc33051844c2c
+shasum -a 256 com.zengyong.ios16toolbox_1.5.1_iphoneos-arm64.deb
+# 2915c399dcd29e4e15ac82f03fabf1db7a70f37898fd4f255256904bc1e4bbb6
 ```
 
 在 iPhone 上可以用 Filza 长按文件 → 属性查看大小，或直接用 Sileo 安装

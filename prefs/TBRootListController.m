@@ -726,8 +726,9 @@ static void TBAppend(NSMutableArray *array, id object) {
 
 - (NSString *)tb_workdaySummary {
     NSMutableString *out = [NSMutableString stringWithString:
-        @"在「时钟」里建一个闹钟，名称带上「工作日」（如「工作日 7:00」），"
-        @"回来打开开关即可。放假和周末自动关，调休上班日自动开。"];
+        @"在「时钟」里建一个闹钟：名称带上「工作日」（如「工作日 7:00」），"
+        @"重复要选「每天」—— 只勾周一到周五的话，调休上班的那天它不会响。"
+        @"回来打开开关即可：放假和周末自动关，调休上班日自动开。"];
 
     // 桌面写下的判定结果
     @try {
@@ -763,7 +764,9 @@ static void TBAppend(NSMutableArray *array, id object) {
         id days = [table isKindOfClass:[NSDictionary class]] ? table[@"days"] : nil;
         if ([days isKindOfClass:[NSDictionary class]] && [days count]) {
             id year = table[@"year"];
-            [out appendFormat:@"\n节假日数据：%@ 年 · %lu 天", year, (unsigned long)[days count]];
+            NSString *yearText = [year isKindOfClass:[NSNumber class]]
+                                 ? [NSString stringWithFormat:@"%@ 年", year] : @"当年";
+            [out appendFormat:@"\n节假日数据：%@ · %lu 天", yearText, (unsigned long)[days count]];
         } else {
             [out appendString:@"\n节假日数据：还没有（后台服务联网后自动获取）"];
         }

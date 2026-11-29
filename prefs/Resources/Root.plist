@@ -14,7 +14,7 @@
 			<key>id</key>
 			<string>versionFooter</string>
 			<key>footerText</key>
-			<string>版本 1.5.0 · iOS 16.0 – 16.6.1（Dopamine rootless）
+			<string>版本 1.5.1 · iOS 16.0 – 16.6.1（Dopamine rootless）
 改动立即保存；标「需注销」的项目需重启一次桌面。</string>
 		</dict>
 
@@ -151,8 +151,8 @@
 			<key>label</key>
 			<string>工作日闹钟（含调休）</string>
 			<key>footerText</key>
-			<string>在「时钟」里建一个闹钟，名称带上「工作日」（如「工作日 7:00」），回来打开开关即可。
-放假和周末自动关，调休上班日自动开。</string>
+			<string>在「时钟」里建一个闹钟：名称带上「工作日」（如「工作日 7:00」），重复要选「每天」——只勾周一到周五的话，调休上班的那天它不会响。
+回来打开开关即可：放假和周末自动关，调休上班日自动开。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
