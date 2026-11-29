@@ -1113,14 +1113,17 @@ static void TBDockApplyMaxSuggestionsIvar(id model) {
 // 只在「第一次 Dock 出现」和「用户改设置」两个时机写，不在过渡动画里反复写。
 static long long TBReadIntegerIvar(id obj, const char *name);   // 定义在下面
 
-static void TBDockSyncRecentsFlag(id model) {
-    if (!model) return;
+// 1.2.14：改成返回「是否真的写了」。调用方用它判断要不要重建列表 ——
+// 没变就一个字节都不写、也不重建，把 0.0/0.5/2.0 秒那三次复核的成本降到 0。
+static BOOL TBDockSyncRecentsFlag(id model) {
+    if (!model) return NO;
     long long cur = TBReadIntegerIvar(model, "_recentsEnabled");
-    if (cur < 0) return;                                  // 没有这个 ivar，跳过
+    if (cur < 0) return NO;                               // 没有这个 ivar，跳过
     unsigned long long want = (TBRecentCountProvider() > 0) ? 1 : 0;
-    if ((unsigned long long)cur == want) return;          // 已经一致，一个字节都不写
+    if ((unsigned long long)cur == want) return NO;       // 已经一致，一个字节都不写
     TBWriteIntegerIvar(model, "_recentsEnabled", want);
     TBLog(@"dock", @"  最近使用开关 ivar 已对齐：%lld → %llu", cur, want);
+    return YES;
 }
 
 // 读当前 ivar 值（既用于日志，也用于「值没变就不写」的判断）。
@@ -1289,7 +1292,12 @@ static id tb_suggVCInit(id self, SEL _cmd, unsigned long long recents,
 // 只写「存在且类型是整数」的 ivar；每处改动都记一行日志（带前后值）。
 static int TBDockFixVCSlots(id self, NSString *tag) {
     if (!self) return 0;
-    NSInteger want = TBRecentCountNow();
+    // 1.2.14：用 pinned 值而不是「实时读」。
+    //   模型的所有 getter 返回的都是 pinned，槽位必须和它同一个来源；
+    //   否则一次读偏好失败就会写出「模型 3、槽位 1」这种分叉。
+    NSInteger want = TBRecentCountProvider();
+    if (want < 0) want = 0;
+    if (want > 3) want = 3;
     static const char *names[] = { "_numberOfRecents", "_maxRecents", "_recentCount" };
     int fixed = 0;
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
@@ -1303,17 +1311,31 @@ static int TBDockFixVCSlots(id self, NSString *tag) {
     return fixed;
 }
 
-// ---- 1.2.11：recents 视图加载前后各纠正一次槽位 ----
+// ---- 1.2.11：recents 视图加载前后的观测点 ----
 //
-// 1.2.8 的 VC init hook 在 16.6.1 上没有被调用过（日志里一行「建议视图创建」
-// 都没有），那条路走不通。改挂 -viewDidLoad：
-//   · 每个 VC 只调用一次，**不在排版热路径上** —— 1.2.9 用的
-//     viewWillLayoutSubviews 是每次布局都写 ivar，那才是真正的雷；
-//   · 原实现前后各纠正一次：前面那次影响「读槽位数去建视图」的代码，
-//     后面那次兜住「原实现自己把它重置回系统值」的情况。
+// ★ 1.2.14：**只保留「原实现之前」那一次，删掉「原实现之后」那一次。**
 //
-// 白名单只放三个最可能的名字。一个都没有就不写 —— 同一次调用里的
-// ivar 清单会告诉我们它到底叫什么，下一轮照着改就行，不用再猜。
+//   两次的作用完全不同，1.2.13 把它们一视同仁才是问题：
+//     · 之前那次：此时 VC 的子视图还没建，原实现会按我们写的槽位数去建
+//       图标列表 —— 和 init 注入是一个意思，只是多一层兜底（万一
+//       initWithNumberOfRecents: 的签名在某个小版本上对不上，init hook
+//       装不上，这一次就是唯一的保险）。
+//     · 之后那次：子视图已经按系统值建好了，再改 ivar 就是「视图树按 A、
+//       ivar 说 B」。下一次重算布局先按 A 铺、再按 B 收 —— 用户看到的
+//       「错位一下才正确」。1.2.11 日志里那行 `_numberOfRecents 3 → 1`
+//       就是这一次干的。已删除。
+//
+//   对照实现 FloatingDockXVI 连这一步都没有（它只在 init 改入参）；我们保留
+//   「之前那次」纯粹是给 init hook 兜底，写在最前面，不产生任何中间状态。
+//
+//   另外三个注释里提到的真机证据：
+//     · `20:32:23.799` 关闭最近使用后，SBDockSuggestionsIconListView 宽度已经
+//       是 0，里面却还挂着 3 个 SBIconView，坐标 (-2,-2)/(44,-2)/(90,-2)
+//       —— 没被清掉的孤儿图标视图，正是「错位一下」的载体；
+//     · 紧邻的前一毫秒 `20:32:22.665 视图槽位：_numberOfRecents 3 → 0`：
+//       列表里还有 3 个图标视图、槽位被写成 0、同一轮又去重建列表，
+//       这就是那次注销进安全模式的特征。现在这两件事已经分到两轮 runloop
+//       （见 TBDockApplyNow）。
 static void (*tb_orig_suggVCViewDidLoad)(id, SEL);
 static void tb_suggVCViewDidLoad(id self, SEL _cmd) {
     BOOL on = TBFloatingDockGateOn();
@@ -1322,17 +1344,14 @@ static void tb_suggVCViewDidLoad(id self, SEL _cmd) {
         @try {
             gTBDockVC = self;
             TBDockDumpIvarsOnce(self, @"建议视图控制器");
+            // 原实现之前：子视图还没建，改了之后原实现就按新值建。
             TBDockFixVCSlots(self, @"加载视图前");
         } @catch (__unused NSException *e) {}
     }
 
     if (tb_orig_suggVCViewDidLoad) tb_orig_suggVCViewDidLoad(self, _cmd);
 
-    if (on) {
-        @try {
-            TBDockFixVCSlots(self, @"加载视图后");
-        } @catch (__unused NSException *e) {}
-    }
+    // 原实现之后：一个字都不写（原因见上）。
 }
 
 // ---- 1.2.13：只读几何自检 ----
@@ -1594,8 +1613,12 @@ static void tb_dockDidBecomeVisible(id self, SEL _cmd) {
 
     if (!on) return;
     TBDockDumpIvarsOnce(self, @"建议模型");
-    TBLog(@"dock", @"Dock 出现：容量 %ld（maxSuggestions 现存 %lld）",
-          (long)TBRecentCountProvider(), TBReadMaxSuggestionsIvar(self));
+    // 1.2.14：这一行补上「视图槽位」。之前只有模型侧的数字，看不到
+    // 「模型说 3、视图还按 1 个槽位排」这种分叉 —— 而那正是错位最可能的形态。
+    // 纯内存读，不发消息、不触发布局。
+    TBLog(@"dock", @"Dock 出现：容量 %ld（模型 maxSuggestions %lld · 视图槽位 %lld）",
+          (long)TBRecentCountProvider(), TBReadMaxSuggestionsIvar(self),
+          TBReadIntegerIvar(gTBDockVC, "_numberOfRecents"));
     TBLogDockCounts(self, @"Dock 出现");
     TBDockGeoDump(@"Dock 出现");
 }
@@ -1614,10 +1637,31 @@ static void TBDockReloadModel(id model) {
 // 不这么做的话，改完设置回桌面时 Dock 早就在屏上了，
 // dockViewDidBecomeVisible 不会再触发 → 数量永远是上一次的值。
 //
-// 1.2.8：这是唯一还会「运行时改 ivar」的路径，而且只在用户主动改设置时走。
-// 正常旋转 / 回桌面一行不写 —— 容量在 init 时已经定死。
-// 模型和视图控制器的容量必须一起改：只改模型，排版仍按旧槽位数，又会不一致。
+// ★ 1.2.14：写入顺序整段重排，这是那次安全模式的直接修复。
+//
+//   1.2.13 的顺序是：
+//       模型 _maxSuggestions = 0
+//       模型 _recentsEnabled  = 0
+//       视图 _numberOfRecents = 0      ← 列表里还有 3 个图标视图
+//       _reloadRecentsAndSuggestions    ← 同一轮 runloop
+//   日志 `20:32:22.665 视图槽位：3 → 0` 后面紧跟着 3 个孤儿 SBIconView
+//   停在 (-2,-2)/(44,-2)/(90,-2)，以及那一次注销进安全模式 —— 都是因为
+//   「容量先说 0、视图里还挂着 3 个」这个中间状态被重建流程撞上了。
+//
+//   现在的顺序：
+//       ① 只改模型的两个 ivar（纯数据，不涉及视图树）
+//       ② 值真的变了才 _reloadRecentsAndSuggestions（由系统自己增删图标视图，
+//          它会走正常的 data source 路径，不会留下孤儿）
+//       ③ 视图槽位推迟到下一轮 runloop 再写 —— 那时图标视图已经按新容量
+//          收敛完，写一个数字只是让 ivar 和视图树对齐，不产生中间状态
+//
+//   另外加了防重入：开关通知可能连发、0.5s / 2.0s 两次复核也会叠上来，
+//   同一时刻只允许一条应用流程在跑。
+static BOOL gTBDockApplying = NO;
+
 static void TBDockApplyNow(NSString *reason) {
+    if (gTBDockApplying) return;
+    gTBDockApplying = YES;
     @try {
         // ★ 1.2.6：用户刚改了设置，先把 0.6 秒快照作废，否则会拿旧值套一遍。
         TBDockSnapshotInvalidate();
@@ -1631,19 +1675,48 @@ static void TBDockApplyNow(NSString *reason) {
             TBLog(@"dock", @"%@：目标 %ld 个，但还没拿到建议模型（等 Dock 出现时套用）", reason, (long)want);
             return;
         }
+
+        // ① 模型：只动数据。maxSuggestions 决定「给几个」，recentsEnabled
+        //    决定「这块要不要存在」，两个都要和用户选项一致。
         long long before = TBReadMaxSuggestionsIvar(model);
+        BOOL changed = NO;
         if (model) {
+            changed = (before != (long long)want);
             TBDockApplyMaxSuggestionsIvar(model);
-            TBDockSyncRecentsFlag(model);       // 1.2.12：开关与容量一起对齐
+            if (TBDockSyncRecentsFlag(model)) changed = YES;
         }
-        if (vc) TBDockFixVCSlots(vc, reason);
         TBLog(@"dock", @"%@：目标 %ld 个（读到 %ld · 通道 %d），maxSuggestions %lld → %lld",
               reason, (long)want, (long)TBInteger(kRecentCount, -1), TBPreferencesChannel(),
               before, TBReadMaxSuggestionsIvar(model));
 
-        TBDockReloadModel(model);
+        // ② 只有真变了才重建：三次复核里另外两次什么都不做。
+        if (changed) {
+            TBDockReloadModel(model);
+        } else if (model) {
+            TBLog(@"dock", @"%@：模型已是目标值，跳过重建", reason);
+        } else {
+            TBLog(@"dock", @"%@：只有视图、没有模型，等 Dock 出现时套用", reason);
+        }
+
+        // ③ 视图槽位：推迟一轮，等列表自己收敛完再对齐。
+        //    用 weak 持有 —— 万一 VC 在这一轮里被换掉，块里拿到 nil 就跳过，
+        //    不会去写一个已经释放的对象。
+        if (vc && changed) {
+            __weak id weakVC = vc;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                id strongVC = weakVC;
+                if (!strongVC) return;
+                @try {
+                    TBDockFixVCSlots(strongVC, @"列表重建后");
+                } @catch (__unused NSException *e) {}
+            });
+        }
+
         TBLogDockCounts(model, reason);
-    } @catch (__unused NSException *e) {}
+    } @catch (__unused NSException *e) {
+    } @finally {
+        gTBDockApplying = NO;
+    }
 }
 
 // 开关变更：立刻套一次，0.5 秒、2 秒各再套一次（都是幂等的）。

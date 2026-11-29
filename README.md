@@ -4,7 +4,7 @@ iPhone 13 Pro · iOS 16.6.1 · Dopamine 3.0.13（rootless）适配的整合插�
 一个插件、一个设置入口，每个功能一个独立开关。
 
 - 包名：`com.zengyong.ios16toolbox`
-- 版本：1.2.13
+- 版本：1.2.14
 - 架构：`iphoneos-arm64`（arm64 + arm64e 双切片，rootless 路径 `/var/jb`）
 - 依赖：无第三方运行时依赖（不链接 CydiaSubstrate / libhooker，只用系统库）
 - 下载：<https://github.com/iPhone3Gssss/iOS16Toolbox> → `packages/` 目录，或见文末「版本与下载」
@@ -13,6 +13,58 @@ iPhone 13 Pro · iOS 16.6.1 · Dopamine 3.0.13（rootless）适配的整合插�
 > Safari 禁用网址自动补全的实现原理单独写在下面「一·五」一节。
 
 ---
+
+## 0-00000000. 1.2.14：修掉「切换最近使用开关偶发进安全模式」，并缩小写 ivar 的作用面
+
+1.2.13 的诊断日志里有三条互相对得上的证据，第一次把「错位」和「安全模式」
+指到同一个地方 —— **运行中改容量**。
+
+### 证据
+
+```
+20:32:22.665  dock |   视图槽位（开关变更）：_numberOfRecents 3 → 0
+20:32:23.799  geo  |   SBDockSuggestionsIconListView (341,729 0x94)
+                       SBIconView (-2,-2 60x60)
+                       SBIconView (90,-2 60x60)
+                       SBIconView (44,-2 60x60)
+```
+
+- 列表宽度已经是 **0**（说明容量改成功、系统把它收掉了），但列表里**还挂着
+  3 个 `SBIconView`**，坐标是 `(-2,-2)` / `(44,-2)` / `(90,-2)` —— 没被清掉的
+  **孤儿图标视图**。它们被 0 宽度裁掉所以看不见，可下一次性重算布局时会被
+  重新摆一遍 —— 这就是「错位一下才正确」的载体。
+- 紧邻的前一毫秒，我们在**列表里还挂着 3 个图标视图**的时候把槽位写成了 0，
+  又在**同一轮 runloop** 里调 `_reloadRecentsAndSuggestions`。这个
+  「容量先说 0、视图里还有 3 个」的中间状态被重建流程撞上，就是那次注销进
+  安全模式的特征。
+- 用户侧对照也吻合：**关闭最近使用不会错位**（0 个时没有图标可错）、
+  **改成 3 个还是错位**（走的就是这条运行中改容量的路）。
+
+### 改了什么
+
+| # | 位置 | 改动 |
+|---|---|---|
+| 1 | `TBDockApplyNow` | 写入顺序重排：**先只改模型的 `_maxSuggestions` / `_recentsEnabled`**（纯数据）→ 值真的变了才 `_reloadRecentsAndSuggestions`（让系统按正常 data source 路径增删图标视图，不留孤儿）→ **视图槽位推迟到下一轮 runloop 再写**，那时列表已按新容量收敛完，写一个数字只是对齐 ivar，不产生中间状态 |
+| 2 | `tb_suggVCViewDidLoad` | **删掉「原实现之后」那次槽位改写**，只保留「原实现之前」那次。之前那次子视图还没建，原实现会按新值建（等价于 init 注入，是 init hook 装不上时的兜底）；之后那次是「视图树按 A、ivar 说 B」，下一次布局先按 A 铺再按 B 收 |
+| 3 | `TBDockApplyNow` | 加**防重入**（`gTBDockApplying`）：开关通知可能连发，0.5s / 2.0s 两次复核也会叠上来；同时**值没变就不重建**，三次复核里另外两次真正变成零开销 |
+| 4 | `TBDockFixVCSlots` | 目标值改用 pinned 值（和所有 getter 同源），并夹到 `0…3`，避免一次读偏好失败写出「模型 3、槽位 1」 |
+| 5 | `dock` 日志 | `Dock 出现` 那行补上**视图槽位**：`容量 3（模型 maxSuggestions 3 · 视图槽位 3）`。之前只有模型侧的数字，看不到两者分叉 —— 而那正是错位最可能的形态 |
+
+### 安全性
+
+- **hook 安装集合与 1.2.13 完全一致**（`git diff` 里没有一行 `TBInstallHook`
+  变化）。这一版没有新增任何 hook 面，只减少了写 ivar 的时机。
+- 危险 selector（`numberOfPortraitColumns` / `viewWillLayoutSubviews`）
+  在产物里双切片仍为 **0**。
+- 全流程都在 `@try/@finally` 里，防重入标志一定会被释放。
+
+### 请这样验证（两步，各 30 秒）
+
+1. 「最近使用」设 **3 个** → 横屏 App → 转竖屏 → 上滑回桌面，看是否还错位。
+   若还错位，日志里新增的 `视图槽位` 会直接告诉我们模型和视图是不是分叉了。
+2. 在设置里把「最近使用」**关掉再打开**各一次 → **不应该**再有任何注销/安全模式。
+   日志里应看到 `跳过重建`（值没变）或正常的一次重建，且 `_numberOfRecents`
+   的改动出现在重建**之后**。
 
 ## 0-0000000000. 1.2.13：不再猜了，把那一刻的几何量出来（只读，行为零变化）
 
@@ -1015,7 +1067,7 @@ MobileSafari（沙盒内，任何 App 都能调 notify_get_state）
 
 ## 二、安装
 
-1. 用 Sileo / Zebra 打开 `com.zengyong.ios16toolbox_1.2.13_iphoneos-arm64.deb` → 安装；
+1. 用 Sileo / Zebra 打开 `com.zengyong.ios16toolbox_1.2.14_iphoneos-arm64.deb` → 安装；
    或者 Filza 里点开 deb → 用 Sileo 打开。
 2. 安装完成后**注销一次桌面**（Sileo 会提示「重启 SpringBoard」，或打开 Dopamine 点「注销」）。
 3. 打开 `设置` → 最下方出现 **「iOS16 工具箱」**，逐项打开开关。
@@ -1243,11 +1295,12 @@ drwxr-xr-x  /var/jb/Library/PreferenceLoader/Preferences
 所有安装包都在 [`packages/`](packages/) 目录里，点文件名即可下载（也可以在 Sileo 里
 添加本地源 / 直接「用 Sileo 打开」下载下来的 deb）。
 
-**推荐装最新版 1.2.13** —— 只加只读几何探针（行为零变化），用于把「错位」钉到具体视图上。
+**推荐装最新版 1.2.14** —— 修掉「切换最近使用开关偶发进安全模式」，并缩小写 ivar 的作用面。
 
 | 版本 | 大小 | 说明 |
 |---|---|---|
-| **[1.2.13](packages/com.zengyong.ios16toolbox_1.2.13_iphoneos-arm64.deb)** | 191958 B | **推荐（诊断版）**。Dock 出现时记录真实几何 + 屏幕实际位置；逐条记录额外 hook 是否装上 |
+| **[1.2.14](packages/com.zengyong.ios16toolbox_1.2.14_iphoneos-arm64.deb)** | 193012 B | **推荐**。改容量不再与重建挤在同一轮 runloop；删掉「视图加载之后」那次槽位改写；应用流程加防重入；`Dock 出现` 日志补上视图槽位 |
+| [1.2.13](packages/com.zengyong.ios16toolbox_1.2.13_iphoneos-arm64.deb) | 191958 B | 只读几何自检（行为零变化，仅存档） |
 | [1.2.12](packages/com.zengyong.ios16toolbox_1.2.12_iphoneos-arm64.deb) | 185396 B | 图标间距回归系统原值；`recentsEnabled` getter+setter 一起接管（**仍错位**，仅存档） |
 | [1.2.11](packages/com.zengyong.ios16toolbox_1.2.11_iphoneos-arm64.deb) | 184798 B | `viewDidLoad` 前后纠正槽位 + 只读 ivar 自检（**仍错位**，仅存档） |
 | [1.2.10](packages/com.zengyong.ios16toolbox_1.2.10_iphoneos-arm64.deb) | 182892 B | 撤回 1.2.9 的布局链 hook（**仍错位**，仅存档） |
@@ -1268,8 +1321,8 @@ drwxr-xr-x  /var/jb/Library/PreferenceLoader/Preferences
 ### 校验下载到的包
 
 ```bash
-shasum -a 256 com.zengyong.ios16toolbox_1.2.13_iphoneos-arm64.deb
-# 9c3c9a17891bf3fd6e237e02fd3de58d546ce3bfde5b20b56ea05532fd0b6510
+shasum -a 256 com.zengyong.ios16toolbox_1.2.14_iphoneos-arm64.deb
+# 244d83f081b08c0d0ae6c3ea24ecd32f4620f9a47be3d60868ad6464d35b2bf1
 ```
 
 在 iPhone 上可以用 Filza 长按文件 → 属性查看大小，或直接用 Sileo 安装

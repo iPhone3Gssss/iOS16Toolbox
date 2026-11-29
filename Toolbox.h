@@ -21,7 +21,7 @@
 // 不带 CFBundleShortVersionString，读不到就退到 1.1.0 —— 之前诊断页显示
 // 「插件版本 1.1.0」就是这么来的。改成一个唯一的编译期常量，主程序 / 设置页
 // / 诊断页都读它，不会再对不上。
-#define TB_VERSION_STRING @"1.2.13"
+#define TB_VERSION_STRING @"1.2.14"
 
 // 设置页要主动发出的两条 Darwin 通知（与 Toolbox.m 里的私有常量同一个名字）
 #define TB_NOTIFY_PROBE           @"com.zengyong.ios16toolbox/probe"
