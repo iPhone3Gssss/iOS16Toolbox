@@ -284,15 +284,31 @@ static NSString *TBLogReadTail(NSString *path, NSUInteger limit) {
                 [out appendString:@"后台服务重启温控服务："];
                 [out appendFormat:@"%ld 次", (long)[kick integerValue]];
                 if (kickAt && [kickAt doubleValue] > 0) {
-                    [out appendFormat:@" · 最近 %@", [formatter stringFromDate:
-                            [NSDate dateWithTimeIntervalSince1970:[kickAt doubleValue]]]];
+                    // 1.7.0 写进来的是 CFAbsoluteTime（2001 纪元），换算成 Unix 会变成
+                    // 1995 年。1.7.1 已改成写 Unix 时间；升级后旧状态文件里可能还残留
+                    // 一个十几亿以下的怪值，直接当「时间未知」处理，不要把 1995 贴出来。
+                    double stamp = [kickAt doubleValue];
+                    if (stamp < 1500000000.0) {
+                        [out appendString:@" · 最近一次时间未知"];
+                    } else {
+                        [out appendFormat:@" · 最近 %@", [formatter stringFromDate:
+                                [NSDate dateWithTimeIntervalSince1970:stamp]]];
+                    }
                 }
                 [out appendString:@"\n"];
             }
 
             if (count > 0) {
+                // ★ 1.7.1：原来这里写「温度读数与温控服务本身都还在」——不准确。
+                //   真实情况是：服务进程确实还在跑，但温度事件被挡在服务内部
+                //   （handleTemperatureEvent 变空）、设备被置成 nominal，
+                //   所以系统拿到的温度状态会一直是「正常」。必须如实写，
+                //   否则用户会以为还能靠别处看到真实温度。
                 [out appendString:@"→ 已经接管：发热时不会压屏幕亮度，也不会触发 CPU 过热降频。\n"
-                                @"  温度读数与温控服务本身都还在（只是不再按温度去调亮度/频率）。\n"];
+                                @"  温控服务进程本身仍在运行（不会缺服务），但它内部不再按真实温度\n"
+                                @"  做决策，系统拿到的温度状态会一直是「正常」——也就是说这个功能\n"
+                                @"  开着时，系统不会再因为热而降频、也不会提前提醒你过热。\n"
+                                @"  极端高温下只剩芯片自己的硬件级保护，所以别长时间满负荷捂着用。\n"];
             } else if (hasRecord) {
                 [out appendString:@"→ 温控服务报告 0 项：这个系统版本上类名/方法名对不上，"
                                 @"功能没生效（但也不会影响任何现有功能）。\n"];
@@ -315,9 +331,32 @@ static NSString *TBLogReadTail(NSString *path, NSUInteger limit) {
         if (![status isKindOfClass:[NSDictionary class]]) status = nil;
         NSDictionary *alive = status[@"SafariAlive"];
         if ([alive isKindOfClass:[NSDictionary class]]) {
-            NSDate *when = [NSDate dateWithTimeIntervalSince1970:[alive[@"time"] doubleValue]];
+            // ★ 1.7.1：原来这里读的是 time（**第一次**有回应的时间），
+            //   于是「昨天 19:56 首次回应、今天 20:46 刚报过 34 项」会显示成
+            //   「有过记录：昨天 19:56 · 接管 34 项」，看着像一天没更新。
+            //   真正该看的是 updated（最后一次上报），没有它才退回 time。
+            NSNumber *lastRaw = [alive[@"updated"] isKindOfClass:[NSNumber class]] ? alive[@"updated"] : nil;
+            NSNumber *firstRaw = [alive[@"time"] isKindOfClass:[NSNumber class]] ? alive[@"time"] : nil;
+            NSNumber *shown = lastRaw ?: firstRaw;
             NSInteger hooks = [alive[@"hooks"] integerValue];
-            [out appendFormat:@"有过记录：%@ · 接管 %ld 项\n", [formatter stringFromDate:when], (long)hooks];
+            if (shown) {
+                NSDate *when = [NSDate dateWithTimeIntervalSince1970:[shown doubleValue]];
+                [out appendFormat:@"最后一次上报：%@ · 接管 %ld 项\n",
+                 [formatter stringFromDate:when], (long)hooks];
+                // 首次时间只在它和最后更新不是同一分钟时补一句，避免噪音。
+                if (firstRaw && lastRaw &&
+                    [lastRaw doubleValue] - [firstRaw doubleValue] > 60) {
+                    NSDate *first = [NSDate dateWithTimeIntervalSince1970:[firstRaw doubleValue]];
+                    [out appendFormat:@"  首次有回应：%@（Safari 每次重新打开都会再报一次，数字会变大）\n",
+                     [formatter stringFromDate:first]];
+                }
+                if ([[NSDate date] timeIntervalSinceDate:when] > 1800) {
+                    [out appendString:@"→ 超过 30 分钟没上报了。这不等于没注入：Safari 只在启动时报一次，\n"
+                                    @"  一直没用过 Safari 就一直是旧时间。打开一次 Safari 再刷新。\n"];
+                }
+            } else {
+                [out appendFormat:@"有过记录（没有时间戳）· 接管 %ld 项\n", (long)hooks];
+            }
             if (hooks == 0) {
                 [out appendString:@"→ 插件在 Safari 里活着，但一个补全类都没匹配上（类名不对）。\n"];
             }
@@ -339,9 +378,13 @@ static NSString *TBLogReadTail(NSString *path, NSUInteger limit) {
                 [out appendFormat:@"Safari 读到的开关：%@ · 通道 %d（%@）· 读到于 %@\n",
                  on ? @"开" : @"关", channel, TBLogChannelText(channel),
                  [formatter stringFromDate:at]];
-                if ([[NSDate date] timeIntervalSinceDate:at] > 300) {
-                    [out appendString:@"→ 这条记录已经超过 5 分钟没更新了，可能不是本次运行的结果：\n"
-                                    @"  切回 Safari 用一下，再刷新这一页。\n"];
+                // ★ 1.7.1：原来 5 分钟就报「可能不是本次运行的结果」，太敏感 ——
+                //   Safari 只在启动、或开关变化时才报一次；只要 Safari 没重新启动过，
+                //   这条时间就会一直停在上次，而功能其实完全正常（通道 4 + 开关开）。
+                //   改成 30 分钟，并把话说明白：这是 Safari 的上报时间，不是心跳。
+                if ([[NSDate date] timeIntervalSinceDate:at] > 1800) {
+                    [out appendString:@"→ 这是 Safari 上次上报开关的时间，不是心跳：Safari 没重新启动过\n"
+                                    @"  就会一直停在这里。通道是 4、开关是「开」就说明正常，不用管。\n"];
                 }
             } else {
                 [out appendFormat:@"Safari 读到的开关：%@ · 通道 %d（%@）· 无时间戳（旧版本记录）\n",

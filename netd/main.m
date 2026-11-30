@@ -574,7 +574,12 @@ static NSArray<NSString *> *TBReadBlockedList(void) {
 #define TB_KEY_THERMAL @"AntiThermalDim"
 
 static int    gThermalOn   = -1;    // -1 = 还不知道；0/1 = 上一次处理过的开关值
-static double gThermalAt   = 0;     // 上一次重启温控服务的时间
+static double gThermalAt   = 0;     // 上一次重启的时间（CFAbsoluteTime，只用于 10 秒防抖比较）
+// ★ 1.7.1：上面那个是 CFAbsoluteTime（2001-01-01 起算），不能直接写进状态文件 ——
+//   诊断页按 Unix 时间解释它，1.7.0 里就显示成了「1995-11-30 21:08:20」。
+//   防抖比较必须继续用它（单调、不受用户改系统时间影响），
+//   所以另存一个 Unix 时间专门给状态文件用。
+static double gThermalAtUnix = 0;   // 上一次重启的时间（Unix 秒，写进状态文件）
 static int    gThermalKick = 0;     // 重启过多少次（诊断用）
 
 static BOOL TBReadThermalPref(void) {
@@ -633,6 +638,7 @@ static BOOL TBRestartThermalDaemon(void) {
     if (pid <= 0) return NO;
     if (kill(pid, SIGTERM) != 0) return NO;
     gThermalAt = CFAbsoluteTimeGetCurrent();
+    gThermalAtUnix = [[NSDate date] timeIntervalSince1970];
     gThermalKick++;
     return YES;
 }
@@ -665,9 +671,11 @@ static void TBWriteStatus(NSInteger blocked, BOOL ok, NSString *note) {
             @"note":     note.length ? note : @"",
             // 1.7.0：温控开关当前值 + 重启过温控服务几次 + 上次重启时间。
             // 诊断页靠它判断「开关变了但服务没被重启」这种情况。
+            // 1.7.1：thermalAt 必须写 Unix 时间（用 gThermalAtUnix），
+            //        写 gThermalAt 会在诊断页显示成 1995 年。
             @"thermal":     @(gThermalOn == 1 ? 1 : 0),
             @"thermalKick": @(gThermalKick),
-            @"thermalAt":   @(gThermalAt)
+            @"thermalAt":   @(gThermalAtUnix)
         };
         [status writeToFile:TB_STATUS_PATH atomically:YES];
         // 这条文件是给「设置」进程读的，权限必须是 mobile 可读。
