@@ -1853,6 +1853,17 @@ static NSDictionary *TBWorkdayAlarmMap(NSArray *alarms) {
 // 状态文件（设置页读它显示「今天/明天」和「识别到几个」）
 // ---------------------------------------------------------------------------
 
+// 诊断用：这一轮读到几个闹钟、其中几个带标记位、最后写进去的掩码是什么。
+// 只写进状态文件，稳态不重复落盘，不产生日志噪音。
+static NSInteger gTBWorkdayAlarmCount = 0;
+static NSInteger gTBWorkdayFlagCount = 0;
+static NSInteger gTBWorkdayAdopted = 0;
+static uint64_t  gTBWorkdayWrittenMask = 0;
+
+// 上一轮看到的各闹钟掩码（认领时当基线）。每轮开头先把上一轮的取出来，
+// 再把这一轮观察到的存盘 —— 顺序反了就等于「跟本轮自己比」，永远看不出变化。
+static NSDictionary *gTBWorkdaySnapPrev = nil;
+
 void TBWorkdayRecordStatus(NSString *todayKey, BOOL todayWorkday,
                            NSString *targetKey, BOOL targetWorkday,
                            BOOL alarmOn, NSInteger matched,
@@ -1867,6 +1878,12 @@ void TBWorkdayRecordStatus(NSString *todayKey, BOOL todayWorkday,
         info[@"matched"] = @(matched);
         info[@"changed"] = @(changed);
         info[@"prefSource"] = @(gTBWorkdayPrefSource);
+        // 这一轮到底看到了什么：闹钟总数 / 带标记位的个数 / 刚认领的个数 /
+        // 实际写下去的掩码。诊断页靠这几个数字判断「标记位留没留住」。
+        info[@"alarmCount"] = @(gTBWorkdayAlarmCount);
+        info[@"flagCount"] = @(gTBWorkdayFlagCount);
+        info[@"adopted"] = @(gTBWorkdayAdopted);
+        if (gTBWorkdayWrittenMask) info[@"mask"] = @(gTBWorkdayWrittenMask);
         info[@"time"] = @([[NSDate date] timeIntervalSince1970]);
         if ([note isKindOfClass:[NSString class]] && note.length) info[@"note"] = note;
 
@@ -1932,6 +1949,152 @@ static BOOL TBWorkdayShouldDropID(NSString *alarmID) {
     return miss >= 2;
 }
 
+// ---- 桌面自己维护的「受管闹钟」名单（普通文件，最稳）----
+//
+// 时钟那边仍然会往自己的偏好域里写一份（它自己读得回来，用来画勾），
+// 但桌面**不再依赖**那份数据：沙盒进程之间读不到对方的自定义偏好域，
+// 这一点 1.6.3 已经在真机上证实过了。
+static NSArray<NSString *> *TBWorkdayDesktopIDs(void) {
+    @try {
+        id raw = [NSArray arrayWithContentsOfFile:TB_WORKDAY_IDS_PATH];
+        if ([raw isKindOfClass:[NSArray class]]) return (NSArray<NSString *> *)raw;
+
+        // 第一次用这个版本：把旧式偏好域里的名单搬过来（可能本来就是空的）。
+        NSArray *legacy = TBWorkdayMarkedIDs();
+        if (legacy.count) {
+            [legacy writeToFile:TB_WORKDAY_IDS_PATH atomically:YES];
+            chmod(TB_WORKDAY_IDS_PATH.UTF8String, 0644);
+            return legacy;
+        }
+    } @catch (__unused NSException *e) {}
+    return @[];
+}
+
+static void TBWorkdaySetDesktopIDs(NSArray *ids) {
+    @try {
+        NSArray *safe = [ids isKindOfClass:[NSArray class]] ? ids : @[];
+        if ([safe writeToFile:TB_WORKDAY_IDS_PATH atomically:YES]) {
+            chmod(TB_WORKDAY_IDS_PATH.UTF8String, 0644);
+        }
+    } @catch (__unused NSException *e) {}
+}
+
+// ---- 掩码快照：只用来判断「这个闹钟的掩码是不是刚刚变了」----
+static NSDictionary *TBWorkdayMasksRead(void) {
+    @try {
+        id raw = [NSDictionary dictionaryWithContentsOfFile:TB_WORKDAY_MASKS_PATH];
+        if ([raw isKindOfClass:[NSDictionary class]]) return raw;
+    } @catch (__unused NSException *e) {}
+    return nil;
+}
+
+// 只在真的变了才写盘（稳态零写入）。
+static void TBWorkdayMasksSave(NSDictionary *masks) {
+    if (![masks isKindOfClass:[NSDictionary class]] || masks.count == 0) return;
+    @try {
+        if ([TBWorkdayMasksRead() isEqualToDictionary:masks]) return;
+        if ([masks writeToFile:TB_WORKDAY_MASKS_PATH atomically:YES]) {
+            chmod(TB_WORKDAY_MASKS_PATH.UTF8String, 0644);
+        }
+    } @catch (__unused NSException *e) {}
+}
+
+// 多条候选时用「最后修改时间」挑最近的那一条（MTAlarm 上一般都有）。
+// 拿不到这个字段就返回 nil —— 宁可不动，也不要随便挑一条去改。
+static id TBWorkdayNewestAlarm(NSArray *alarms) {
+    id best = nil;
+    NSTimeInterval bestTime = -1;
+    SEL sel = NSSelectorFromString(@"lastModifiedDate");
+    for (id alarm in alarms) {
+        @try {
+            if (![alarm respondsToSelector:sel]) return nil;
+            id value = ((id (*)(id, SEL))objc_msgSend)(alarm, sel);
+            if (![value isKindOfClass:[NSDate class]]) return nil;
+            NSTimeInterval t = [(NSDate *)value timeIntervalSince1970];
+            if (t > bestTime) { bestTime = t; best = alarm; }
+        } @catch (__unused NSException *e) {
+            return nil;
+        }
+    }
+    return best;
+}
+
+// 「标记位被系统洗掉」时的兜底识别（1.6.5）。
+//
+// 1.6.3 的真机证据说明了一件事：时钟把「周一至周五」（0x1F）写进闹钟**是能**
+// 落进 mobiletimerd 的 —— 那时列表里那条闹钟就显示成「每个工作日」。所以即使
+// iOS 在保存时把第 20 位的标记位洗掉，低 7 位仍然原样在。
+//
+// 于是换个认法：时钟刚报过「我保存了一次」，就去闹钟列表里找那条**正好是
+// 周一至周五**的，把它记进桌面自己的名单（普通文件，桌面写得进去），
+// 此后每轮按名单办事，不再依赖第 20 位。
+//
+// 反向：名单里的闹钟掩码变成 0 = 用户在时钟里取消了勾选 → 从名单里删掉。
+//
+// 认领必须卡在「刚保存过」的窗口里，否则会把用户自己设的「周一至周五」吃掉；
+// 有多条说不清时，用最后修改时间挑最近的那一条，拿不到就干脆不认。
+static NSInteger TBWorkdayAdoptByCommit(NSArray *alarms) {
+    if (![alarms isKindOfClass:[NSArray class]] || !alarms.count) return 0;
+
+    NSArray *before = TBWorkdayDesktopIDs();
+    NSMutableArray *ids = [before mutableCopy];
+    NSDictionary *snap = gTBWorkdaySnapPrev;
+    NSInteger adopted = 0;
+
+    BOOL fresh = (gTBWorkdayMarkAnnouncedAt > 0 &&
+                  (CFAbsoluteTimeGetCurrent() - gTBWorkdayMarkAnnouncedAt) < 900.0);
+    if (!fresh) return 0;      // 没刚保存过：一律不认领
+
+    NSMutableArray *changedList = [NSMutableArray array];   // 刚变成 0x1F 的
+    NSMutableArray *weekdayList = [NSMutableArray array];   // 所有 0x1F 的（含本来就是）
+
+    for (id alarm in alarms) {
+        NSString *aid = TBAlarmID(alarm);
+        if (!aid.length) continue;
+        uint64_t mask = TBAlarmRepeatSchedule(alarm) & TB_WORKDAY_MASK_ALL;
+        BOOL listed = [ids containsObject:aid];
+
+        if (listed && mask == 0) {
+            [ids removeObject:aid];                              // 取消勾选
+            continue;
+        }
+        if (listed || mask != TB_WORKDAY_MASK_WEEKDAYS) continue;
+
+        [weekdayList addObject:alarm];
+        NSNumber *old = snap[aid];
+        if (snap && old && ([old unsignedLongLongValue] & TB_WORKDAY_MASK_ALL) == mask) {
+            continue;                 // 上一轮就是这个值 → 不是刚改的
+        }
+        [changedList addObject:alarm];
+    }
+
+    NSArray *picked = changedList;
+    if (picked.count == 0) picked = weekdayList;
+
+    if (picked.count > 1) {
+        id newest = TBWorkdayNewestAlarm(picked);
+        if (newest) {
+            picked = @[ newest ];
+        } else {
+            TBLogThrottled(@"workday", @"adopt-ambiguous", 600.0,
+                           @"工作日闹钟：刚保存时有多条「每个工作日」，认不出是哪一条（本轮未处理）");
+            picked = @[];
+        }
+    }
+
+    for (id alarm in picked) {
+        NSString *aid = TBAlarmID(alarm);
+        if (!aid.length || [ids containsObject:aid]) continue;
+        [ids addObject:aid];
+        adopted++;
+    }
+
+    if (adopted > 0 || ids.count != before.count) {
+        TBWorkdaySetDesktopIDs(ids);
+    }
+    return adopted;
+}
+
 void TBWorkdayApplyNow(BOOL force) {
     if (!TBIsSpringBoard()) return;
     if (gTBWorkdayApplying) return;         // Darwin 通知与定时器可能撞在一起
@@ -1951,6 +2114,25 @@ void TBWorkdayApplyNow(BOOL force) {
         NSArray *alarms = mgr ? TBAlarmArray(mgr, &available) : nil;
         BOOL haveAlarms = (available && [alarms isKindOfClass:[NSArray class]]);
 
+        // 诊断用的计数每轮重置，别把上一轮的结论带过来。
+        gTBWorkdayAlarmCount   = haveAlarms ? (NSInteger)alarms.count : 0;
+        gTBWorkdayFlagCount    = 0;
+        gTBWorkdayAdopted      = 0;
+        gTBWorkdayWrittenMask  = 0;
+
+        // 掩码快照：先取上一轮的当基线，再把这一轮观察到的存下去。
+        // 写盘只在真的变了的时候发生（稳态零写入）。
+        gTBWorkdaySnapPrev = TBWorkdayMasksRead();
+        if (haveAlarms && alarms.count) {
+            NSMutableDictionary *now = [NSMutableDictionary dictionary];
+            for (id alarm in alarms) {
+                NSString *aid = TBAlarmID(alarm);
+                if (!aid.length) continue;
+                now[aid] = @(TBAlarmRepeatSchedule(alarm) & TB_WORKDAY_MASK_ALL);
+            }
+            TBWorkdayMasksSave(now);
+        }
+
         // ---- 挑出目标闹钟 ----
         //
         // ★ 1.6.4 的主通道：读**闹钟自己**的标记位（repeatSchedule 第 20 位）。
@@ -1962,15 +2144,22 @@ void TBWorkdayApplyNow(BOOL force) {
         if (haveAlarms) {
             for (id alarm in alarms) {
                 if (!TBWorkdayHasFlag(TBAlarmRepeatSchedule(alarm))) continue;
+                gTBWorkdayFlagCount++;
                 [targets addObject:alarm];
                 [targetIDs addObject:(TBAlarmID(alarm) ?: @"")];
             }
             if (targets.count) gTBWorkdayPrefSource = 4;
+
+            // 一个带标记位的都没有：要么用户真没勾，要么 iOS 保存时把第 20 位
+            // 洗掉了。后者靠「刚保存过 + 掩码正好变成周一至周五」认回来。
+            if (targets.count == 0) {
+                gTBWorkdayAdopted = TBWorkdayAdoptByCommit(alarms);
+            }
         }
 
-        // ---- 兜底：1.6.3 及以前的 ID 列表通道（读不到也不影响主通道）----
+        // ---- 名单通道：桌面自己维护的那份（普通文件，不经过 cfprefsd）----
         if (targets.count == 0 && haveAlarms) {
-            NSArray<NSString *> *ids = TBWorkdayMarkedIDs();
+            NSArray<NSString *> *ids = TBWorkdayDesktopIDs();
             if (ids.count) {
                 NSDictionary *byID = TBWorkdayAlarmMap(alarms);
                 NSMutableArray *live = [NSMutableArray array];
@@ -1986,8 +2175,14 @@ void TBWorkdayApplyNow(BOOL force) {
                     [targetIDs addObject:aid];
                     [live addObject:aid];
                 }
-                if (live.count != ids.count) TBWorkdayPrefSet(CFSTR("ids"), live);
+                if (live.count != ids.count) TBWorkdaySetDesktopIDs(live);
             }
+        }
+
+        // 来源只能有一个说法，放在解析完之后定：4 = 闹钟自带标记位（最稳），
+        // 5 = 桌面名单（按用户勾选时认下来的）。
+        if (targets.count > 0) {
+            gTBWorkdayPrefSource = (gTBWorkdayFlagCount > 0) ? 4 : 5;
         }
 
         // ---- 列表为空 / 读不到：可能只是 mobiletimerd 的缓存还没建好 ----
@@ -2020,14 +2215,18 @@ void TBWorkdayApplyNow(BOOL force) {
         // ---- 开关关掉：把掩码归一成周一至周五，并恢复我们静音过的 ----
         // 标记本身保留，这样用户再打开开关时立刻恢复自动，不用重选一遍。
         if (!on) {
-            uint64_t want = TB_WORKDAY_MASK_WEEKDAYS | TB_WORKDAY_FLAG;
+            // 标记位只在「系统确实留得住它」时才带：留不住还硬写，会变成
+            // 每一轮都判定「变了」→ 每 30 分钟白写一次闹钟。
+            uint64_t flagBit = (gTBWorkdayFlagCount > 0) ? TB_WORKDAY_FLAG : 0;
+            uint64_t want = TB_WORKDAY_MASK_WEEKDAYS | flagBit;
             NSMutableArray *muted = [TBWorkdayMutedIDs() mutableCopy];
             for (NSUInteger i = 0; i < targets.count; i++) {
                 id alarm = targets[i];
                 NSString *aid = targetIDs[i];
                 BOOL isMuted = (aid.length && [muted containsObject:aid]);
                 BOOL enabled = TBAlarmIsEnabled(alarm);
-                if (TBAlarmRepeatSchedule(alarm) == want && enabled && !isMuted) continue;
+                if ((TBAlarmRepeatSchedule(alarm) & TB_WORKDAY_MASK_ALL) ==
+                    (want & TB_WORKDAY_MASK_ALL) && enabled && !isMuted) continue;
                 __block BOOL restoreOn = isMuted;
                 if (TBAlarmApply(mgr, alarm, ^(id m) {
                         TBSetRepeatMaskOn(m, want);
@@ -2044,6 +2243,31 @@ void TBWorkdayApplyNow(BOOL force) {
         }
 
         if (targets.count == 0) {
+            // 时钟刚报过保存，这一轮却还没有目标 → 很可能只是 mobiletimerd
+            // 还没把新掩码吐回来（updateAlarm 是异步的）。
+            // 3 秒后重试，最多 3 次：有界、不常驻、不轮询，错过就算了，
+            // 30 分钟后的心跳还会再来一次。
+            BOOL freshCommit = (gTBWorkdayMarkAnnouncedAt > 0 &&
+                                (CFAbsoluteTimeGetCurrent() - gTBWorkdayMarkAnnouncedAt) < 120.0);
+            if (freshCommit) {
+                static CFAbsoluteTime retryFor = 0;
+                static int retryCount = 0;
+                if (retryFor != gTBWorkdayMarkAnnouncedAt) {
+                    retryFor = gTBWorkdayMarkAnnouncedAt;
+                    retryCount = 0;
+                }
+                if (retryCount < 3) {
+                    retryCount++;
+                    // 顺手催一下 manager 重新拉一次列表：桌面这份 -alarms 是
+                    // 客户端缓存，时钟刚改完的那一条可能还没同步回来。
+                    if (mgr) TBAlarmKickLoad(mgr);
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+                                   dispatch_get_main_queue(), ^{
+                        @try { TBWorkdayApplyNow(YES); } @catch (__unused NSException *e) {}
+                    });
+                }
+            }
+
             BOOL justAnnounced = (gTBWorkdayMarkAnnouncedAt > 0 &&
                                   (CFAbsoluteTimeGetCurrent() - gTBWorkdayMarkAnnouncedAt) < 600.0);
             NSString *note = justAnnounced
@@ -2060,8 +2284,10 @@ void TBWorkdayApplyNow(BOOL force) {
         BOOL allOff = (window == 0);          // 未来 7 天全休（最长假期）
         // 假期里窗口是 0，0 = 不重复 = 一次性闹钟，语义会被改坏，
         // 所以退回「周一至周五」只用于显示，实际靠临时静音。
-        // 标记位每次都带着，不然下一次就找不到这个闹钟了。
-        uint64_t mask = (allOff ? TB_WORKDAY_MASK_WEEKDAYS : window) | TB_WORKDAY_FLAG;
+        // 标记位只在系统留得住的时候才带（见上面 flagBit 的说明）。
+        uint64_t flagBit = (gTBWorkdayFlagCount > 0) ? TB_WORKDAY_FLAG : 0;
+        uint64_t mask = (allOff ? TB_WORKDAY_MASK_WEEKDAYS : window) | flagBit;
+        gTBWorkdayWrittenMask = mask;
 
         NSMutableArray *muted = [TBWorkdayMutedIDs() mutableCopy];
         NSInteger matched = (NSInteger)targets.count, changed = 0;
@@ -2079,7 +2305,8 @@ void TBWorkdayApplyNow(BOOL force) {
             // 但用户自己关掉的（不在 muted 里）保持关闭。
             BOOL wantEnabled = allOff ? NO : (isMuted ? YES : enabled);
             BOOL needEnabled = (wantEnabled != enabled);
-            BOOL needMask = (current != mask);
+            // 只比低 7 位：留不住的标记位不该让它每轮都「变了」。
+            BOOL needMask = ((current & TB_WORKDAY_MASK_ALL) != (mask & TB_WORKDAY_MASK_ALL));
             if (!needEnabled && !needMask) continue;
 
             __block uint64_t maskCopy = mask;
@@ -2148,7 +2375,11 @@ static void TBOnWorkdaySync(CFNotificationCenterRef center, void *observer, CFSt
         }
     } @catch (__unused NSException *e) {}
 
-    TBWorkdayApplyNow(YES);
+    // 统一回主线程：这是 notifyd 的回调线程，桌面里的闹钟接口与状态写入
+    // 都按主线程跑，避免拿到半截列表或和定时器撞在一起。
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @try { TBWorkdayApplyNow(YES); } @catch (__unused NSException *e) {}
+    });
 }
 
 void TBWorkdayStart(void) {

@@ -334,9 +334,28 @@ static NSString *TBLogReadTail(NSString *path, NSUInteger limit) {
             [out appendFormat:@"明天闹钟%@ · 用这个选项的闹钟 %ld 个 · 上次改动 %ld 个\n",
              [wd[@"alarmOn"] boolValue] ? @"会响" : @"不响",
              (long)[wd[@"matched"] integerValue], (long)[wd[@"changed"] integerValue]];
+
+            // 这一轮桌面到底看到了什么：有没有读到闹钟、标记位有没有留住。
+            // 只在这几个数字不为 0 时输出，保持这一节简短。
+            NSInteger alarmCount = [wd[@"alarmCount"] integerValue];
+            NSInteger flagCount  = [wd[@"flagCount"] integerValue];
+            if (alarmCount > 0) {
+                NSNumber *maskNum = [wd[@"mask"] isKindOfClass:[NSNumber class]] ? wd[@"mask"] : nil;
+                [out appendFormat:@"本机闹钟 %ld 个 · 带标记位 %ld 个",
+                 (long)alarmCount, (long)flagCount];
+                if (maskNum) [out appendFormat:@" · 写入掩码 0x%llx", [maskNum unsignedLongLongValue]];
+                [out appendString:@"\n"];
+                if (flagCount == 0) {
+                    [out appendString:@"→ 标记位没留在闹钟上（iOS 保存时把第 20 位洗掉了）。\n"
+                                    @"  这种情况靠「刚在时钟里保存过 + 掩码正好是周一至周五」认领，\n"
+                                    @"  功能照样有效，不需要处理。\n"];
+                }
+            }
+
             NSInteger source = [wd[@"prefSource"] integerValue];
             if (source > 0) {
                 NSString *sourceText = (source == 4) ? @"闹钟自身的标记位（正常）"
+                                     : (source == 5) ? @"桌面名单（用户勾选时认下的，正常）"
                                      : (source == 1) ? @"cfprefsd（旧式 ID 列表）"
                                      : (source == 2) ? @"直读 plist 文件（旧式 ID 列表）"
                                      : @"两条旧路径都读不到";

@@ -21,7 +21,7 @@
 // 不带 CFBundleShortVersionString，读不到就退到 1.1.0 —— 之前诊断页显示
 // 「插件版本 1.1.0」就是这么来的。改成一个唯一的编译期常量，主程序 / 设置页
 // / 诊断页都读它，不会再对不上。
-#define TB_VERSION_STRING @"1.6.4"
+#define TB_VERSION_STRING @"1.6.5"
 
 // 设置页要主动发出的一条 Darwin 通知：让桌面立刻重算一次「今天要不要响」。
 #define TB_NOTIFY_WORKDAY_SYNC    @"com.zengyong.ios16toolbox/workdaysync"
@@ -129,6 +129,15 @@ FOUNDATION_EXPORT void TBNoteSafariLayerCount(int layer, NSInteger count);
 //   names: { "2026-01-01": "元旦" } }   ← names 只给界面显示，判定逻辑不读它。
 // 桌面只读 days；多出来的 names 和别的年份的日期都不会影响它。
 #define TB_WORKDAY_STATUS_PATH @"/var/mobile/Library/Preferences/com.zengyong.ios16toolbox.workday.plist"
+// ★ 1.6.5：桌面自己维护的「受管闹钟」名单存成普通文件，不走 cfprefsd。
+//   原因：桌面写自定义偏好域到底会不会被 cfprefsd 拦住，没有实证；
+//   而同一目录下的状态文件是 writeToFile 写的、诊断页读得到 —— 这条是通的。
+//   所以名单也用这个方式存，最坏情况也不会「静默丢失」。
+#define TB_WORKDAY_IDS_PATH @"/var/mobile/Library/Preferences/com.zengyong.ios16toolbox.workdayids.plist"
+// 上一轮读到的「每个闹钟的掩码」快照（id → 掩码）。
+// 认领一个闹钟时必须看到它**刚刚**从别的值变成周一至周五，
+// 否则用户本来就有「每个工作日」的普通闹钟会被一起接管。
+#define TB_WORKDAY_MASKS_PATH @"/var/mobile/Library/Preferences/com.zengyong.ios16toolbox.workdaymasks.plist"
 // ★ 1.6.4：标记不再靠两个进程传值，直接放在**闹钟自己身上** —— repeatSchedule
 //   的第 20 位（0x100000）。
 //
@@ -147,9 +156,20 @@ FOUNDATION_EXPORT void TBNoteSafariLayerCount(int layer, NSInteger count);
 #define TB_WORKDAY_FLAG          0x100000ULL
 #define TBWorkdayHasFlag(m)      (((m) & TB_WORKDAY_FLAG) != 0)
 
+// ★ 1.6.5 兜底：万一 iOS 在保存闹钟时把第 20 位洗掉（还没在真机上证实，
+//   但必须先假设它可能发生），桌面改用「时钟刚报过保存 + 某个闹钟的掩码正好
+//   变成周一至周五(0x1F)」来认领这个闹钟，认领结果存进桌面自己能写的
+//   全局偏好域（ids）。这样即使标记位留不住，功能照样生效。
+//   凡是拿掩码比较「有没有变」，都要 & TB_WORKDAY_MASK_ALL，否则每轮都白写。
+
 // 「周一至周五」的掩码：0x1F = bit0~bit4 = 周一~周五。
 // （1.6.1 用的是 0x3E，那是按错位的映射算出来的，实际是「周二~周六」。）
 #define TB_WORKDAY_MASK_WEEKDAYS 0x1FULL
+
+// iOS 真正会读的 7 位。凡是拿掩码做「有没有变」的比较，都必须先 & 掉高位：
+// 标记位（第 20 位）如果被 mobiletimerd 洗掉，带上它去比较就会每轮都判定
+// 「变了」，于是每 30 分钟白写一次闹钟。
+#define TB_WORKDAY_MASK_ALL      0x7FULL
 
 // 1.6.3 及以前的 ID 列表通道，保留只作兜底（时钟那边仍然会写，读不到也无所谓）。
 #define TB_WORKDAY_DOMAIN        @"com.zengyong.ios16toolbox.workdayalarms"
