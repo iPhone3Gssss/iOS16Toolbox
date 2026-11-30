@@ -1326,9 +1326,20 @@ static void TBOnSafariLayerCount(CFNotificationCenterRef center, void *observer,
 // ─────────────────────────────────────────────────────────────────────────────
 //  1.6.0 实现说明（改之前请先读完这一段）
 //
-//  repeatSchedule 是 7 个 weekday 位（周日 = bit0 … 周六 = bit6），系统每到
+//  repeatSchedule 是 7 个 weekday 位（**周一 = bit0 … 周日 = bit6**），系统每到
 //  一个 weekday 就按「这一位是 1 吗」决定响不响。它表达不了「法定节假日」
 //  这种按日期变化的东西。
+//
+//  ★ 1.6.2 修正：1.6.0/1.6.1 这里写成了「周日 = bit0」，整整错一位。
+//    证据有两条，都指向「周一 = bit0」：
+//      ① 时钟自己的重复页用 -maskForRow: 算勾选，
+//         公式是 1 << ((row + firstWeekday + 5) % 7)；周一（firstWeekday=1 时
+//         row=1）算出 1<<0，周日（row=0）算出 1<<6；
+//      ② 1.6.1 实机现象：工作日（周一~周五）算出来的掩码 0x3E 被时钟显示成
+//         「周二 周三 周四 周五 周六」，正好整体后移一天；同时周一 5:40 不响。
+//         错一位 → 周一的结果被写进了周二的位，周一那位永远是 0。
+//    现在的换算：周一(weekday=2) → bit0，周日(weekday=1) → bit6，
+//    即 bit = (weekday + 5) % 7。
 //
 //  但未来 7 天恰好把 7 个 weekday 各覆盖一次，于是：
 //        第 i 天要不要响  →  写进「第 i 天那个 weekday」的位
@@ -1417,18 +1428,22 @@ static BOOL TBWorkdayIsWorkday(NSDate *date, NSDictionary *days) {
 }
 
 // NSCalendar 的 weekday：1 = 周日 … 7 = 周六。
-// MTAlarmRepeatSchedule：周日 = 1<<0 … 周六 = 1<<6。
+// MTAlarmRepeatSchedule：**周一 = 1<<0 … 周日 = 1<<6**（见上面 1.6.2 的说明）。
 static uint64_t TBWorkdayWeekdayBit(NSDate *date) {
     NSCalendar *cal = TBWorkdayCalendar();
     if (!cal || !date) return 0;
     NSInteger weekday = [cal component:NSCalendarUnitWeekday fromDate:date];
     if (weekday < 1 || weekday > 7) return 0;
-    return (uint64_t)1 << (weekday - 1);
+    return (uint64_t)1 << ((weekday + 5) % 7);
 }
+
+// 「周一至周五」的掩码。0x1F = bit0~bit4 = 周一~周五。
+// （1.6.1 用的是 0x3E，那是按错位的映射算出来的，实际是「周二~周六」。）
+#define TB_WORKDAY_MASK_WEEKDAYS 0x1FULL
 
 uint64_t TBWorkdayMaskForNextSevenDays(void) {
     NSCalendar *cal = TBWorkdayCalendar();
-    if (!cal) return 0x3E;              // 日历都拿不到：按周一到周五
+    if (!cal) return TB_WORKDAY_MASK_WEEKDAYS;   // 日历都拿不到：按周一到周五
     NSDictionary *days = TBHolidayDays();
     NSDate *now = [NSDate date];
 
@@ -1870,10 +1885,10 @@ void TBWorkdayApplyNow(BOOL force) {
                     if (!alarm) continue;
                     BOOL isMuted = [muted containsObject:aid];
                     BOOL enabled = TBAlarmIsEnabled(alarm);
-                    if (TBAlarmRepeatSchedule(alarm) == 0x3E && enabled && !isMuted) continue;
+                    if (TBAlarmRepeatSchedule(alarm) == TB_WORKDAY_MASK_WEEKDAYS && enabled && !isMuted) continue;
                     __block BOOL isMutedCopy = isMuted;
                     TBAlarmApply(mgr, alarm, ^(id m) {
-                        TBSetRepeatMaskOn(m, 0x3E);
+                        TBSetRepeatMaskOn(m, TB_WORKDAY_MASK_WEEKDAYS);
                         if (isMutedCopy) TBSetEnabledOn(m, YES);
                     });
                     [muted removeObject:aid];
@@ -1911,7 +1926,7 @@ void TBWorkdayApplyNow(BOOL force) {
         NSDictionary *byID = TBWorkdayAlarmMap(alarms);
         uint64_t mask = TBWorkdayMaskForNextSevenDays();
         BOOL allOff = (mask == 0);          // 未来 7 天全休（最长假期）
-        if (allOff) mask = 0x3E;            // 只用于显示，实际靠静音
+        if (allOff) mask = TB_WORKDAY_MASK_WEEKDAYS;   // 只用于显示，实际靠静音
 
         NSMutableArray *muted = [TBWorkdayMutedIDs() mutableCopy];
         NSMutableArray *live = [NSMutableArray array];

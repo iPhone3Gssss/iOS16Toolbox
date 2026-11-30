@@ -12,7 +12,11 @@
 //
 //    MTAAlarmEditSettingViewController  重复页（原生 7 行，勾选式）
 //    MTAAlarmEditViewController         编辑页「重复」摘要 + 保存/取消
-//    MTAAlarmCollectionViewCell         时钟列表里的「重复」摘要
+//
+//  1.6.2 起**不再**改写时钟列表里那行「重复：周一、周二…」：
+//    · 那行本来就是 repeatSchedule 的真实翻译，掩码修对之后它显示的就是
+//      真正会响的那几天（工作日就是「周一 周二 周三 周四 周五」），
+//      比糊一句「工作日（含调休）」更诚实，也不再多一个热路径 hook。
 //
 //  这些类名在 iOS 14 ~ 17 的时钟 App 里是一致的（iOS 14 的 class-dump 与
 //  iOS 17.6.1 的反编译都核对过）。任何一个类/方法找不到就跳过，
@@ -241,8 +245,9 @@ static void tb_settingSelect(id self, SEL _cmd, UITableView *tableView, NSIndexP
                 } else {
                     // 进入：先给「周一至周五」的底子；桌面收到通知后会按节假日
                     // 重算成未来 7 天的窗口（这一步在保存之后才会发生）。
-                    @try { [self setValue:@0x3E forKey:@"repeatSchedule"]; } @catch (__unused NSException *e) {}
-                    TBClockSetRepeatOn(alarm, 0x3E);
+                    // 0x1F = bit0~bit4 = 周一~周五（周一是 bit0，别写成 0x3E）。
+                    @try { [self setValue:@0x1F forKey:@"repeatSchedule"]; } @catch (__unused NSException *e) {}
+                    TBClockSetRepeatOn(alarm, 0x1F);
                     if (alarmID.length) {
                         TBClockPendingSet(alarmID, YES);
                     } else {
@@ -320,22 +325,6 @@ static void tb_editCancel(id self, SEL _cmd, id sender) {
     if (tb_orig_editCancel) tb_orig_editCancel(self, _cmd, sender);
 }
 
-#pragma mark - 列表页（MTAAlarmCollectionViewCell）
-
-// 列表里每个闹钟下方有一行「重复：周一、周二…」，同样换掉。
-static void (*tb_orig_cellRefresh)(id, SEL, id, BOOL);
-static void tb_cellRefresh(id self, SEL _cmd, id alarm, BOOL animated) {
-    if (tb_orig_cellRefresh) tb_orig_cellRefresh(self, _cmd, alarm, animated);
-    @try {
-        if (TBWorkdayFeatureEnabled() && TBClockIsWorkdayAlarm(alarm)) {
-            id label = [self valueForKey:@"repeatLabel"];
-            if ([label isKindOfClass:[UILabel class]]) {
-                ((UILabel *)label).text = TB_WORKDAY_TITLE;
-            }
-        }
-    } @catch (__unused NSException *e) {}
-}
-
 #pragma mark - 安装
 
 void TBIInstallClockHooks(void) {
@@ -343,7 +332,6 @@ void TBIInstallClockHooks(void) {
 
     Class settingVC = NSClassFromString(@"MTAAlarmEditSettingViewController");
     Class editVC    = NSClassFromString(@"MTAAlarmEditViewController");
-    Class cellCls   = NSClassFromString(@"MTAAlarmCollectionViewCell");
 
     if (settingVC) {
         // 三个 UITableView 数据源方法：self + _cmd + 2 = 4 个参数
@@ -366,14 +354,8 @@ void TBIInstallClockHooks(void) {
         // 没有保存按钮就收不到「提交」的时机，退化成选完立刻生效
         gTBClockImmediateCommit = !doneHooked;
     }
-    if (cellCls) {
-        if (TBInstallHook(cellCls, "refreshUI:animated:", 4,
-                          (IMP)tb_cellRefresh, (IMP *)&tb_orig_cellRefresh, NO)) installed++;
-    }
-
-    TBLog(@"clock", @"时钟 App 重复选项：重复页 %@ · 编辑页 %@ · 列表 %@ · 接管 %d 项",
+    TBLog(@"clock", @"时钟 App 重复选项：重复页 %@ · 编辑页 %@ · 接管 %d 项",
           settingVC ? @"有" : @"无",
           editVC ? @"有" : @"无",
-          cellCls ? @"有" : @"无",
           installed);
 }

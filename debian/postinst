@@ -112,7 +112,7 @@ sign_one "$DL/iOS16Toolbox.dylib"
 sign_one "$PB/iOS16ToolboxPrefs"
 
 # 后台服务的签名要**带权限**，这是它存在的唯一理由：
-# 写 App 网络策略需要 com.apple.CommCenter.fine-grained，
+# 写内核的 NECP 网络策略需要 com.apple.private.necp.policies / necp.match，
 # 而设置 App 自身没有这个权限，只能由这个独立进程去写。
 sign_with_entitlements() {
     target="$1"

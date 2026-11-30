@@ -2,18 +2,20 @@
 //  tbnetd — iOS16Toolbox 的「App 联网控制」后台服务
 //
 //  为什么需要它：
-//  国行 iPhone 的「设置 → 蜂窝网络 → 无线数据」是系统用
-//  SettingsCellular.framework 里的 PSAppDataUsagePolicyCache 写的，
-//  写这个策略要求进程自身带 com.apple.CommCenter.fine-grained 权限。
-//  设置 App 是 Apple 签的名，没有这个权限，所以插件在设置进程里直接调用
-//  一定失败（返回权限错误）。做法必须换一个「自己签了权限」的进程来做 ——
-//  这个后台服务就是这个进程：它以 root 身份常驻，签名里带 CommCenter 权限。
+//  「某个 App 不许联网」这件事在 iOS 里没有公开接口。唯一能一次管住
+//  Wi-Fi 与蜂窝数据的做法是写系统内核的 NECP 策略（NetworkExtension 的
+//  NEPolicySession 一族私有接口），而写它要求调用方带
+//  com.apple.private.necp.policies 权限 —— 「设置」App 是 Apple 签的名，
+//  拿不到这个权限，所以在设置进程里直接调用必然失败。
+//  于是把这件事交给一个自带权限、以 root 常驻的进程：本服务。
+//  （1.6.1 及以前用的是 SettingsCellular 的 PSAppDataUsagePolicyCache，
+//    它在 iOS 16.6.1 上不存在，且只覆盖蜂窝，已废弃。）
 //
 //  通信方式（不引入任何新协议）：
 //  · 设置界面把要封锁的 App 列表写进插件自己的偏好域
 //    com.zengyong.ios16toolbox 的 BlockedApps 数组；
 //  · 本服务监听同一个 Darwin 通知 com.zengyong.ios16toolbox/changed，
-//    收到就重读列表，和上一次已应用的结果做差集，只改变化的部分；
+//    收到就重读列表；和上一次生效的结果一样就什么都不做，不一样就整份重建；
 //  · 每次处理完把结果写到 status 文件，设置界面读它来判断服务是否在跑。
 //
 //  安全约束：
@@ -144,61 +146,327 @@ static void TBRelaySafariLogs(void) {
     } @catch (__unused NSException *e) {}
 }
 
-typedef void (*TBPolicyIMP)(id, SEL, id, BOOL, BOOL);
+// ---------------------------------------------------------------------------
+// App 联网控制 —— 系统级 NECP 策略（NetworkExtension 私有接口）
+//
+// 1.6.1 及以前用的是 SettingsCellular.framework 的 PSAppDataUsagePolicyCache。
+// 它在 iOS 16.6.1 上**根本不存在**（诊断里「后台服务 ok = 0」就是它），
+// 而且就算存在也只管蜂窝数据、管不到 Wi-Fi —— 所以开关拨了等于没拨。
+//
+// 现在改成 NECP：给目标 App 加一条「蜂窝 + Wi-Fi 都拒绝」的路由规则，
+// 内核按「这条连接属于哪个 App」去匹配。特点：
+//   · 一次覆盖 Wi-Fi / 蜂窝 / 热点，跟当前用哪种网络无关；
+//   · 不往任何 App 里注入代码，也就不可能让 App 崩；
+//   · 策略挂在「策略会话」上，本服务一退出（注销 / 卸载 / 重启）就自动失效，
+//     不会留下一个用户没界面可解的后台状态。
+//
+// 需要的权限：com.apple.private.necp.policies / necp.match
+// （见 netd/entitlements.plist）。没有权限时 apply 会失败 —— 这时如实返回
+// 失败并写进状态，界面会显示「上次写入失败」，绝不假装成功。
+//
+// 接口组合（NEPolicySession / NEPolicy / NEPolicyCondition / NEPolicyRouteRule）
+// 参考 AirKeeper（udevsharold/airkeeper，GPLv3）在 iOS 14 上验证过的用法。
+// ---------------------------------------------------------------------------
 
-static id gPolicyCache = nil;
-static TBPolicyIMP gPolicyApply = NULL;
-static SEL gPolicySel = NULL;
+#define TB_POLICY_ORDER 500
+// NEPolicyRouteRuleActionDeny = 2
+// NEPolicyRouteRuleType：Cellular = 2，WiFi = 3
+#define TB_ROUTE_DENY     2
+#define TB_ROUTE_CELLULAR 2
+#define TB_ROUTE_WIFI     3
 
-// 加载 SettingsCellular.framework 并拿到策略对象。
-// 只做一次；失败就返回 NO，由调用方照常继续（不会重试到死循环）。
-static BOOL TBLoadPolicyCache(void) {
-    if (gPolicyCache && gPolicyApply) return YES;
+// 只声明用得到的那几个私有接口。类名/方法名来自 NetworkExtension 的
+// 实际符号（与 AirKeeper 用的完全一致），不自己发明。
+@interface NEPolicySession : NSObject
+- (NSUInteger)addPolicy:(id)policy;
+- (BOOL)removeAllPolicies;
+- (BOOL)apply;
+@end
+
+@interface NEPolicy : NSObject
+- (instancetype)initWithOrder:(uint32_t)order
+                       result:(id)result
+                   conditions:(NSArray *)conditions;
+@end
+
+static id gPolicySession = nil;
+static NSString *gPolicyNote = nil;      // 最近一次失败原因（写给界面看）
+static CFAbsoluteTime gPolicyRetryAt = 0;
+static CFAbsoluteTime gPolicyAppliedAt = 0;
+static BOOL gPoliciesReady = NO;
+
+// 加载 NetworkExtension 并确认有 NEPolicySession。只试一次，结果记住。
+static BOOL TBLoadNetworkExtension(void) {
+    static int state = 0;               // 0 = 没试过，1 = 有，-1 = 没有
+    if (state == 1) return YES;
+    if (state == -1) return NO;
 
     @try {
-        static BOOL loaded = NO;
-        if (!loaded) {
-            loaded = YES;
-            NSBundle *bundle = [NSBundle bundleWithPath:
-                                @"/System/Library/PrivateFrameworks/SettingsCellular.framework"];
-            if (bundle) [bundle load];
-        }
+        NSBundle *bundle = [NSBundle bundleWithPath:
+                            @"/System/Library/Frameworks/NetworkExtension.framework"];
+        if (bundle) [bundle load];
     } @catch (__unused NSException *e) {}
 
+    state = NSClassFromString(@"NEPolicySession") ? 1 : -1;
+    return (state == 1);
+}
+
+// 取（或创建）策略会话。失败后 120 秒内不再重试，避免每 30 秒刷一次日志。
+static id TBPolicySessionCreate(void) {
+    if (gPolicySession) return gPolicySession;
+
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (gPolicyRetryAt > now) return nil;
+    gPolicyRetryAt = now + 120.0;
+
+    if (!TBLoadNetworkExtension()) {
+        gPolicyNote = @"系统里没有 NEPolicySession（NetworkExtension 不可用）";
+        return nil;
+    }
+
     @try {
-        Class cls = NSClassFromString(@"PSAppDataUsagePolicyCache");
-        if (!cls) return NO;
-
-        SEL sharedSel = NSSelectorFromString(@"sharedInstance");
-        id instance = nil;
-        if ([cls respondsToSelector:sharedSel]) {
-            instance = ((id (*)(id, SEL))objc_msgSend)(cls, sharedSel);
+        Class cls = NSClassFromString(@"NEPolicySession");
+        id session = [[cls alloc] init];
+        if (!session) {
+            gPolicyNote = @"创建网络策略会话失败（多半是权限不足）";
+            return nil;
         }
-        if (!instance) instance = [[cls alloc] init];
-        if (!instance) return NO;
-
-        SEL applySel = NSSelectorFromString(@"setUsagePoliciesForBundle:cellular:wifi:");
-        if (![instance respondsToSelector:applySel]) return NO;
-
-        gPolicyCache = instance;
-        gPolicySel = applySel;
-        gPolicyApply = (TBPolicyIMP)[instance methodForSelector:applySel];
-        return (gPolicyApply != NULL);
+        // NEPolicySessionPriorityControl = 1：控制类策略，能压过系统的默认路由
+        SEL setPriority = NSSelectorFromString(@"setPriority:");
+        if ([session respondsToSelector:setPriority]) {
+            ((void (*)(id, SEL, NSInteger))objc_msgSend)(session, setPriority, 1);
+        }
+        gPolicySession = session;
+        gPolicyNote = nil;
+        return session;
     } @catch (__unused NSException *e) {
-        return NO;
+        gPolicyNote = @"创建网络策略会话时抛出异常";
+        return nil;
     }
 }
 
-// allow = YES 放行，NO 断网（蜂窝 + Wi-Fi 一起，和国行「无线数据」的关闭一致）。
-static BOOL TBApplyPolicy(NSString *bundleID, BOOL allow) {
-    if (bundleID.length == 0) return NO;
-    if (!TBLoadPolicyCache()) return NO;
+// bundleID → .app 内主可执行文件路径。只在「按 bundleID 取 UUID 失败」时才用，
+// 5 分钟内复用同一份扫描结果（这条路径只在列表变化时走，不在心跳里）。
+static NSDictionary<NSString *, NSString *> *TBAppExecutableMap(void) {
+    static NSDictionary *map = nil;
+    static CFAbsoluteTime builtAt = 0;
+
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (map && (now - builtAt) < 300.0) return map;
+
+    NSMutableDictionary *result = [NSMutableDictionary dictionary];
     @try {
-        gPolicyApply(gPolicyCache, gPolicySel, bundleID, allow, allow);
-        return YES;
-    } @catch (__unused NSException *e) {
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSString *root = @"/var/containers/Bundle/Application";
+        NSArray *subdirs = [fm contentsOfDirectoryAtPath:root error:nil];
+        for (NSString *sub in subdirs) {
+            @autoreleasepool {
+                NSString *dir = [root stringByAppendingPathComponent:sub];
+                NSArray *items = [fm contentsOfDirectoryAtPath:dir error:nil];
+                for (NSString *item in items) {
+                    if (![[item pathExtension] isEqualToString:@"app"]) continue;
+                    NSString *appPath = [dir stringByAppendingPathComponent:item];
+                    NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:
+                                          [appPath stringByAppendingPathComponent:@"Info.plist"]];
+                    if (![info isKindOfClass:[NSDictionary class]]) continue;
+
+                    NSString *bundleID = info[@"CFBundleIdentifier"];
+                    NSString *exe = info[@"CFBundleExecutable"];
+                    if (![bundleID isKindOfClass:[NSString class]] || !bundleID.length) continue;
+                    if (![exe isKindOfClass:[NSString class]] || !exe.length) continue;
+
+                    result[bundleID] = [appPath stringByAppendingPathComponent:exe];
+                }
+            }
+        }
+    } @catch (__unused NSException *e) {}
+
+    map = result;
+    builtAt = now;
+    return map;
+}
+
+// 取这个 App 所有可执行文件的 UUID（主 App + 扩展）。
+// NECP 是靠「有效 App 的 UUID」认进程的，所以必须先拿到 UUID。
+static NSArray *TBPolicyUUIDsForBundle(NSString *bundleID) {
+    if (bundleID.length == 0) return nil;
+
+    Class infoCls = NSClassFromString(@"NEProcessInfo");
+    if (!infoCls) return nil;
+
+    SEL byBundle = NSSelectorFromString(@"copyUUIDsForBundleID:uid:");
+    if ([infoCls respondsToSelector:byBundle]) {
+        @try {
+            NSArray *uuids = ((id (*)(id, SEL, id, unsigned int))objc_msgSend)(infoCls, byBundle, bundleID, 0);
+            if ([uuids isKindOfClass:[NSArray class]] && uuids.count) return uuids;
+        } @catch (__unused NSException *e) {}
+    }
+
+    NSString *path = TBAppExecutableMap()[bundleID];
+    SEL byPath = NSSelectorFromString(@"copyUUIDsForExecutable:");
+    if (path.length && [infoCls respondsToSelector:byPath]) {
+        @try {
+            NSArray *uuids = ((id (*)(id, SEL, id))objc_msgSend)(infoCls, byPath, path);
+            if ([uuids isKindOfClass:[NSArray class]] && uuids.count) return uuids;
+        } @catch (__unused NSException *e) {}
+    }
+    return nil;
+}
+
+// 把「要封锁的 App 列表」整份写进内核：先清空，再按列表重建，最后一次 apply。
+// 只有列表真的变了才会被调用（见 TBSyncPolicies），所以重建的代价可以接受。
+static BOOL TBApplyBlockedApps(NSArray<NSString *> *bundleIDs,
+                               NSInteger *appliedCount,
+                               NSString **noteOut) {
+    id session = TBPolicySessionCreate();
+    if (!session) {
+        if (noteOut) *noteOut = gPolicyNote ?: @"网络策略不可用";
+        if (appliedCount) *appliedCount = 0;
         return NO;
     }
+
+    Class policyCls = NSClassFromString(@"NEPolicy");
+    Class resultCls = NSClassFromString(@"NEPolicyResult");
+    Class condCls   = NSClassFromString(@"NEPolicyCondition");
+    Class routeCls  = NSClassFromString(@"NEPolicyRouteRule");
+    if (!policyCls || !resultCls || !condCls || !routeCls) {
+        gPolicyNote = @"NetworkExtension 里缺少 NEPolicy 相关类";
+        if (noteOut) *noteOut = gPolicyNote;
+        if (appliedCount) *appliedCount = 0;
+        return NO;
+    }
+
+    // 结果 = 「蜂窝拒绝 + Wi-Fi 拒绝」。两条都 deny，等于没有可用路由。
+    id result = nil;
+    @try {
+        SEL ruleSel = NSSelectorFromString(@"routeRuleWithAction:forType:");
+        id cellular = ((id (*)(id, SEL, NSInteger, NSInteger))objc_msgSend)
+                      (routeCls, ruleSel, TB_ROUTE_DENY, TB_ROUTE_CELLULAR);
+        id wifi = ((id (*)(id, SEL, NSInteger, NSInteger))objc_msgSend)
+                  (routeCls, ruleSel, TB_ROUTE_DENY, TB_ROUTE_WIFI);
+        NSMutableArray *rules = [NSMutableArray array];
+        if (cellular) [rules addObject:cellular];
+        if (wifi) [rules addObject:wifi];
+        if (rules.count == 2) {
+            SEL resSel = NSSelectorFromString(@"routeRules:");
+            result = ((id (*)(id, SEL, id))objc_msgSend)(resultCls, resSel, rules);
+        }
+    } @catch (__unused NSException *e) {
+        result = nil;
+    }
+
+    if (!result) {
+        gPolicyNote = @"构造「拒绝联网」规则失败";
+        if (noteOut) *noteOut = gPolicyNote;
+        if (appliedCount) *appliedCount = 0;
+        return NO;
+    }
+
+    // 清空前记一下原本有没有策略：决定「空列表」时要不要真的 apply
+    NSInteger before = 0;
+    @try {
+        id local = [session valueForKey:@"policies"];
+        if ([local isKindOfClass:[NSDictionary class]]) before = (NSInteger)[(NSDictionary *)local count];
+    } @catch (__unused NSException *e) {}
+
+    @try {
+        SEL clearSel = NSSelectorFromString(@"removeAllPolicies");
+        if ([session respondsToSelector:clearSel]) {
+            ((BOOL (*)(id, SEL))objc_msgSend)(session, clearSel);
+        }
+    } @catch (__unused NSException *e) {}
+
+    NSInteger added = 0;
+    NSMutableArray<NSString *> *missing = [NSMutableArray array];
+
+    for (NSString *bundleID in bundleIDs) {
+        @autoreleasepool {
+            if (bundleID.length == 0) continue;
+
+            NSArray *uuids = TBPolicyUUIDsForBundle(bundleID);
+            if (uuids.count == 0) {
+                [missing addObject:bundleID];
+                continue;
+            }
+
+            BOOL any = NO;
+            for (id uuid in uuids) {
+                id cond = nil;
+                @try {
+                    SEL condSel = NSSelectorFromString(@"effectiveApplication:");
+                    cond = ((id (*)(id, SEL, id))objc_msgSend)(condCls, condSel, uuid);
+                    // accountIdentifier 只是个标签（用来认领/排查），有就写，没有也不影响匹配
+                    if (cond) {
+                        SEL setAcc = NSSelectorFromString(@"setAccountIdentifier:");
+                        if ([cond respondsToSelector:setAcc]) {
+                            ((void (*)(id, SEL, id))objc_msgSend)(cond, setAcc, bundleID);
+                        }
+                    }
+                } @catch (__unused NSException *e) {
+                    cond = nil;
+                }
+                if (!cond) continue;
+
+                id policy = nil;
+                @try {
+                    policy = [[policyCls alloc] initWithOrder:TB_POLICY_ORDER
+                                                       result:result
+                                                   conditions:@[ cond ]];
+                } @catch (__unused NSException *e) {
+                    policy = nil;
+                }
+                if (!policy) continue;
+
+                @try {
+                    SEL addSel = NSSelectorFromString(@"addPolicy:");
+                    ((NSUInteger (*)(id, SEL, id))objc_msgSend)(session, addSel, policy);
+                    any = YES;
+                } @catch (__unused NSException *e) {}
+            }
+            if (any) added++;
+        }
+    }
+
+    // apply 的返回值类型按实际签名来读：不同版本这里可能是 BOOL，也可能是 void。
+    // 返回 void 时只要没抛异常就算成功（这是唯一能安全判断的方式）。
+    BOOL applied = NO;
+    @try {
+        SEL applySel = NSSelectorFromString(@"apply");
+        NSMethodSignature *sig = [session methodSignatureForSelector:applySel];
+        const char *ret = sig ? [sig methodReturnType] : NULL;
+        if (ret && ret[0] == 'v') {
+            ((void (*)(id, SEL))objc_msgSend)(session, applySel);
+            applied = YES;
+        } else {
+            applied = ((BOOL (*)(id, SEL))objc_msgSend)(session, applySel);
+        }
+    } @catch (__unused NSException *e) {
+        applied = NO;
+    }
+
+    // 空列表 + 本来就没有策略：没什么可提交的，不必因为 apply 的返回值
+    // （不同版本不一样）误报「写入失败」。
+    if (!applied && bundleIDs.count == 0 && before == 0) applied = YES;
+
+    if (!applied) {
+        gPolicyNote = @"系统拒绝写入网络策略（tbnetd 没有 necp.policies 权限）";
+        if (noteOut) *noteOut = gPolicyNote;
+        if (appliedCount) *appliedCount = 0;
+        return NO;
+    }
+
+    gPolicyNote = nil;
+    gPolicyAppliedAt = CFAbsoluteTimeGetCurrent();
+    if (appliedCount) *appliedCount = added;
+    if (noteOut) {
+        if (missing.count) {
+            *noteOut = [NSString stringWithFormat:@"已封锁 %ld 个；%lu 个找不到可执行文件（可能已卸载）",
+                        (long)added, (unsigned long)missing.count];
+        } else {
+            *noteOut = nil;      // 正常：由调用方写「已同步」
+        }
+    }
+    return YES;
 }
 
 // ---------------------------------------------------------------------------
@@ -309,36 +577,33 @@ static void TBWriteStatus(NSInteger blocked, NSInteger allowed, BOOL ok, NSStrin
     } @catch (__unused NSException *e) {}
 }
 
-// 把「当前列表」同步到系统：只处理两次之间的差集，避免无意义的重复写入。
+// 把「当前列表」同步到内核。
+//
+// 列表没变就什么都不做 —— NECP 的 apply 是系统调用，没必要每 30 秒来一次。
+// 变了就整份重建（先 removeAllPolicies 再按列表加），比逐个做差集简单，
+// 也不会留下「删了一半」的中间状态。
 static void TBSyncPolicies(NSMutableSet<NSString *> *applied) {
     NSArray<NSString *> *wanted = TBReadBlockedList();
     NSSet<NSString *> *wantedSet = [NSSet setWithArray:wanted];
 
-    NSInteger changed = 0;
-    BOOL failed = NO;
+    // 列表没变就跳过 —— 但每 10 分钟强制重建一次：
+    // App 更新后主可执行文件的 UUID 会变，旧策略就匹配不上了（等于悄悄放行），
+    // 重建一次即可跟上。列表为空时不需要，直接跳过。
+    BOOL stale = (wantedSet.count > 0 &&
+                  (CFAbsoluteTimeGetCurrent() - gPolicyAppliedAt) > 600.0);
+    if (gPoliciesReady && !stale && [wantedSet isEqualToSet:applied]) return;
 
-    for (NSString *bundleID in wantedSet) {
-        if ([applied containsObject:bundleID]) continue;
-        if (TBApplyPolicy(bundleID, NO)) {
-            [applied addObject:bundleID];
-            changed++;
-        } else {
-            failed = YES;
-        }
+    NSInteger count = 0;
+    NSString *note = nil;
+    BOOL ok = TBApplyBlockedApps(wanted, &count, &note);
+
+    gPoliciesReady = ok;
+    if (ok) {
+        [applied removeAllObjects];
+        [applied addObjectsFromArray:wanted];
     }
 
-    for (NSString *bundleID in [applied allObjects]) {
-        if ([wantedSet containsObject:bundleID]) continue;
-        // 从列表里删掉的：恢复放行。
-        TBApplyPolicy(bundleID, YES);
-        [applied removeObject:bundleID];
-        changed++;
-    }
-
-    if (changed > 0 || failed) {
-        TBWriteStatus(wantedSet.count, 0, !failed,
-                      failed ? @"策略接口调用失败（权限或系统版本限制）" : @"已同步");
-    }
+    TBWriteStatus(count, 0, ok, note ?: (ok ? @"已同步" : @"网络策略不可用"));
 }
 
 // ---------------------------------------------------------------------------
@@ -699,13 +964,12 @@ int main(int argc, char *argv[]) {
         // 这一步必须做 —— 策略是写进系统（CommCenter）的，
         // 插件删掉了策略还在，用户就没有界面可以解开了。
         if (argc > 1 && strcmp(argv[1], "--allow-all") == 0) {
-            NSArray<NSString *> *blocked = TBReadBlockedList();
-            NSInteger restored = 0;
-            for (NSString *bundleID in blocked) {
-                if (TBApplyPolicy(bundleID, YES)) restored++;
-            }
-            NSLog(@"[tbnetd] allow-all: restored %ld of %lu",
-                  (long)restored, (unsigned long)blocked.count);
+            // 清空本会话里的策略。策略是挂在会话上的，本进程一退出就彻底没了；
+            // 这一步只是让「还在跑的那个 tbnetd」也能立刻放行。
+            NSInteger applied = 0;
+            NSString *note = nil;
+            BOOL ok = TBApplyBlockedApps(@[], &applied, &note);
+            NSLog(@"[tbnetd] allow-all: ok=%d note=%@", ok, note ?: @"");
             return 0;
         }
 
@@ -718,10 +982,10 @@ int main(int argc, char *argv[]) {
         TBPublishToolboxState();
 
         // 策略接口是否可用，直接写在状态里 —— 用户/我们都不用猜。
-        BOOL available = TBLoadPolicyCache();
+        BOOL available = (TBPolicySessionCreate() != nil);
         TBWriteStatus(applied.count, 0, available,
                       available ? @"后台服务已就绪"
-                                : @"未找到 PSAppDataUsagePolicyCache（该功能不可用）");
+                                : (gPolicyNote ?: @"网络策略不可用"));
 
         CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
                                         (__bridge const void *)applied,
@@ -752,7 +1016,8 @@ int main(int argc, char *argv[]) {
                 TBRelaySafariLogs();
                 TBPublishToolboxState();   // 状态自愈：就算某次通知丢了，30 秒内对齐
                 TBWorkdayRefreshIfNeeded(NO);   // 数据过期才真的联网
-                TBWriteStatus(applied.count, 0, TBLoadPolicyCache(), @"心跳");
+                TBWriteStatus(applied.count, 0, gPoliciesReady,
+                              gPoliciesReady ? @"心跳" : (gPolicyNote ?: @"网络策略不可用"));
             });
         CFRunLoopAddTimer(CFRunLoopGetCurrent(), timer, kCFRunLoopDefaultMode);
 

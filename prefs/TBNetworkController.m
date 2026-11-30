@@ -107,10 +107,15 @@ static NSString *TBNetdStatusLine(void) {
         NSString *note = status[@"note"];
         if (![note isKindOfClass:[NSString class]]) note = @"";
 
+        // 「心跳」「已同步」只是后台服务自己的节拍，不该占用户的注意力；
+        // 只有出错原因（或「N 个找不到可执行文件」这类提醒）才显示出来。
+        BOOL noteIsNoise = ([note isEqualToString:@"心跳"] || [note isEqualToString:@"已同步"]);
+
         NSMutableString *line = [NSMutableString string];
         [line appendFormat:@"后台服务：%@ · 已封锁 %ld 个 App", state, (long)blocked];
         if (!ok) [line appendString:@" · 上次写入失败"];
-        if (note.length) [line appendFormat:@"\n%@", note];
+        if (note.length && !noteIsNoise) [line appendFormat:@"\n%@", note];
+        if (!ok && noteIsNoise) [line appendString:@"\n（网络策略没能写进内核，这个功能暂时不生效）"];
         if (age >= 120) {
             [line appendString:@"\n（超过 2 分钟没有心跳，注销一次桌面可重新拉起）"];
         }
@@ -379,8 +384,8 @@ static void TBNAppend(NSMutableArray *array, id object) {
 
     NSString *header = [NSString stringWithFormat:
         @"共 %lu 个已安装 App，已封锁 %lu 个。\n"
-        @"打开某个 App 的开关 = 它无法使用蜂窝数据与 Wi-Fi（等同国行「无线数据」关闭）。\n"
-        @"改动约 2 秒内由后台服务写入系统，无需注销。",
+        @"打开某个 App 的开关 = 它既不能用 Wi-Fi，也不能用蜂窝数据（热点同理）。\n"
+        @"改动约 2 秒内生效，不用注销；已经连着的旧连接要等 App 重开一次才断。",
         (unsigned long)apps.count, (unsigned long)blocked.count];
     TBNAppend(list, [self tb_group:@"App 联网控制" footer:header]);
 
@@ -394,8 +399,9 @@ static void TBNAppend(NSMutableArray *array, id object) {
         }
     }
 
-    TBNAppend(list, [self tb_group:nil footer:@"只写入系统的网络策略，不删除、不修改 App 本身。"
-                                           @"关掉开关或卸载插件后，网络权限即恢复。"]);
+    TBNAppend(list, [self tb_group:nil footer:@"只写系统内核的联网策略，不删除、不修改 App 本身，"
+                                           @"也不往任何 App 里注入代码。\n"
+                                           @"关掉开关、卸载插件、注销或重启后，网络权限都会恢复。"]);
 
     TBNAppend(list, [self tb_group:nil footer:TBNetdStatusLine()]);
     TBNAppend(list, [self tb_button:@"重新读取 App 列表" identifier:@"tb_row_reloadapps"]);
