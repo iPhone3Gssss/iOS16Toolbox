@@ -14,8 +14,7 @@
 			<key>id</key>
 			<string>versionFooter</string>
 			<key>footerText</key>
-			<string>版本 1.6.3 · iOS 16.0 – 16.6.1（Dopamine rootless）
-改动立即保存；标「需注销」的项目需重启一次桌面。</string>
+			<string>版本 1.8.0 · iOS 16.0 – 16.6.1（Dopamine rootless）</string>
 		</dict>
 
 		<!-- ===== 桌面 ===== -->
@@ -219,41 +218,6 @@
 			<key>PostNotification</key>
 			<string>com.zengyong.ios16toolbox/changed</string>
 		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
-			<key>id</key>
-			<string>refreshBattery</string>
-			<key>label</key>
-			<string>刷新电池数据</string>
-			<key>action</key>
-			<string>tbRefreshBattery:</string>
-			<key>alignment</key>
-			<integer>1</integer>
-		</dict>
-
-		<!-- ===== 维护 ===== -->
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>维护</string>
-			<key>footerText</key>
-			<string>「注销桌面」只重启 SpringBoard，不会丢失数据，也不需要重新越狱。改了「禁用 App 资源库」后用它生效。</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
-			<key>id</key>
-			<string>respring</string>
-			<key>label</key>
-			<string>注销桌面</string>
-			<key>action</key>
-			<string>tbRespring:</string>
-			<key>alignment</key>
-			<integer>1</integer>
-		</dict>
-
 		<!-- ===== 页脚 ===== -->
 		<dict>
 			<key>cell</key>

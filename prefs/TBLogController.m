@@ -40,8 +40,24 @@ static const NSUInteger kTBCopyLimit = 24 * 1024;
 
 // 面包屑：每次点按钮先记一行「开始做 X」，做完再记「X 完成」。
 // 万一还是闪退，下次打开这一页能直接看出是卡在哪一步 —— 而不是继续猜。
+//
+// 1.8.0：日志总开关关着时不再写。这里不能调主 dylib 的 TBLoggingEnabled()
+//   （设置页这个 bundle 是独立编译的，不保证链到主 dylib 的符号），
+//   所以自己读一次偏好。调用频率是「点一次按钮一次」，读 plist 的开销无所谓。
+static BOOL TBTraceLoggingOn(void) {
+    BOOL on = YES;      // 没设过 = 开，与 TBLoggingEnabled() 的缺省一致
+    @try {
+        NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:
+                               @"/var/mobile/Library/Preferences/com.zengyong.ios16toolbox.plist"];
+        id value = [prefs isKindOfClass:[NSDictionary class]] ? prefs[@"EnableLogging"] : nil;
+        if ([value isKindOfClass:[NSNumber class]]) on = [(NSNumber *)value boolValue];
+    } @catch (__unused NSException *e) {}
+    return on;
+}
+
 static void TBTrace(NSString *step) {
     if (step.length == 0) return;
+    if (!TBTraceLoggingOn()) return;
     @try {
         static NSDateFormatter *formatter = nil;
         static dispatch_once_t once;
@@ -199,6 +215,20 @@ static NSString *TBLogReadTail(NSString *path, NSUInteger limit) {
     [out appendFormat:@"插件版本：%@\n", TB_VERSION_STRING];
     [out appendFormat:@"设备：%@ · iOS %@\n", TBLogDeviceModel(), [[UIDevice currentDevice] systemVersion]];
     [out appendFormat:@"导出文件：%@\n", TB_EXPORT];
+
+    // 1.8.0：日志总开关关着时，下面这些内容都是**关闭之前**留下的旧记录。
+    // 不说明的话，用户会以为「关了还在记」，或者拿旧内容当现在的状态。
+    @try {
+        NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:
+                               @"/var/mobile/Library/Preferences/com.zengyong.ios16toolbox.plist"];
+        id logging = [prefs isKindOfClass:[NSDictionary class]] ? prefs[@"EnableLogging"] : nil;
+        BOOL loggingOn = [logging isKindOfClass:[NSNumber class]] ? [logging boolValue] : YES;
+        if (!loggingOn) {
+            [out appendString:@"日志开关：关 —— 插件已经不再写新日志。\n"
+                            @"  下面全是关闭之前的旧内容；想继续排查到设置里打开「启用日志」。\n"];
+        }
+    } @catch (__unused NSException *e) {}
+
     [out appendString:@"\n"];
 
     [out appendString:@"--- 日志文件 ---\n"];

@@ -21,7 +21,7 @@
 // 不带 CFBundleShortVersionString，读不到就退到 1.1.0 —— 之前诊断页显示
 // 「插件版本 1.1.0」就是这么来的。改成一个唯一的编译期常量，主程序 / 设置页
 // / 诊断页都读它，不会再对不上。
-#define TB_VERSION_STRING @"1.7.1"
+#define TB_VERSION_STRING @"1.8.0"
 
 // 设置页要主动发出的一条 Darwin 通知：让桌面立刻重算一次「今天要不要响」。
 #define TB_NOTIFY_WORKDAY_SYNC    @"com.zengyong.ios16toolbox/workdaysync"
@@ -44,6 +44,11 @@
 //   两处都只被设置页与 tbnetd 读写，主程序（桌面/时钟）不关心。
 #define kHolidaySource      @"HolidaySource"
 #define kHolidayCustomURL   @"HolidayCustomURL"
+// 1.8.0 新增：日志总开关（默认开）。
+//   关掉之后 TBLog / TBLogThrottled 直接返回，一个字节都不写；
+//   Safari 的探针计数也不再往桌面报（那是每次开 Safari 几十条通知 + 几十次写盘的开销）。
+//   「插件状态」不受影响：它来自 TBWriteHookStatus，只在进程启动时写一次。
+#define kEnableLogging      @"EnableLogging"
 // ★ 1.4.0：kFloatingDock / kRecentCount 已删除（浮动 Dock 与最近使用图标功能移除）。
 //   偏好 plist 里可能还留着旧值，但已经没有任何代码读它们，也不会影响系统。
 
@@ -206,6 +211,10 @@ FOUNDATION_EXPORT void TBLog(NSString *tag, NSString *format, ...) NS_FORMAT_FUN
 // 同一 key 在 interval 秒内只记一次（hook 级追踪用，避免刷屏）。
 FOUNDATION_EXPORT void TBLogThrottled(NSString *tag, NSString *key, double interval,
                                       NSString *format, ...) NS_FORMAT_FUNCTION(4, 5);
+// 日志总开关（1.8.0）。返回 NO 时上面两个函数直接丢弃、Safari 探针也不再上报。
+// 结果在进程内缓存，收到开关变更通知时失效重读 —— 切换后立刻生效，不用注销。
+FOUNDATION_EXPORT BOOL TBLoggingEnabled(void);
+FOUNDATION_EXPORT void TBLoggingInvalidate(void);
 FOUNDATION_EXPORT NSString *TBLogPath(void);
 FOUNDATION_EXPORT NSString *TBSafariRelayLogPath(void);
 FOUNDATION_EXPORT NSString *TBProcessName(void);

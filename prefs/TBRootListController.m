@@ -63,8 +63,8 @@ extern char **environ;
 #define kAntiThermal        @"AntiThermalDim"     // 禁止发热降亮度 / 降温控
 
 // 行标识：didSelect 靠它认行，和界面文案完全解耦（改文案也不会点错行）
-#define TBRowRespring    @"tb_row_respring"
-#define TBRowRefreshBatt @"tb_row_refreshbattery"
+// ★ 1.8.0：删掉 TBRowRespring / TBRowRefreshBatt —— 对应的两行已经移除。
+//   导航栏的「注销」不走行标识，直接调 tbRespring:，所以不受影响。
 #define TBRowNetworkApps @"tb_row_networkapps"
 #define TBRowLogs        @"tb_row_logs"
 // 1.6.1：「立即检查一次」改成真的联网取数据；另开一页管数据源
@@ -263,7 +263,7 @@ static NSString *TBBatterySummaryCached(BOOL force) {
     @try {
         text = TBBatterySummary();
     } @catch (__unused NSException *e) {
-        text = @"读取电池信息时出现异常，可点上面的「刷新电池数据」重试。";
+        text = @"读取电池信息时出现异常。";
     }
     if (text.length == 0) text = @"读取电池信息失败。";
     gTBBatteryText = text;
@@ -428,7 +428,6 @@ static BOOL TBReadBoolPref(NSString *key) {
 - (void)tb_fetchHolidaysNow;
 - (void)tb_installRespringButton;
 - (UITableView *)tb_tableView;
-- (void)tbRefreshBattery:(id)sender;
 - (void)tbRespring:(id)sender;
 - (void)tb_applyBuiltSpecifiers;
 - (void)tb_registerLifecycleNotifications;
@@ -508,7 +507,8 @@ static NSString *TBRootRefreshStamp(void) {
         // 读取同一份偏好时都靠这两个键定位，属于「写清楚比省事重要」。
         [specifier setProperty:TB_DOMAIN forKey:@"defaults"];
         [specifier setProperty:key forKey:@"key"];
-        [specifier setProperty:@NO forKey:@"default"];
+        // 1.8.0：日志开关的默认值是「开」，其它开关默认「关」。
+        [specifier setProperty:@([key isEqualToString:kEnableLogging]) forKey:@"default"];
         [specifier setProperty:@YES forKey:@"enabled"];
         [specifier setProperty:TB_CHANGED forKey:@"PostNotification"];
         return specifier;
@@ -534,6 +534,7 @@ static NSString *TBRootRefreshStamp(void) {
     if (key.length == 0) return @NO;
 
     BOOL on = NO;
+    BOOL found = NO;
     @try {
         id obj = TBReadPrefFileValue(key);
         if (!obj) {
@@ -541,6 +542,7 @@ static NSString *TBRootRefreshStamp(void) {
             obj = (__bridge_transfer id)CFPreferencesCopyAppValue((__bridge CFStringRef)key,
                                                                   (__bridge CFStringRef)TB_DOMAIN);
         }
+        if (obj) found = YES;
         if ([obj isKindOfClass:[NSNumber class]]) {
             on = [(NSNumber *)obj boolValue];
         } else if ([obj isKindOfClass:[NSString class]]) {
@@ -550,6 +552,12 @@ static NSString *TBRootRefreshStamp(void) {
     } @catch (__unused NSException *e) {
         on = NO;
     }
+
+    // ★ 1.8.0：日志总开关没设过时默认是「开」。
+    //   必须在这里兜住 —— TBLoggingEnabled() 的缺省值就是 YES，
+    //   如果界面读不到就显示「关」，用户会看到「关着但日志还在写」，这个开关就成了假开关。
+    if (!found && [key isEqualToString:kEnableLogging]) return @YES;
+
     return on ? @YES : @NO;
 }
 
@@ -718,19 +726,11 @@ static void TBAppend(NSMutableArray *array, id object) {
 
     if (identifier.length) {
         [tableView deselectRowAtIndexPath:indexPath animated:YES];
-        if ([identifier isEqualToString:TBRowRespring]) {
-            TBRespringSpringBoard();
-            return;
-        }
         if ([identifier isEqualToString:TBRowLogs]) {
             @try {
                 TBLogController *controller = [[TBLogController alloc] init];
                 [self.navigationController pushViewController:controller animated:YES];
             } @catch (__unused NSException *e) {}
-            return;
-        }
-        if ([identifier isEqualToString:TBRowRefreshBatt]) {
-            [self tbRefreshBattery:nil];
             return;
         }
         if ([identifier isEqualToString:TBRowNetworkApps]) {
@@ -833,31 +833,26 @@ static void TBAppend(NSMutableArray *array, id object) {
     NSMutableArray *list = [NSMutableArray array];
 
     // ---------- 顶部信息 ----------
+    // ★ 1.8.0：用户要求去掉每个分组下的说明文字，只留分组标题和开关本身。
+    //   顶部这一行是版本信息（不是介绍），留着 —— 出问题时第一个要问的就是版本号。
     NSString *headerFooter = [NSString stringWithFormat:
-        @"版本 %@ · iOS 16.0 – 16.6.1（Dopamine rootless）\n"
-        @"改动立即保存；标「需注销」的项目需重启一次桌面。", [self tb_version]];
+        @"版本 %@ · iOS 16.0 – 16.6.1（Dopamine rootless）", [self tb_version]];
     TBAppend(list, [self tb_group:@"iOS16 工具箱" footer:headerFooter]);
 
     // ---------- 桌面 ----------
     // ★ 1.4.0：移除「iPad 风格浮动 Dock」与「最近使用图标」两个功能。
-    TBAppend(list, [self tb_group:@"桌面"
-                           footer:@"透明 Dock 改完回到桌面即可看到，不用注销。"]);
+    TBAppend(list, [self tb_group:@"桌面" footer:nil]);
     TBAppend(list, [self tb_switch:@"禁用 App 资源库" key:kDisableAppLibrary]);
     TBAppend(list, [self tb_switch:@"隐藏底部手势横条" key:kHideHomeBar]);
     TBAppend(list, [self tb_switch:@"透明 Dock" key:kTransparentDock]);
 
     // ---------- 控制中心 ----------
-    TBAppend(list, [self tb_group:@"控制中心"
-                           footer:@"开启后按钮会真正断电（等同在设置里关闭），"
-                                  @"而不是只断开当前连接。"]);
+    TBAppend(list, [self tb_group:@"控制中心" footer:nil]);
     TBAppend(list, [self tb_switch:@"真实关闭 Wi-Fi" key:kRealWiFi]);
     TBAppend(list, [self tb_switch:@"真实关闭蓝牙" key:kRealBluetooth]);
 
     // ---------- Safari ----------
-    TBAppend(list, [self tb_group:@"Safari"
-                           footer:@"地址栏不再把输入补全成「标题 — 网址」。"
-                                  @"密码、账户、信用卡填充不受影响。\n"
-                                  @"装好后请从后台彻底关闭 Safari 再打开一次（插件随进程加载）。"]);
+    TBAppend(list, [self tb_group:@"Safari" footer:nil]);
     TBAppend(list, [self tb_switch:@"禁用网址自动补全" key:kDisableAutoFill]);
 
     // ---------- 工作日（含调休）闹钟 ----------
@@ -865,6 +860,9 @@ static void TBAppend(NSMutableArray *array, id object) {
     // 这里只负责总开关与状态显示。1.5.x 的「名称里写工作日」已经废弃。
     // 1.6.1：加一行「节假日数据与数据源」，并把「立即检查一次」换成真的联网获取 ——
     // 原来那一行只让桌面重算，根本不联网，所以看起来永远是「没有数据」。
+    //
+    // ★ 这一组的 footer 保留：它不是介绍，是**当前状态**（今天上不上班、
+    //   有几个闹钟在用、数据到哪一年）。删掉用户就没法确认功能有没有在跑。
     TBAppend(list, [self tb_group:@"工作日（含调休）闹钟" footer:[self tb_workdaySummary]]);
     TBAppend(list, [self tb_switch:@"按法定节假日自动开关" key:kWorkdayAlarm]);
     TBAppend(list, [self tb_button:(gTBRootFetching ? @"正在获取节假日数据…" : @"立即获取节假日数据")
@@ -872,46 +870,35 @@ static void TBAppend(NSMutableArray *array, id object) {
     TBAppend(list, [self tb_button:@"节假日数据与数据源  ›" action:nil id:TBRowHolidayData]);
 
     // ---------- App 联网控制（国行「无线数据」） ----------
-    TBAppend(list, [self tb_group:@"App 联网控制"
-                           footer:@"国行机型自带「设置 → 蜂窝网络 → 无线数据」，"
-                                  @"这里把同样的能力补到所有机型上："
-                                  @"给某个 App 关掉联网，它就断掉蜂窝与 Wi-Fi。"]);
+    TBAppend(list, [self tb_group:@"App 联网控制" footer:nil]);
     TBAppend(list, [self tb_button:@"选择要断网的 App" action:nil id:TBRowNetworkApps]);
 
     // ---------- 电池 ----------
+    // ★ 同样的理由：这一组的 footer 是电池健康状态（循环次数 / 最大容量），
+    //   不是介绍。1.8.0 按用户要求去掉了「刷新电池数据」按钮，这块摘要
+    //   就是电池信息的唯一出口，必须留着。
     TBAppend(list, [self tb_group:@"电池" footer:TBBatterySummaryCached(NO)]);
     // 注意：标题里刻意不写「未知部件 / 重要电池信息」这几个字面量。
     // 设置进程里挂着 UILabel 的兜底过滤（见 Hooks.m），如果本页标题恰好
     // 含那几个词，开关打开时自己这行标题也会被清空 —— 这个坑必须避开。
     TBAppend(list, [self tb_switch:@"隐藏未验证部件与电池提示" key:kHideUnknownPart]);
-    TBAppend(list, [self tb_button:@"刷新电池数据" action:@"tbRefreshBattery:" id:TBRowRefreshBatt]);
 
     // ---------- 性能 ----------
-    TBAppend(list, [self tb_group:@"性能"
-                           footer:@"只做两件事：发热时不压屏幕亮度、不触发 CPU 过热降频。"
-                                  @"做法是接管系统温控服务 thermalmonitord（在它内部把降亮度表"
-                                  @"抹平、把降温动作变空），不改任何系统文件。"
-                                  @"拨完开关约 10 秒生效（后台服务会重启温控服务），"
-                                  @"开关关掉立刻恢复系统原样。"
-                                  @"用没有效果就看诊断页最下面「温控」那一段接管了几项。"]);
+    TBAppend(list, [self tb_group:@"性能" footer:nil]);
     TBAppend(list, [self tb_switch:@"禁止发热降亮度与降频" key:kAntiThermal]);
 
-    // ---------- 维护 ----------
-    TBAppend(list, [self tb_group:@"维护"
-                           footer:@"「注销桌面」只重启 SpringBoard，不丢数据，也不用重新越狱。"
-                                  @"改了「禁用 App 资源库」后用它生效。"]);
-    TBAppend(list, [self tb_button:@"注销桌面" action:@"tbRespring:" id:TBRowRespring]);
-
     // ---------- 诊断 ----------
-    TBAppend(list, [self tb_group:@"诊断"
-                           footer:@"某项功能没生效时先看这里：记录了插件在每个进程里接管了什么。"
-                                  @"可复制、可分享，不用连电脑。"]);
-    TBAppend(list, [self tb_button:@"诊断日志（可复制 / 分享）  ›" action:nil id:TBRowLogs]);
+    // ★ 1.8.0：新增日志总开关。它必须排在「诊断日志」前面 —— 用户先看到
+    //   「原来日志是可以关的」，再决定要不要点进去看。
+    // ★ 1.8.0：删除了「维护 / 注销桌面」整组（用户要求）。导航栏右上角的
+    //   「注销」按钮仍然保留：它是某些改动生效的最后手段，而且不占列表空间。
+    TBAppend(list, [self tb_group:@"诊断" footer:nil]);
+    TBAppend(list, [self tb_switch:@"启用日志" key:kEnableLogging]);
+    TBAppend(list, [self tb_button:@"诊断日志  ›" action:nil id:TBRowLogs]);
 
     // ---------- 页脚 ----------
-    NSString *aboutFooter = [NSString stringWithFormat:
-        @"%@\n"
-        @"只改运行时行为，不写入电池、不改硬件信息，Sileo 卸载即恢复。", TBHookStatusLine()];
+    // ★ 1.8.0：只留「插件状态」这一行。其余说明文字一律去掉。
+    NSString *aboutFooter = TBHookStatusLine();
     TBAppend(list, [self tb_group:nil footer:aboutFooter]);
 
     return list;
@@ -1103,11 +1090,9 @@ static void TBAppend(NSMutableArray *array, id object) {
 
 #pragma mark 按钮动作
 
-- (void)tbRefreshBattery:(id)sender {
-    gTBBatteryStamp = 0;               // 强制重算
-    gTBBatteryText = nil;
-    [self tb_reloadRows];
-}
+// ★ 1.8.0：tbRefreshBattery: 已删除。用户不再需要「刷新电池数据」这一行，
+//   电池摘要仍然每次进页面时按 3 秒缓存重算（TBBatterySummaryCached），
+//   数据一样是新的，只是少了一个手动按钮。
 
 // PSListController 的 self.view 在绝大多数系统版本上就是 UITableView，
 // 但为了不依赖这个假设，再按属性名兜底找一次。
