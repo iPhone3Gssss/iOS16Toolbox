@@ -293,35 +293,12 @@ static NSString *TBLogReadTail(NSString *path, NSUInteger limit) {
                             @"→ 切到 Safari 用一下，再刷新这一页。\n"];
         }
 
-        // 1.2.3：分层接管数（原来只存在于 Safari 自己的日志里，拿不出来）
-        // 1.2.4：改成累计值 —— 之前报的是「本轮新增」，第二轮全是 0，
-        //        把第一轮的 5/4/3/5 覆盖成了 0/0/0/0。
-        // 1.2.6：先算出「真的拦截过几次」再决定怎么解读这四个数字。
+        // 分层接管数（①~③-b）不再单独列出：那几个数字是「某一时刻的快照」，
+        // 而它对用户的唯一意义是「钩子有没有装上」—— 下面「已拦截」的次数
+        // 才是真凭据（拦到过就说明钩子一定装上了）。数字仍写在状态文件里。
         NSDictionary *blocked = [status[@"SafariBlocked"] isKindOfClass:[NSDictionary class]]
                                 ? status[@"SafariBlocked"] : nil;
         NSInteger blockedCount = blocked ? [blocked[@"count"] integerValue] : 0;
-
-        NSDictionary *layers = status[@"SafariLayers"];
-        if ([layers isKindOfClass:[NSDictionary class]] && layers.count) {
-            NSInteger l0 = [layers[@"L0"] integerValue];
-            NSInteger l1 = [layers[@"L1"] integerValue];
-            NSInteger l2 = [layers[@"L2"] integerValue];
-            NSInteger l3 = [layers[@"L3"] integerValue];
-            [out appendFormat:@"分层接管（累计）：① 取数据出口 %ld · ② 地址栏反射 %ld · "
-                                @"③ proxy %ld · ③-b 关键字扫描 %ld\n",
-             (long)l0, (long)l1, (long)l2, (long)l3];
-            if (l0 == 0 && l3 == 0) {
-                if (blockedCount > 0) {
-                    // 1.2.6：有拦截记录就说明钩是装上了的，别拿旧快照吓人。
-                    [out appendString:@"→ 这四个数字只是「某一时刻的快照」：Safari 是沙盒进程，\n"
-                                    @"  分层数量只能靠通知带出来，桌面重启过或漏收一次就会停在旧值。\n"
-                                    @"  已经拦截到补全，说明钩装上了 —— 这里的 0 不代表没钩到。\n"];
-                } else {
-                    [out appendString:@"→ ①和③-b 都是 0：一个补全类都没匹配上，钩的位置不对，\n"
-                                    @"  不是开关的问题（此时「已拦截」也会是 0）。\n"];
-                }
-            }
-        }
 
         // 真的拦住过几次：这才是「功能有没有生效」的硬指标
         if (blocked) {
@@ -331,6 +308,67 @@ static NSString *TBLogReadTail(NSString *path, NSUInteger limit) {
             [out appendString:@"\n→ 在地址栏打字后这个数字应该变大；一直是 0 = 没有被系统调用过。\n"];
         } else {
             [out appendString:@"已拦截网址补全：0 次（还没记录）。在 Safari 地址栏输入几个字母再刷新这里。\n"];
+        }
+    } @catch (__unused NSException *e) {
+        [out appendString:@"读取失败\n"];
+    }
+    [out appendString:@"\n"];
+
+    // ---- 工作日（含调休）闹钟 ----
+    //
+    // 这一节只读桌面写下的结论文件，不自己算。目的很单一：一次就能看出
+    // 「桌面到底跑到哪一步了」—— 开关没开、没有闹钟勾选、读不到闹钟列表、
+    // 还是正常算完了。以前这些全都没有落点，只能靠猜。
+    [out appendString:@"\n--- 工作日（含调休）闹钟 ---\n"];
+    @try {
+        NSDictionary *wd = [NSDictionary dictionaryWithContentsOfFile:
+                            @"/var/mobile/Library/Preferences/com.zengyong.ios16toolbox.workday.plist"];
+        if ([wd isKindOfClass:[NSDictionary class]] && wd.count) {
+            NSString *today = [wd[@"today"] isKindOfClass:[NSString class]] ? wd[@"today"] : @"-";
+            NSString *target = [wd[@"target"] isKindOfClass:[NSString class]] ? wd[@"target"] : @"-";
+            NSString *note = [wd[@"note"] isKindOfClass:[NSString class]] ? wd[@"note"] : nil;
+
+            [out appendFormat:@"今天 %@：%@ · 明天 %@：%@\n",
+             today, [wd[@"todayWorkday"] boolValue] ? @"上班" : @"休息",
+             target, [wd[@"targetWorkday"] boolValue] ? @"上班" : @"休息"];
+            [out appendFormat:@"明天闹钟%@ · 用这个选项的闹钟 %ld 个 · 上次改动 %ld 个\n",
+             [wd[@"alarmOn"] boolValue] ? @"会响" : @"不响",
+             (long)[wd[@"matched"] integerValue], (long)[wd[@"changed"] integerValue]];
+            NSInteger source = [wd[@"prefSource"] integerValue];
+            if (source > 0) {
+                NSString *sourceText = (source == 1) ? @"cfprefsd"
+                                     : (source == 2) ? @"直读 plist 文件（cfprefsd 读不到，已兜底）"
+                                     : @"两条路径都读不到";
+                [out appendFormat:@"「哪些闹钟选了工作日」的读取路径：%@\n", sourceText];
+            }
+
+            if (note.length) [out appendFormat:@"桌面结论：%@\n", note];
+
+            NSNumber *stamp = [wd[@"time"] isKindOfClass:[NSNumber class]] ? wd[@"time"] : nil;
+            if (stamp) {
+                NSDate *at = [NSDate dateWithTimeIntervalSince1970:stamp.doubleValue];
+                [out appendFormat:@"上次计算：%@", [formatter stringFromDate:at]];
+                if ([[NSDate date] timeIntervalSinceDate:at] > 3600) {
+                    [out appendString:@"（超过 1 小时）\n"
+                                    @"→ 结论没变时不会重复写盘，所以时间停在第一次算出这个结论的时候，属正常。\n"];
+                } else {
+                    [out appendString:@"\n"];
+                }
+            }
+            if ([wd[@"matched"] integerValue] == 0) {
+                if (note.length && [note rangeOfString:@"空"].location != NSNotFound) {
+                    [out appendString:@"→ 时钟里勾过了，但桌面看不到这份标记 —— 两个进程之间没传过来，"
+                                    @"所以桌面一个闹钟都没改。\n"];
+                } else {
+                    [out appendString:@"→ 0 个 = 桌面没有找到任何勾选了「工作日（含调休）」的闹钟，"
+                                    @"此时它不会改任何闹钟（也不会报错）。\n"
+                                    @"  先去时钟里勾一次「工作日（含调休）」并点「存储」，再回来看这里。\n"];
+                }
+            }
+        } else {
+            [out appendString:@"桌面还没写下过计算结果。\n"
+                            @"→ 装好插件后桌面启动约 25 秒会算一次；超过 1 分钟仍空白，"
+                            @"说明这一步没跑起来（看主日志有没有「工作日闹钟：…」）。\n"];
         }
     } @catch (__unused NSException *e) {
         [out appendString:@"读取失败\n"];

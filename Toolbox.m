@@ -114,7 +114,7 @@ NSString *TBSafariRelayLogPath(void) {
 }
 
 static NSString *const kTBLogFallbackName = @"iOS16Toolbox.safari.log";
-static const unsigned long long kTBLogLimit = 256 * 1024;
+static const unsigned long long kTBLogLimit = 96 * 1024;
 
 // 递归锁：日志函数会因为「写失败要不要换路径」这类判断层层调用，
 // 普通 NSLock 在极端情况下会把自己锁死。
@@ -1256,10 +1256,17 @@ static void TBOnSafariHookCount(CFNotificationCenterRef center, void *observer, 
         NSString *tail = [full substringFromIndex:
                           MIN((NSUInteger)TB_SAFARI_HOOKSP.length, full.length)];
         NSInteger count = [tail integerValue];
-        if (count > 0) {
-            TBLog(@"safari", @"Safari 报告已接管 %ld 项 hook", (long)count);
-        } else {
-            TBLog(@"safari", @"Safari 报告接管 0 项 —— 插件在，但一个类都没匹配上");
+
+        // 只在数字真的变了时写一行。Safari 会重试好几轮，每轮都报一次同样的数字，
+        // 全写下来就是 18/19/20/…/25 这样一串刷屏，对排查没有任何帮助。
+        static NSInteger lastLogged = -1;
+        if (count != lastLogged) {
+            lastLogged = count;
+            if (count > 0) {
+                TBLog(@"safari", @"Safari 报告已接管 %ld 项 hook", (long)count);
+            } else {
+                TBLog(@"safari", @"Safari 报告接管 0 项 —— 插件在，但一个类都没匹配上");
+            }
         }
         NSString *path = TBHookStatusPath();
         NSMutableDictionary *all = [NSMutableDictionary dictionaryWithContentsOfFile:path];
@@ -1316,8 +1323,8 @@ static void TBOnSafariLayerCount(CFNotificationCenterRef center, void *observer,
         layers[[NSString stringWithFormat:@"L%d", layer]] = @(count);
         all[@"SafariLayers"] = layers;
         [all writeToFile:path atomically:YES];
-
-        TBLog(@"safari", @"Safari 第 %d 层接管 %ld 项", layer, (long)count);
+        // 不再往主日志里写一行：这四层每装一项就发一次通知，日志会被刷满。
+        // 数值已经在上面的 SafariLayers 里，诊断页直接读它。
     } @catch (__unused NSException *e) {}
 }
 
@@ -1465,16 +1472,48 @@ uint64_t TBWorkdayMaskForNextSevenDays(void) {
 // 而且顺带解决了两个进程之间的缓存一致性。
 // ---------------------------------------------------------------------------
 
+// 上一次是从哪条路径读到的（写进状态文件，诊断页显示）。
+//   0 = 还没读过   1 = cfprefsd   2 = 直读 plist 文件   3 = 两条都空
+static int gTBWorkdayPrefSource = 0;
+
 static id TBWorkdayPrefCopy(CFStringRef key) {
     if (!key) return nil;
     CFStringRef domain = (__bridge CFStringRef)TB_WORKDAY_DOMAIN;
+
+    // 只有「哪些闹钟勾了工作日」这一项才值得记录读取路径：
+    // 「muted」这个键本来就常常不存在（没有闹钟被临时静音时），
+    // 把它也算进去会让诊断误报「两条路径都读不到」。
+    BOOL tracking = CFEqual(key, CFSTR("ids"));
+
     id result = nil;
     @try {
         CFPreferencesAppSynchronize(domain);
         CFPropertyListRef value = CFPreferencesCopyAppValue(key, domain);
         if (value) result = (__bridge_transfer id)value;
     } @catch (__unused NSException *e) {}
-    return result;
+    if (result) { if (tracking) gTBWorkdayPrefSource = 1; return result; }
+
+    // ★ 1.6.3 兜底：直接读文件。
+    //
+    //   「哪些闹钟选了工作日（含调休）」是时钟进程写的、桌面进程读的 ——
+    //   两个都是沙盒进程，中间只靠 cfprefsd 这一个自定义域传递。万一
+    //   cfprefsd 只让写方那一侧看见（沙盒策略按 bundle 区分），桌面读到的
+    //   就永远是空集合：功能一声不响地完全不生效，日志里也看不出异常。
+    //
+    //   桌面（SpringBoard）对 /var/mobile/Library/Preferences 有读权限，
+    //   所以文件这一条是通的，从这里读到的值同样可信。
+    @try {
+        NSString *path = [NSString stringWithFormat:
+                          @"/var/mobile/Library/Preferences/%@.plist", TB_WORKDAY_DOMAIN];
+        NSDictionary *file = [NSDictionary dictionaryWithContentsOfFile:path];
+        if ([file isKindOfClass:[NSDictionary class]]) {
+            id value = file[(__bridge NSString *)key];
+            if (value) { if (tracking) gTBWorkdayPrefSource = 2; return value; }
+        }
+    } @catch (__unused NSException *e) {}
+
+    if (tracking) gTBWorkdayPrefSource = 3;
+    return nil;
 }
 
 static void TBWorkdayPrefSet(CFStringRef key, id value) {
@@ -1536,6 +1575,16 @@ void TBWorkdayMarkAlarm(NSString *alarmID, BOOL marked) {
     if (marked) [ids addObject:alarmID];
     else        [ids removeObject:alarmID];
     TBWorkdayPrefSet(CFSTR("ids"), ids);
+
+    // 写完立刻回读一次。沙盒进程写自定义偏好域有可能被静默拒绝，
+    // 那时「点了勾选、界面也对、桌面却什么都不知道」，而且没有任何报错。
+    // 回读是唯一能自己发现这件事的办法（只在标记真变了时才走，不频繁）。
+    @try {
+        if (![TBWorkdayMarkedIDs() containsObject:alarmID]) {
+            TBLogThrottled(@"workday", @"mark-write-failed", 300.0,
+                           @"标记写不进偏好域（写完回读不到）：本进程可能被沙盒挡住");
+        }
+    } @catch (__unused NSException *e) {}
 
     // 立刻让桌面重算：用户点完就在等效果，不能等 30 分钟心跳。
     @try {
@@ -1808,6 +1857,7 @@ void TBWorkdayRecordStatus(NSString *todayKey, BOOL todayWorkday,
         info[@"alarmOn"] = @(alarmOn);
         info[@"matched"] = @(matched);
         info[@"changed"] = @(changed);
+        info[@"prefSource"] = @(gTBWorkdayPrefSource);
         info[@"time"] = @([[NSDate date] timeIntervalSince1970]);
         if ([note isKindOfClass:[NSString class]] && note.length) info[@"note"] = note;
 
@@ -1846,6 +1896,22 @@ static BOOL gTBWorkdayApplying = NO;
 // （标记是保存后 0.6 秒才写的，这一轮可能正好卡在中间）。
 // 连续两轮（≈ 1 小时）都找不到，才当作用户真的删掉了。
 static NSMutableDictionary *gTBWorkdayMiss = nil;
+
+// 时钟进程报过「我勾了某个闹钟」，但桌面一次都没读到过标记。
+static BOOL gTBWorkdaySawMarkNote = NO;
+
+// 三种「提前返回」每 30 分钟都会被走到一次，每轮都写就成了噪音；
+// 但完全不写，出问题时又没法判断卡在哪一步。折中：结论变了才写一行。
+static void TBWorkdayLogState(NSString *state) {
+    static NSString *last = nil;
+    if (state.length == 0) {          // 传 nil = 这一轮正常跑通了，忘掉上次的结论
+        last = nil;
+        return;
+    }
+    if (last && [last isEqualToString:state]) return;
+    last = state;
+    TBLog(@"workday", @"%@", state);
+}
 
 static BOOL TBWorkdayShouldDropID(NSString *alarmID) {
     if (![alarmID isKindOfClass:[NSString class]] || !alarmID.length) return YES;
@@ -1897,12 +1963,16 @@ void TBWorkdayApplyNow(BOOL force) {
             }
             TBWorkdayRecordStatus(todayKey, todayWorkday, nil, NO, NO, 0, 0,
                                   @"开关已关闭，闹钟按周一至周五");
+            TBWorkdayLogState(@"开关未打开：不做自动调整");
             return;
         }
 
         if (ids.count == 0) {
             TBWorkdayRecordStatus(todayKey, todayWorkday, nil, NO, NO, 0, 0,
                                   @"还没有闹钟选择「工作日（含调休）」");
+            TBWorkdayLogState(gTBWorkdaySawMarkNote
+                              ? @"时钟报过勾选，但桌面读到的标记一直是空的（跨进程没同步）"
+                              : @"没有闹钟勾选「工作日（含调休）」：无需调整");
             return;
         }
 
@@ -1920,6 +1990,9 @@ void TBWorkdayApplyNow(BOOL force) {
             }
             TBWorkdayRecordStatus(todayKey, todayWorkday, nil, NO, NO, ids.count, 0,
                                   @"还没读到闹钟列表（会自动重试）");
+            TBWorkdayLogState([NSString stringWithFormat:
+                               @"读不到闹钟列表（manager=%@ · 有 %lu 个勾选）",
+                               mgr ? @"有" : @"无", (unsigned long)ids.count]);
             return;
         }
 
@@ -1993,6 +2066,7 @@ void TBWorkdayApplyNow(BOOL force) {
         TBWorkdayRecordStatus(todayKey, todayWorkday, nextKey, nextWorkday,
                               tomorrowWillRing, matched, changed, note);
 
+        TBWorkdayLogState(nil);   // 正常跑通：清掉上一次的提前返回结论
         TBLogThrottled(@"workday", @"apply", 120.0,
                        @"工作日闹钟：今天 %@(%@) · 明天 %@(%@) · 掩码 0x%llx · 匹配 %ld · 改动 %ld",
                        todayKey, todayWorkday ? @"班" : @"休",
@@ -2007,6 +2081,20 @@ void TBWorkdayApplyNow(BOOL force) {
 
 static void TBOnWorkdaySync(CFNotificationCenterRef center, void *observer, CFStringRef name,
                             const void *object, CFDictionaryRef userInfo) {
+    // 时钟刚说过「我把某个闹钟勾成工作日了」。记下这件事 —— 如果紧接着
+    // 桌面读到的标记还是空的，那就是两个进程之间唯一的接口断了
+    // （cfprefsd 只让写方看见），功能会静默失效，必须能在诊断里看出来。
+    @try {
+        NSString *notification = (__bridge NSString *)name;
+        if (notification.length &&
+            [notification isEqualToString:TB_NOTIFY_WORKDAY_CHANGED] &&
+            TBWorkdayMarkedIDs().count == 0) {
+            gTBWorkdaySawMarkNote = YES;
+            TBLogThrottled(@"workday", @"mark-missing", 600.0,
+                           @"时钟报了勾选，但桌面读到的标记是空的（两条读取路径都空）");
+        }
+    } @catch (__unused NSException *e) {}
+
     TBWorkdayApplyNow(YES);
 }
 
@@ -2033,6 +2121,8 @@ void TBWorkdayStart(void) {
                                         NULL,
                                         CFNotificationSuspensionBehaviorDeliverImmediately);
     } @catch (__unused NSException *e) {}
+
+    TBLog(@"workday", @"工作日闹钟：25 秒后首次计算，之后每 30 分钟一次");
 
     // 首次稍等：桌面刚起来时与 mobiletimerd 的连接还没建好，
     // tbnetd 也可能才刚开始下载节假日数据。

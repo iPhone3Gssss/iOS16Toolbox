@@ -1318,8 +1318,6 @@ static BOOL TBSafariInstallCompletionMethod(Class cls, SEL sel) {
     gTBSafariCompRecs[gTBSafariCompCount].orig = original;
     gTBSafariCompCount++;
     TBSafariRecordDetail(cls, sel, nargs);
-    TBLog(@"safari", @"  接管 -[%s %s]（%u 参数 · block 回调）",
-          class_getName(cls), sel_getName(sel), nargs);
     return YES;
 }
 
@@ -1472,8 +1470,6 @@ static BOOL TBSafariInstallObjHook(Class cls, const char *selName, BOOL nilResul
     gTBSafariObjRecs[gTBSafariObjCount].nilResult = nilResult;
     gTBSafariObjCount++;
     TBSafariRecordDetail(cls, sel, nargs + 2);
-    TBLog(@"safari", @"  接管 -[%s %s]（%u 参数 · 返回对象）",
-          class_getName(cls), selName, nargs + 2);
     return YES;
 }
 
@@ -1531,8 +1527,6 @@ static BOOL TBSafariInstallVoidSetterHook(Class cls, const char *selName) {
     gTBSafariVoidRecs[gTBSafariVoidCount].orig = original;
     gTBSafariVoidCount++;
     TBSafariRecordDetail(cls, sel, 3);
-    TBLog(@"safari", @"  接管 -[%s %s]（void setter · 开关打开时不生效）",
-          class_getName(cls), selName);
     return YES;
 }
 
@@ -1764,12 +1758,6 @@ static BOOL TBInstallSafariCompletionHooks(void) {
 //   方法名」的阶段让设备自己报出真实方法名。现在关键类都已经显式接管，
 //   它的信息价值抵不上启动时那一次全表扫描，直接去掉。
 
-static void TBSafariLogClass(NSString *name) {
-    if (name.length == 0) return;
-    Class klass = objc_getClass(name.UTF8String);
-    TBLog(@"safari", @"类 %@：%@", name, klass ? @"存在" : @"不存在");
-}
-
 // 每一层「累计」接管了多少项。
 //
 // ★ 1.2.4 修正：原来上报的是「本轮新增」。第一轮 5/4/3/5 报得很好，
@@ -1797,13 +1785,6 @@ void TBIInstallSafariHooks(void) {
     if (gTBSafariRound == 1) {
         TBLog(@"safari", @"==== Safari 进程开始安装（%@ · iOS %@）====",
               TBProcessName(), [[UIDevice currentDevice] systemVersion]);
-        TBSafariLogClass(@"URLCompletionProvider");
-        TBSafariLogClass(@"CompletionList");
-        TBSafariLogClass(@"UnifiedField");
-        TBSafariLogClass(@"URLCompletionDatabase");
-        TBSafariLogClass(@"WBSURLCompletionDatabase");
-        TBSafariLogClass(@"SFAutoFillFeatureManager");
-
         BOOL on = TBool(kDisableAutoFill);
         int channel = TBPreferencesChannel();
         TBLog(@"safari", @"开关=%@ · 偏好读取通道=%d（0=读不到 1=CFPreferences 2=任意用户 3=直读 plist 4=通知通道 5=沙盒兜底）",
@@ -1821,23 +1802,17 @@ void TBIInstallSafariHooks(void) {
     NSInteger providerHooks = TBSafariHookProviderLayer();
     attached += providerHooks;
     TBSafariNoteLayer(0, providerHooks);
-    TBLog(@"safari", @"① URLCompletionProvider（取数据的出口）：本轮 %ld 个 · 累计 %ld 个",
-          (long)providerHooks, (long)gTBSafariLayerTotal[0]);
 
     // ①-b 地址栏 UI 层：不让 top hit 被「反射」成完整网址。
     NSInteger fieldHooks = TBSafariHookFieldLayer();
     attached += fieldHooks;
     TBSafariNoteLayer(1, fieldHooks);
-    TBLog(@"safari", @"② UnifiedField（地址栏反射）：本轮 %ld 个 · 累计 %ld 个",
-          (long)fieldHooks, (long)gTBSafariLayerTotal[1]);
 
     // ①-c 兼容层：别的客户端（SafariServices 等）走 proxy / snapshot 的情况。
     //     对 MobileSafari 无效，但留着不冲突、也不改坏任何东西。
     NSInteger clientHooks = TBSafariHookCompletionClasses();
     attached += clientHooks;
     TBSafariNoteLayer(2, clientHooks);
-    TBLog(@"safari", @"③ 跨进程 proxy / snapshot 层：本轮 %ld 个 · 累计 %ld 个",
-          (long)clientHooks, (long)gTBSafariLayerTotal[2]);
 
     // ①-c2 按关键字扫全进程（1.2.2）：类名只要带 CompletionProvider / URLCompletion /
     //      CompletionList / UnifiedField / URLField / AddressField 就接管。
@@ -1845,13 +1820,9 @@ void TBIInstallSafariHooks(void) {
     NSInteger familyHooks = TBSafariHookFamilies();
     attached += familyHooks;
     TBSafariNoteLayer(3, familyHooks);
-    TBLog(@"safari", @"③-b 全进程关键字扫描：本轮 %ld 个 · 累计 %ld 个",
-          (long)familyHooks, (long)gTBSafariLayerTotal[3]);
 
     // ①-d 最底层：进程内 WBSURLCompletionDatabase（provider 下面那道保险）。
-    BOOL dbHooked = TBInstallSafariCompletionHooks();
-    if (dbHooked) attached += 1;
-    TBLog(@"safari", @"④ URLCompletionDatabase（兜底层）：%@", dbHooked ? @"已接管" : @"未装上");
+    if (TBInstallSafariCompletionHooks()) attached += 1;
 
     // ② 表单 / 联系信息自动填充。注意：密码、通行密钥、信用卡相关的 selector
     //    一律跳过（TBSafariIsCredentialSelector），这是明确要求保留的能力。
@@ -1934,10 +1905,6 @@ void TBIInstallSafariHooks(void) {
     }
 
     if (shouldRetry) {
-        if (gTBSafariRound <= 3 || coreReady) {
-            TBLog(@"safari", @"第 %d 轮结束：累计接管 %ld 项，%.0f 秒后重试",
-                  gTBSafariRound, (long)gTBSafariAttachedTotal, (double)delay);
-        }
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay * NSEC_PER_SEC),
                        dispatch_get_main_queue(), ^{
             TBIInstallSafariHooks();
