@@ -891,9 +891,13 @@ void TBIInstallSpringBoardHooks(void) {
     {
         Class defaultsCls = objc_getClass("SBFloatingDockDefaults");
         if (defaultsCls) {
-            total += 2;
-            if (TBHookBOOLGetterEx(defaultsCls, "appLibraryEnabled", NO, kDisableAppLibrary)) attached++;
-            if (TBHookBOOLGetterEx(defaultsCls, "appLibraryEnabled", YES, kDisableAppLibrary)) attached++;
+            // 这个方法在不同系统版本上可能是实例方法、也可能是类方法，两个位置都试。
+            // 但同一个 selector 只会被装上其中一个，所以计数按 1 算 ——
+            // 以前按 2 算，诊断里就永远显示 9/10，看着像漏了一项。
+            total += 1;
+            BOOL onInstance = TBHookBOOLGetterEx(defaultsCls, "appLibraryEnabled", NO, kDisableAppLibrary);
+            BOOL onClass = TBHookBOOLGetterEx(defaultsCls, "appLibraryEnabled", YES, kDisableAppLibrary);
+            if (onInstance || onClass) attached++;
         }
     }
 

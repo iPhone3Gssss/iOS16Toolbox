@@ -675,6 +675,22 @@ void TBStartObservingPreferences(void) {
 BOOL TBHookBOOLGetterEx(Class cls, const char *selName, BOOL asClassMethod, NSString *pref) {
     if (!cls || !selName) return NO;
 
+    // ★ 防重复（1.6.3）：同一个「类 + 方法 + 实例/类方法」只装一次。
+    //
+    //   这个安装器取原始实现用的是 class_getMethodImplementation —— 对同一个
+    //   位置装第二次时，它拿到的「原始实现」就是我们上一次装进去的 block。
+    //   而 block 的逻辑是「开关关着就转调原始实现」，于是开关一关就变成
+    //   block 调自己 → 无限递归 → 栈溢出崩溃。这种崩法只在关掉开关那一刻
+    //   发生，事后极难定位，所以在入口处彻底挡住。
+    static NSMutableSet *hooked = nil;
+    static dispatch_once_t hookedOnce;
+    dispatch_once(&hookedOnce, ^{ hooked = [NSMutableSet set]; });
+    NSString *token = [NSString stringWithFormat:@"%p/%s/%d",
+                       (void *)cls, selName, asClassMethod ? 1 : 0];
+    @synchronized (hooked) {
+        if ([hooked containsObject:token]) return NO;
+    }
+
     SEL sel = sel_registerName(selName);
     Class target = asClassMethod ? object_getClass((id)cls) : cls;
     if (!target) return NO;
@@ -702,6 +718,8 @@ BOOL TBHookBOOLGetterEx(Class cls, const char *selName, BOOL asClassMethod, NSSt
     if (!newIMP) return NO;
 
     class_replaceMethod(target, sel, newIMP, types);
+
+    @synchronized (hooked) { [hooked addObject:token]; }   // 只有真装上了才登记
     return YES;
 }
 
