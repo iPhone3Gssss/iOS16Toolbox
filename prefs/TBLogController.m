@@ -336,10 +336,11 @@ static NSString *TBLogReadTail(NSString *path, NSUInteger limit) {
              (long)[wd[@"matched"] integerValue], (long)[wd[@"changed"] integerValue]];
             NSInteger source = [wd[@"prefSource"] integerValue];
             if (source > 0) {
-                NSString *sourceText = (source == 1) ? @"cfprefsd"
-                                     : (source == 2) ? @"直读 plist 文件（cfprefsd 读不到，已兜底）"
-                                     : @"两条路径都读不到";
-                [out appendFormat:@"「哪些闹钟选了工作日」的读取路径：%@\n", sourceText];
+                NSString *sourceText = (source == 4) ? @"闹钟自身的标记位（正常）"
+                                     : (source == 1) ? @"cfprefsd（旧式 ID 列表）"
+                                     : (source == 2) ? @"直读 plist 文件（旧式 ID 列表）"
+                                     : @"两条旧路径都读不到";
+                [out appendFormat:@"「哪些闹钟选了工作日」的来源：%@\n", sourceText];
             }
 
             if (note.length) [out appendFormat:@"桌面结论：%@\n", note];
@@ -347,7 +348,7 @@ static NSString *TBLogReadTail(NSString *path, NSUInteger limit) {
             NSNumber *stamp = [wd[@"time"] isKindOfClass:[NSNumber class]] ? wd[@"time"] : nil;
             if (stamp) {
                 NSDate *at = [NSDate dateWithTimeIntervalSince1970:stamp.doubleValue];
-                [out appendFormat:@"上次计算：%@", [formatter stringFromDate:at]];
+                [out appendFormat:@"上次状态变化：%@", [formatter stringFromDate:at]];
                 if ([[NSDate date] timeIntervalSinceDate:at] > 3600) {
                     [out appendString:@"（超过 1 小时）\n"
                                     @"→ 结论没变时不会重复写盘，所以时间停在第一次算出这个结论的时候，属正常。\n"];
@@ -356,9 +357,12 @@ static NSString *TBLogReadTail(NSString *path, NSUInteger limit) {
                 }
             }
             if ([wd[@"matched"] integerValue] == 0) {
-                if (note.length && [note rangeOfString:@"空"].location != NSNotFound) {
-                    [out appendString:@"→ 时钟里勾过了，但桌面看不到这份标记 —— 两个进程之间没传过来，"
-                                    @"所以桌面一个闹钟都没改。\n"];
+                if (note.length && [note rangeOfString:@"闹钟列表"].location != NSNotFound) {
+                    [out appendString:@"→ 桌面还没读到系统闹钟列表（与 mobiletimerd 的连接没建好），"
+                                    @"它会自动重试；过一分钟再刷新这里。\n"];
+                } else if (note.length && [note rangeOfString:@"标记位"].location != NSNotFound) {
+                    [out appendString:@"→ 时钟里勾过了，但闹钟上没有标记位 —— 那次保存可能没成功。\n"
+                                    @"  回时钟重新勾一次「工作日（含调休）」并点「存储」。\n"];
                 } else {
                     [out appendString:@"→ 0 个 = 桌面没有找到任何勾选了「工作日（含调休）」的闹钟，"
                                     @"此时它不会改任何闹钟（也不会报错）。\n"

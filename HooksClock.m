@@ -13,10 +13,16 @@
 //    MTAAlarmEditSettingViewController  重复页（原生 7 行，勾选式）
 //    MTAAlarmEditViewController         编辑页「重复」摘要 + 保存/取消
 //
+//  1.6.4 起**标记就写在闹钟自己的 repeatSchedule 第 20 位上**（TB_WORKDAY_FLAG）：
+//    以前是「时钟把 ID 写进自定义偏好域，桌面再去读」，而时钟是沙盒进程，
+//    它写的东西桌面根本读不到（1.6.3 诊断里 matched 一直是 0，闹钟从没被调整过）。
+//    改成写进闹钟本身之后，两边读的是同一份数据，不需要任何跨进程传递，
+//    而且「关掉 App 再打开」「重启」都不会丢。
+//
 //  1.6.2 起**不再**改写时钟列表里那行「重复：周一、周二…」：
 //    · 那行本来就是 repeatSchedule 的真实翻译，掩码修对之后它显示的就是
-//      真正会响的那几天（工作日就是「周一 周二 周三 周四 周五」），
-//      比糊一句「工作日（含调休）」更诚实，也不再多一个热路径 hook。
+//      真正会响的那几天（工作日就是「每个工作日」），比糊一句「工作日（含调休）」
+//      更诚实，也不再多一个热路径 hook。
 //
 //  这些类名在 iOS 14 ~ 17 的时钟 App 里是一致的（iOS 14 的 class-dump 与
 //  iOS 17.6.1 的反编译都核对过）。任何一个类/方法找不到就跳过，
@@ -110,6 +116,16 @@ static void TBClockCommitSnapshot(NSArray *marks, NSArray *unmarks) {
     for (NSString *aid in marks) TBWorkdayMarkAlarm(aid, YES);
     for (NSString *aid in unmarks) TBWorkdayMarkAlarm(aid, NO);
     TBClockInvalidateIDs();
+
+    // 标记位已经随闹钟存进 mobiletimerd 了，通知一下桌面立刻重算。
+    // （ID 列表没变化时 TBWorkdayMarkAlarm 会提前返回、不发通知，所以这里补一次；
+    //   重复发没有副作用：桌面重算一次发现不用改就不动。）
+    @try {
+        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+                                             (__bridge CFStringRef)TB_NOTIFY_WORKDAY_CHANGED,
+                                             NULL, NULL, true);
+    } @catch (__unused NSException *e) {}
+
     TBLog(@"clock", @"已提交本次编辑的「工作日（含调休）」改动（%lu 增 / %lu 减）",
           (unsigned long)marks.count, (unsigned long)unmarks.count);
 }
@@ -148,13 +164,24 @@ static NSString *TBClockAlarmID(id alarm) {
     return nil;
 }
 
-// 「这个闹钟现在是工作日模式吗」—— 已保存的标记 + 本次编辑还没保存的改动。
+static uint64_t TBClockAlarmRepeat(id alarm) {
+    if (!alarm) return 0;
+    @try {
+        SEL sel = NSSelectorFromString(@"repeatSchedule");
+        if (![alarm respondsToSelector:sel]) return 0;
+        return ((uint64_t (*)(id, SEL))objc_msgSend)(alarm, sel);
+    } @catch (__unused NSException *e) {}
+    return 0;
+}
+
+// 「这个闹钟现在是工作日模式吗」—— 先看闹钟自己身上的标记位（主要通道），
+// 再看已保存的旧式 ID 列表（1.6.3 及以前的兼容），最后叠加本次编辑还没保存的改动。
 static BOOL TBClockIsWorkdayAlarm(id alarm) {
     NSString *aid = TBClockAlarmID(alarm);
-    if (!aid.length) return NO;
     if (TBClockPendingIsMark(aid)) return YES;
     if (TBClockPendingIsUnmark(aid)) return NO;
-    return [TBClockIDs() containsObject:aid];
+    if (TBClockAlarmRepeat(alarm) & TB_WORKDAY_FLAG) return YES;
+    return (aid.length && [TBClockIDs() containsObject:aid]);
 }
 
 static void TBClockSetRepeatOn(id alarm, uint64_t mask) {
@@ -238,20 +265,24 @@ static void tb_settingSelect(id self, SEL _cmd, UITableView *tableView, NSIndexP
                 BOOL wasMarked = TBClockIsWorkdayAlarm(alarm);
 
                 if (wasMarked) {
-                    // 退出：重复清空（用户下次进来就是普通闹钟）
+                    // 退出：重复清空（用户下次进来就是普通闹钟）。
+                    // 标记位跟着掩码一起清零 —— 桌面看不到标记就不再管这个闹钟。
                     @try { [self setValue:@0 forKey:@"repeatSchedule"]; } @catch (__unused NSException *e) {}
                     TBClockSetRepeatOn(alarm, 0);
                     TBClockPendingSet(alarmID, NO);
                 } else {
-                    // 进入：先给「周一至周五」的底子；桌面收到通知后会按节假日
-                    // 重算成未来 7 天的窗口（这一步在保存之后才会发生）。
-                    // 0x1F = bit0~bit4 = 周一~周五（周一是 bit0，别写成 0x3E）。
-                    @try { [self setValue:@0x1F forKey:@"repeatSchedule"]; } @catch (__unused NSException *e) {}
-                    TBClockSetRepeatOn(alarm, 0x1F);
+                    // 进入：先给「周一至周五 + 标记位」的底子；桌面收到通知后会按
+                    // 节假日重算成未来 7 天的窗口（这一步在保存之后才会发生）。
+                    // 0x1F = bit0~bit4 = 周一~周五（周一是 bit0，别写成 0x3E）；
+                    // 0x100000 是给桌面认的标记位，iOS 自己不读这一位。
+                    uint64_t base = TB_WORKDAY_MASK_WEEKDAYS | TB_WORKDAY_FLAG;
+                    @try { [self setValue:@(base) forKey:@"repeatSchedule"]; } @catch (__unused NSException *e) {}
+                    TBClockSetRepeatOn(alarm, base);
                     if (alarmID.length) {
                         TBClockPendingSet(alarmID, YES);
                     } else {
-                        TBLog(@"clock", @"这个闹钟没有 alarmIDString，无法记住「工作日（含调休）」");
+                        // 没有 ID 也能用：标记在闹钟身上，不再依赖 ID。
+                        TBLog(@"clock", @"这个闹钟没有 alarmIDString，仍按标记位记住「工作日（含调休）」");
                     }
                 }
 

@@ -21,7 +21,7 @@
 // 不带 CFBundleShortVersionString，读不到就退到 1.1.0 —— 之前诊断页显示
 // 「插件版本 1.1.0」就是这么来的。改成一个唯一的编译期常量，主程序 / 设置页
 // / 诊断页都读它，不会再对不上。
-#define TB_VERSION_STRING @"1.6.3"
+#define TB_VERSION_STRING @"1.6.4"
 
 // 设置页要主动发出的一条 Darwin 通知：让桌面立刻重算一次「今天要不要响」。
 #define TB_NOTIFY_WORKDAY_SYNC    @"com.zengyong.ios16toolbox/workdaysync"
@@ -129,8 +129,29 @@ FOUNDATION_EXPORT void TBNoteSafariLayerCount(int layer, NSInteger count);
 //   names: { "2026-01-01": "元旦" } }   ← names 只给界面显示，判定逻辑不读它。
 // 桌面只读 days；多出来的 names 和别的年份的日期都不会影响它。
 #define TB_WORKDAY_STATUS_PATH @"/var/mobile/Library/Preferences/com.zengyong.ios16toolbox.workday.plist"
-// 标记集合走 cfprefsd 而不是直接读写文件：时钟 App 是沙盒进程，
-// 直接开 /var/mobile/Library/Preferences 下的文件会被拒，而 cfprefsd 不受这个限制。
+// ★ 1.6.4：标记不再靠两个进程传值，直接放在**闹钟自己身上** —— repeatSchedule
+//   的第 20 位（0x100000）。
+//
+//   1.6.0 ~ 1.6.3 走的是「时钟写 ID 列表 → cfprefsd 自定义域 → 桌面读」。实测
+//   这条路是断的：时钟是沙盒进程，它写自定义域只会落进自己的容器，桌面读到的
+//   永远是空集合（1.6.3 的诊断里 prefSource = 3、matched = 0），于是「勾了等于
+//   没勾」，桌面一个闹钟都没改。
+//
+//   而 repeatSchedule 是跟闹钟一起存在 mobiletimerd 里的：时钟改了它，桌面从
+//   -alarms 读回来就是同一份数据，中间不需要任何沙盒跨越。
+//
+//   为什么可以用高位：iOS 只读低 7 位（周一 bit0 … 周日 bit6）——重复页的 7 行、
+//   列表里「周一 周二…」的摘要、下一次响铃的计算，全部只看 0x7F。高位没有任何
+//   代码读，写进去既不改变显示也不影响响铃，却能稳定地把「这个闹钟按工作日排程」
+//   这件事存下来。
+#define TB_WORKDAY_FLAG          0x100000ULL
+#define TBWorkdayHasFlag(m)      (((m) & TB_WORKDAY_FLAG) != 0)
+
+// 「周一至周五」的掩码：0x1F = bit0~bit4 = 周一~周五。
+// （1.6.1 用的是 0x3E，那是按错位的映射算出来的，实际是「周二~周六」。）
+#define TB_WORKDAY_MASK_WEEKDAYS 0x1FULL
+
+// 1.6.3 及以前的 ID 列表通道，保留只作兜底（时钟那边仍然会写，读不到也无所谓）。
 #define TB_WORKDAY_DOMAIN        @"com.zengyong.ios16toolbox.workdayalarms"
 // 时钟 App 点完「工作日（含调休）」立刻让桌面重算一次（不用等 30 分钟心跳）。
 #define TB_NOTIFY_WORKDAY_CHANGED @"com.zengyong.ios16toolbox/workdaychanged"
