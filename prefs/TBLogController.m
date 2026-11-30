@@ -375,6 +375,13 @@ static NSString *TBLogReadTail(NSString *path, NSUInteger limit) {
                     [out appendString:@"\n"];
                 }
             }
+            if ([wd[@"matched"] integerValue] > 0 && ![wd[@"alarmOn"] boolValue] &&
+                [wd[@"targetWorkday"] boolValue]) {
+                // 明天是工作日、也确实勾了「工作日（含调休）」，却不会响 ——
+                // 只剩一种解释：那条闹钟自己的开关被关掉了（插件不会替你打开）。
+                [out appendString:@"→ 闹钟本身的开关是关着的（插件不会替你打开你手动关掉的闹钟）。\n"
+                                @"  到时钟里把它右边的开关打开即可。\n"];
+            }
             if ([wd[@"matched"] integerValue] == 0) {
                 if (note.length && [note rangeOfString:@"闹钟列表"].location != NSNotFound) {
                     [out appendString:@"→ 桌面还没读到系统闹钟列表（与 mobiletimerd 的连接没建好），"

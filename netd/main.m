@@ -553,21 +553,18 @@ static NSArray<NSString *> *TBReadBlockedList(void) {
     return clean;
 }
 
-static void TBWriteStatus(NSInteger blocked, NSInteger allowed, BOOL ok, NSString *note) {
+static void TBWriteStatus(NSInteger blocked, BOOL ok, NSString *note) {
     @try {
+        // 1.6.6：只写真正有意义的字段。
+        // 以前的 allowed / logrelay / containers / safarilogs 现在永远是 0：
+        //   · allowed 是 1.6.1 那套「按 App 放行」留下的，NECP 改造后没有对应概念；
+        //   · 后三个是「扫容器转发 Safari 日志」的计数，已证实本机永远扫到 0 个容器。
+        // 一直显示 0 会让人以为是坏了，所以不再写进状态。
         NSDictionary *status = @{
             @"updated":  @([[NSDate date] timeIntervalSince1970]),
             @"blocked":  @(blocked),
-            @"allowed":  @(allowed),
             @"ok":       ok ? @YES : @NO,
-            @"note":     note.length ? note : @"",
-            // 最近一次把 Safari 日志搬到共享路径的时间（0 = 还没搬过）
-            @"logrelay": @(gLastRelay),
-            // 本服务能看到多少个 App 容器 / 其中几个有 Safari 日志文件。
-            // 装了插件并打开过 Safari 之后，containers 应该 > 0；
-            // 如果 containers 一直是 0，说明是本服务读不到容器，而不是 Safari 没写。
-            @"containers": @(gLastScanCount),
-            @"safarilogs": @(gLastSeeCount)
+            @"note":     note.length ? note : @""
         };
         [status writeToFile:TB_STATUS_PATH atomically:YES];
         // 这条文件是给「设置」进程读的，权限必须是 mobile 可读。
@@ -603,7 +600,7 @@ static void TBSyncPolicies(NSMutableSet<NSString *> *applied) {
         [applied addObjectsFromArray:wanted];
     }
 
-    TBWriteStatus(count, 0, ok, note ?: (ok ? @"已同步" : @"网络策略不可用"));
+    TBWriteStatus(count, ok, note ?: (ok ? @"已同步" : @"网络策略不可用"));
 }
 
 // ---------------------------------------------------------------------------
@@ -983,7 +980,7 @@ int main(int argc, char *argv[]) {
 
         // 策略接口是否可用，直接写在状态里 —— 用户/我们都不用猜。
         BOOL available = (TBPolicySessionCreate() != nil);
-        TBWriteStatus(applied.count, 0, available,
+        TBWriteStatus(applied.count, available,
                       available ? @"后台服务已就绪"
                                 : (gPolicyNote ?: @"网络策略不可用"));
 
@@ -1016,7 +1013,7 @@ int main(int argc, char *argv[]) {
                 TBRelaySafariLogs();
                 TBPublishToolboxState();   // 状态自愈：就算某次通知丢了，30 秒内对齐
                 TBWorkdayRefreshIfNeeded(NO);   // 数据过期才真的联网
-                TBWriteStatus(applied.count, 0, gPoliciesReady,
+                TBWriteStatus(applied.count, gPoliciesReady,
                               gPoliciesReady ? @"心跳" : (gPolicyNote ?: @"网络策略不可用"));
             });
         CFRunLoopAddTimer(CFRunLoopGetCurrent(), timer, kCFRunLoopDefaultMode);

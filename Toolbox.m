@@ -161,6 +161,17 @@ static BOOL TBLogAppend(NSString *path, NSData *data) {
     return ok;
 }
 
+// 磁盘上这份日志现在有多大。
+// 1.6.6：以前 gTBLogBytes 只统计「本进程写进去的字节」，每个进程都从 0 起算，
+// 几个进程（桌面 / 设置 / 时钟 / 后台服务）一起往同一个文件追加，
+// 就永远碰不到上限 —— 真机上长到 109KB，比 96KB 的上限还大一截。
+// 首次落盘时按真实文件大小起算，上限才是真的上限。
+static unsigned long long TBLogFileSize(NSString *path) {
+    NSDictionary *attr = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil];
+    id size = [attr isKindOfClass:[NSDictionary class]] ? attr[NSFileSize] : nil;
+    return [size isKindOfClass:[NSNumber class]] ? [size unsignedLongLongValue] : 0;
+}
+
 // 超过上限就把前一半丢掉，只留最近的内容：日志是给用户看的，不能无限长大。
 static void TBLogRotateIfNeeded(NSString *path) {
     if (gTBLogBytes < kTBLogLimit) return;
@@ -223,7 +234,9 @@ void TBLog(NSString *tag, NSString *format, ...) {
         if (!gTBLogActualPath) {
             if (TBLogAppend(TBLogPath(), data)) {
                 gTBLogActualPath = TBLogPath();
-                gTBLogBytes = data.length;
+                // 按磁盘上的真实大小起算，往上加才可能触到上限。
+                unsigned long long existing = TBLogFileSize(gTBLogActualPath);
+                gTBLogBytes = existing ? existing : data.length;
                 return;
             }
             // 写不进主日志的进程（沙盒 App）走这条：写到自己的 tmp，等 tbnetd 转发。
@@ -234,7 +247,8 @@ void TBLog(NSString *tag, NSString *format, ...) {
                 NSString *fallback = [NSTemporaryDirectory() stringByAppendingPathComponent:kTBLogFallbackName];
                 if (TBLogAppend(fallback, data)) {
                     gTBLogActualPath = fallback;
-                    gTBLogBytes = data.length;
+                    unsigned long long existing = TBLogFileSize(gTBLogActualPath);
+                    gTBLogBytes = existing ? existing : data.length;
                     return;
                 }
             }
@@ -1275,17 +1289,25 @@ static void TBOnSafariHookCount(CFNotificationCenterRef center, void *observer, 
                           MIN((NSUInteger)TB_SAFARI_HOOKSP.length, full.length)];
         NSInteger count = [tail integerValue];
 
-        // 只在数字真的变了时写一行。Safari 会重试好几轮，每轮都报一次同样的数字，
-        // 全写下来就是 18/19/20/…/25 这样一串刷屏，对排查没有任何帮助。
-        static NSInteger lastLogged = -1;
-        if (count != lastLogged) {
-            lastLogged = count;
+        // 日志只写「装完之后」的那一个数字。
+        // Safari 是按需分批装 hook 的：18→19→…→35，每装一批报一次，
+        // 直接写就是十几行刷屏（1.6.5 每开一次 Safari 都刷一遍），
+        // 而真正有意义的只有最后一个数字。
+        // 防抖窗口给足 60 秒：Safari 的装配间隔实测 2~10 秒，窗口太短等于没防抖。
+        // 期间又来了新数字就作废这一次，由最后一次自己写。
+        // 状态文件仍然每次都写 —— 诊断页的「读到于」要准，不靠这行日志。
+        static NSUInteger settleToken = 0;
+        settleToken++;
+        NSUInteger myToken = settleToken;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (myToken != settleToken) return;      // 又来新数字了，交给它写
             if (count > 0) {
                 TBLog(@"safari", @"Safari 报告已接管 %ld 项 hook", (long)count);
             } else {
                 TBLog(@"safari", @"Safari 报告接管 0 项 —— 插件在，但一个类都没匹配上");
             }
-        }
+        });
         NSString *path = TBHookStatusPath();
         NSMutableDictionary *all = [NSMutableDictionary dictionaryWithContentsOfFile:path];
         if (!all) all = [NSMutableDictionary dictionary];
@@ -2291,6 +2313,9 @@ void TBWorkdayApplyNow(BOOL force) {
 
         NSMutableArray *muted = [TBWorkdayMutedIDs() mutableCopy];
         NSInteger matched = (NSInteger)targets.count, changed = 0;
+        // 勾了「工作日」还不够：闹钟自己的开关是关的，它一样不会响。
+        // 诊断里「明天会不会响」必须把这一点算进去，否则会给出错误的安心感。
+        BOOL anyEnabled = NO;
 
         for (NSUInteger i = 0; i < targets.count; i++) {
             id alarm = targets[i];
@@ -2307,6 +2332,8 @@ void TBWorkdayApplyNow(BOOL force) {
             BOOL needEnabled = (wantEnabled != enabled);
             // 只比低 7 位：留不住的标记位不该让它每轮都「变了」。
             BOOL needMask = ((current & TB_WORKDAY_MASK_ALL) != (mask & TB_WORKDAY_MASK_ALL));
+            // 这一轮结束后它到底开没开（用户自己关掉的，我们不去动）
+            if (needEnabled ? wantEnabled : enabled) anyEnabled = YES;
             if (!needEnabled && !needMask) continue;
 
             __block uint64_t maskCopy = mask;
@@ -2333,12 +2360,16 @@ void TBWorkdayApplyNow(BOOL force) {
         NSDate *next = [cal dateByAddingUnit:NSCalendarUnitDay value:1 toDate:now options:0];
         NSString *nextKey = TBWorkdayDateKey(next);
         BOOL nextWorkday = TBWorkdayIsWorkday(next, days);
-        // 「明天到底会不会响」= 明天那个 weekday 的位是不是 1（假期里一律不响）
-        BOOL tomorrowWillRing = !allOff && ((window & TBWorkdayWeekdayBit(next)) != 0);
+        // 「明天到底会不会响」= 明天那个 weekday 的位是 1（假期里一律不响），
+        // 并且这条闹钟自己的开关是打开的 —— 位对了但开关关着，一样不响。
+        BOOL tomorrowWillRing = !allOff && anyEnabled &&
+                                ((window & TBWorkdayWeekdayBit(next)) != 0);
 
         NSString *note;
         if (allOff) {
             note = @"假期中：未来 7 天都不响，已临时静音";
+        } else if (!anyEnabled) {
+            note = @"勾了「工作日（含调休）」，但闹钟开关是关的（不会响）";
         } else if (changed > 0) {
             note = [NSString stringWithFormat:@"已按节假日调整 %ld 个闹钟", (long)changed];
         } else {
