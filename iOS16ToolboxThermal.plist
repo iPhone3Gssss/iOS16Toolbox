@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Filter</key>
+	<dict>
+		<!--
+		  只注入温控服务。
+
+		  发热降亮度、CPU 过热降频都是 thermalmonitord 算完再通知出去的，
+		  桌面进程里压 thermalLevel 根本压不到源头（1.6.6 及以前的真机诊断
+		  证明：桌面那 10 个 SBThermalController 目标一个都没匹配上）。
+		  所以这件事只能在温控服务里做。
+
+		  用可执行文件名匹配：这个守护进程没有 bundle id。
+		-->
+		<key>Executables</key>
+		<array>
+			<string>thermalmonitord</string>
+		</array>
+	</dict>
+</dict>
+</plist>

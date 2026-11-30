@@ -286,7 +286,9 @@ static NSString *TBHookStatusLine(void) {
         NSInteger prefs = [all[@"Preferences"][@"attached"] integerValue];
         NSInteger safari = [all[@"Safari"][@"attached"] integerValue];
         NSInteger safariHits = [all[@"SafariBlocked"][@"count"] integerValue];
-        NSInteger thermal = [all[@"Thermal"][@"attached"] integerValue];
+        // 1.7.0：发热降频 / 降亮度改成在温控服务里接管，桌面那份 Thermal 只剩
+        // 「本进程读数」，显示它只会被误解成「温控已经生效」，所以改看这份。
+        NSInteger thermalDaemon = [all[@"ThermalDaemon"][@"count"] integerValue];
         NSInteger battery = [all[@"Battery"][@"attached"] integerValue];
         NSInteger parts = [all[@"SystemHealth"][@"attached"] integerValue];
 
@@ -297,7 +299,7 @@ static NSString *TBHookStatusLine(void) {
         // 这个计数只在「Safari 真的被拦下过一次补全请求」时才出现：
         // 地址栏输入几个字母再回来看，数字变大就说明钩对了位置。
         if (safariHits > 0) [line appendFormat:@" · 已拦截网址补全 %ld 次", (long)safariHits];
-        if (thermal > 0) [line appendFormat:@" · 温控 %ld 项", (long)thermal];
+        if (thermalDaemon > 0) [line appendFormat:@" · 温控服务 %ld 项", (long)thermalDaemon];
         if (battery > 0) [line appendFormat:@" · 电池页 %ld 项", (long)battery];
         if (parts > 0)   [line appendFormat:@" · 部件页 %ld 项", (long)parts];
 
@@ -886,10 +888,13 @@ static void TBAppend(NSMutableArray *array, id object) {
 
     // ---------- 性能 ----------
     TBAppend(list, [self tb_group:@"性能"
-                           footer:@"开启后不再因发热压亮度、弹温控告警。"
-                                  @"CPU 的硬件降频由内核决定，插件不涉及。"
-                                  @"改完建议注销一次桌面。"]);
-    TBAppend(list, [self tb_switch:@"禁止发热降亮度（温控抑制）" key:kAntiThermal]);
+                           footer:@"只做两件事：发热时不压屏幕亮度、不触发 CPU 过热降频。"
+                                  @"做法是接管系统温控服务 thermalmonitord（在它内部把降亮度表"
+                                  @"抹平、把降温动作变空），不改任何系统文件。"
+                                  @"拨完开关约 10 秒生效（后台服务会重启温控服务），"
+                                  @"开关关掉立刻恢复系统原样。"
+                                  @"用没有效果就看诊断页最下面「温控」那一段接管了几项。"]);
+    TBAppend(list, [self tb_switch:@"禁止发热降亮度与降频" key:kAntiThermal]);
 
     // ---------- 维护 ----------
     TBAppend(list, [self tb_group:@"维护"

@@ -10,13 +10,25 @@ INSTALL_TARGET_PROCESSES = SpringBoard
 
 include $(THEOS)/makefiles/common.mk
 
-TWEAK_NAME = iOS16Toolbox
+TWEAK_NAME = iOS16Toolbox iOS16ToolboxThermal
 # 全部手写 hook，不用 Logos，因此也不链接 CydiaSubstrate：
 # 只依赖系统库，Dopamine/ellekit 上加载成功率最高。
 iOS16Toolbox_FILES = Tweak.m Toolbox.m Hooks.m HooksClock.m
 iOS16Toolbox_CFLAGS = -fobjc-arc
 iOS16Toolbox_FRAMEWORKS = Foundation UIKit IOKit
 iOS16Toolbox_LIBRARIES =
+
+# ---------------------------------------------------------------------------
+# 温控服务专用 dylib（1.7.0）
+#
+# 只注入 thermalmonitord，只做「不降亮度 / 不降频」两件事。
+# 刻意拆成独立一份：主 dylib 链接了 UIKit，而把 UIKit 拖进系统守护进程
+# 既没必要，也会平白增加崩溃面。这一份只链接 Foundation。
+# 过滤器见 iOS16ToolboxThermal.plist（Executables = thermalmonitord）。
+# ---------------------------------------------------------------------------
+iOS16ToolboxThermal_FILES = thermal/ThermalDaemon.m
+iOS16ToolboxThermal_CFLAGS = -fobjc-arc
+iOS16ToolboxThermal_FRAMEWORKS = Foundation
 
 include $(THEOS_MAKE_PATH)/tweak.mk
 
@@ -75,6 +87,11 @@ after-stage::
 	@if [ -f "$(THEOS_PROJECT_DIR)/debian/prerm" ]; then \
 		cp "$(THEOS_PROJECT_DIR)/debian/prerm" "$(THEOS_STAGING_DIR)/DEBIAN/prerm"; \
 		chmod 755 "$(THEOS_STAGING_DIR)/DEBIAN/prerm"; \
+	fi
+	@# 1.7.0：卸载后让温控服务重新加载一次（丢掉内存里的 hook）
+	@if [ -f "$(THEOS_PROJECT_DIR)/debian/postrm" ]; then \
+		cp "$(THEOS_PROJECT_DIR)/debian/postrm" "$(THEOS_STAGING_DIR)/DEBIAN/postrm"; \
+		chmod 755 "$(THEOS_STAGING_DIR)/DEBIAN/postrm"; \
 	fi
 	@# 用 ldid 签名（本机 ~/bin/ldid 已是 Procursus 真 ldid v2.1.5）。
 	@# ★ 绝对不要用 macOS 的 codesign：它给 arm64e 切片生成的 adhoc 签名

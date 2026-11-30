@@ -21,7 +21,7 @@
 // 不带 CFBundleShortVersionString，读不到就退到 1.1.0 —— 之前诊断页显示
 // 「插件版本 1.1.0」就是这么来的。改成一个唯一的编译期常量，主程序 / 设置页
 // / 诊断页都读它，不会再对不上。
-#define TB_VERSION_STRING @"1.6.6"
+#define TB_VERSION_STRING @"1.7.0"
 
 // 设置页要主动发出的一条 Darwin 通知：让桌面立刻重算一次「今天要不要响」。
 #define TB_NOTIFY_WORKDAY_SYNC    @"com.zengyong.ios16toolbox/workdaysync"

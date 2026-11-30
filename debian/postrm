@@ -1,0 +1,14 @@
+#!/bin/sh
+# 卸载后脚本（1.7.0 新增）。
+#
+# 温控抑制是「把 dylib 注入温控服务」实现的：dylib 文件删掉之后，
+# 已经跑着的 thermalmonitord 内存里还留着那些 hook。让它重新起一次，
+# 就回到系统原样了 —— 不用重启设备，也不会影响其它任何功能。
+#
+# 失败也不阻塞卸载。
+
+set +e
+
+killall -9 thermalmonitord 2>/dev/null
+
+exit 0

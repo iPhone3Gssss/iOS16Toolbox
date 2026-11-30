@@ -234,6 +234,79 @@ static NSString *TBLogReadTail(NSString *path, NSUInteger limit) {
     }
     [out appendString:@"\n"];
 
+    // -----------------------------------------------------------------
+    // 温控（1.7.0）
+    //
+    // 这一节存在的唯一理由是：这个功能平时看不出来（冬天不热，永远不会
+    // 触发降频），用户没法用体感验证。所以必须有一个数字能自证「接管了」。
+    // 数字来自温控服务里的 dylib：它装了几项 hook 就报几（走 Darwin 通知）。
+    // -----------------------------------------------------------------
+    [out appendString:@"--- 温控（发热降频 / 降亮度） ---\n"];
+    @try {
+        NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:
+                               @"/var/mobile/Library/Preferences/com.zengyong.ios16toolbox.plist"];
+        BOOL on = [prefs isKindOfClass:[NSDictionary class]] ? [prefs[@"AntiThermalDim"] boolValue] : NO;
+        [out appendFormat:@"开关：%@\n", on ? @"开" : @"关"];
+
+        NSDictionary *status = [NSDictionary dictionaryWithContentsOfFile:TB_STATUS_LOG];
+        NSDictionary *daemon = [status isKindOfClass:[NSDictionary class]] ? status[@"ThermalDaemon"] : nil;
+        BOOL hasRecord = [daemon isKindOfClass:[NSDictionary class]];
+        NSInteger mask = hasRecord ? [daemon[@"mask"] integerValue] : 0;
+        NSInteger count = hasRecord ? [daemon[@"count"] integerValue] : 0;
+        NSDictionary *netd = [NSDictionary dictionaryWithContentsOfFile:TB_NETD_LOG];
+        NSDictionary *netdDict = [netd isKindOfClass:[NSDictionary class]] ? netd : nil;
+
+        // 开关关着的时候不显示接管记录：那条记录是「上次开着时」的，
+        // 摆在这里只会让人以为功能还在生效。开关关着 = 系统原样，一句话说完。
+        if (!on) {
+            [out appendString:@"温控服务（thermalmonitord）：未接管（开关关着）\n"
+                            @"→ 系统温控完全原样，这是默认状态，不影响任何功能。\n"];
+        } else {
+            if (hasRecord) {
+                NSDate *at = [NSDate dateWithTimeIntervalSince1970:[daemon[@"time"] doubleValue]];
+                [out appendFormat:@"温控服务（thermalmonitord）：已接管 %ld 项 · %@\n",
+                 (long)count, [formatter stringFromDate:at]];
+                NSArray *items = [daemon[@"items"] isKindOfClass:[NSArray class]] ? daemon[@"items"] : nil;
+                if (items.count) {
+                    [out appendFormat:@"  接管内容：%@\n", [items componentsJoinedByString:@"、"]];
+                }
+                if ((mask & 0x03) != 0x03) {
+                    // 位 0 = 背光表、位 1 = 模拟正常温度。这两条没有，功能就不完整。
+                    [out appendString:@"  → 背光表或「模拟正常温度」没有接上，这个系统版本可能改了实现。\n"];
+                }
+            } else {
+                [out appendString:@"温控服务（thermalmonitord）：还没有接管记录\n"];
+            }
+
+            NSNumber *kick = [netdDict[@"thermalKick"] isKindOfClass:[NSNumber class]] ? netdDict[@"thermalKick"] : nil;
+            NSNumber *kickAt = [netdDict[@"thermalAt"] isKindOfClass:[NSNumber class]] ? netdDict[@"thermalAt"] : nil;
+            if (kick && [kick integerValue] > 0) {
+                [out appendString:@"后台服务重启温控服务："];
+                [out appendFormat:@"%ld 次", (long)[kick integerValue]];
+                if (kickAt && [kickAt doubleValue] > 0) {
+                    [out appendFormat:@" · 最近 %@", [formatter stringFromDate:
+                            [NSDate dateWithTimeIntervalSince1970:[kickAt doubleValue]]]];
+                }
+                [out appendString:@"\n"];
+            }
+
+            if (count > 0) {
+                [out appendString:@"→ 已经接管：发热时不会压屏幕亮度，也不会触发 CPU 过热降频。\n"
+                                @"  温度读数与温控服务本身都还在（只是不再按温度去调亮度/频率）。\n"];
+            } else if (hasRecord) {
+                [out appendString:@"→ 温控服务报告 0 项：这个系统版本上类名/方法名对不上，"
+                                @"功能没生效（但也不会影响任何现有功能）。\n"];
+            } else {
+                [out appendString:@"→ 开关是开的，但温控服务还没报过接管项。通常是它还没被重启：\n"
+                                @"  到设置里把开关关一下、再打开（后台服务会重启温控服务，约 10 秒）；\n"
+                                @"  若仍无记录，重启一次用户空间或设备即可。\n"];
+            }
+        }
+    } @catch (__unused NSException *e) {
+        [out appendString:@"读取失败\n"];
+    }
+    [out appendString:@"\n"];
+
     // Safari 注入情况：Safari 是沙盒进程写不了盘，它把「装了几项 hook」
     // 用 Darwin 通知报给桌面，由桌面记进状态文件。
     [out appendString:@"--- Safari 注入 ---\n"];

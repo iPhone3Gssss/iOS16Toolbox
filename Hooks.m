@@ -811,57 +811,30 @@ static void TBStartVisualRefreshObserver(void) {
 //   功能放弃后没有任何调用方，留着只会占用 SpringBoard 启动时间，
 //   并在过渡动画里留下「运行时改视图状态」的机会。
 
-#pragma mark - 温控抑制
+#pragma mark - 温控抑制（桌面侧只剩一条）
 
-// 「发热降亮度 / 温度告警」是 SpringBoard 自己按温度等级做的：
-// 把桌面读到的等级压回 0，它就不会再主动压亮度、弹温度提示。
-// App 读到的 NSProcessInfo.thermalState 也压回 normal，避免 App 自查后降画质。
-// 注意：内核层的频率限制由 thermalmonitord 与温控 plist 决定，
-// 插件不修改任何系统文件，因此不做（也不应该做）内核级“解锁”。
-static NSInteger TBThermalAttach(Class cls, BOOL asClassMethod) {
-    if (!cls) return 0;
-    NSInteger attached = 0;
-
-    const char *intGetters[] = {
-        "thermalLevel",
-        "_thermalLevel",
-        "thermalPressureLevel",
-        "thermalLevelRank"
-    };
-    // 刻意不接管 thermalLevelCelsius 这类「温度读数」：
-    // 那是给诊断用的真实摄氏度，伪造成 0 反而可能被别处当成异常值。
-    for (size_t i = 0; i < sizeof(intGetters) / sizeof(intGetters[0]); i++) {
-        if (TBHookIntegerGetterForced(cls, intGetters[i], asClassMethod, 0, kAntiThermal)) attached++;
-    }
-
-    const char *boolGetters[] = {
-        "isThermalLevelCritical",
-        "isThermalWarningVisible",
-        "isThermalLevelWarning"
-    };
-    for (size_t i = 0; i < sizeof(boolGetters) / sizeof(boolGetters[0]); i++) {
-        if (TBHookBoolGetterForced(cls, boolGetters[i], asClassMethod, NO, kAntiThermal)) attached++;
-    }
-    return attached;
-}
-
+// 「发热降亮度 / CPU 过热降频」真正的执行者是温控服务 thermalmonitord，
+// 不是桌面。所以从 1.7.0 起这件事交给独立的 iOS16ToolboxThermal.dylib
+// （只注入 thermalmonitord，见 thermal/ThermalDaemon.m），
+// 桌面这边只保留一条：本进程读 NSProcessInfo.thermalState 永远报 normal，
+// 免得桌面自己按热状态降动效。桌面侧的读数并不会影响系统降不降频。
+//
+// ★ 为什么要删掉原来的 SBThermalController 探测（12 个目标）：
+//   1.6.6 的真机诊断（2026-11-30 17:13，iOS 16.6.1）里 Thermal 只有 1 项 ——
+//   也就是只有 NSProcessInfo 这一条命中，SBThermalController 的
+//   thermalLevel / _thermalLevel / thermalPressureLevel / thermalLevelRank /
+//   isThermalLevelCritical / isThermalWarningVisible / isThermalLevelWarning
+//   一个都不存在。这段代码从 1.0.8 起就从来没真正接管过温控，
+//   却让诊断页显示「温控 1 项」，很容易被当成「已经生效」。
+//   删掉它不影响任何现有功能（那几条 hook 本来就是空的）。
 void TBIInstallThermalHooks(void) {
     NSInteger attached = 0;
-
-    Class thermal = objc_getClass("SBThermalController");
-    if (thermal) {
-        attached += TBThermalAttach(thermal, NO);
-        attached += TBThermalAttach(thermal, YES);
-    }
-
-    // 进程内的「热状态」也报正常（NSProcessInfoThermalStateNominal = 0）。
     Class processInfo = objc_getClass("NSProcessInfo");
     if (processInfo &&
         TBHookIntegerGetterForced(processInfo, "thermalState", NO, 0, kAntiThermal)) {
         attached++;
     }
-
-    TBWriteHookStatus(@"Thermal", attached, attached);
+    TBWriteHookStatus(@"Thermal", attached, 1);
 }
 
 #pragma mark - 安装入口

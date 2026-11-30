@@ -26,6 +26,10 @@
 #define TB_SAFARI_HOOKSP  @"com.zengyong.ios16toolbox/hooks/"
 // 1.2.3：分层接管数（Safari 写不了盘，「哪一层装到了什么」只能靠通知带出来）
 #define TB_SAFARI_LAYERP  @"com.zengyong.ios16toolbox/layer/"
+// 1.7.0：温控服务（thermalmonitord）里的专用 dylib 报「装了几项」。
+// 守护进程是 root，往 /var/mobile 写文件会把属主改成 root、反而弄坏别人的日志，
+// 所以它一个字节都不写，只发这条通知，由桌面记进 status.plist。
+#define TB_THERMAL_HOOKSP @"com.zengyong.ios16toolbox/thermal/"
 
 #pragma mark - 进程判定
 
@@ -609,6 +613,8 @@ static void TBOnSafariHookCount(CFNotificationCenterRef center, void *observer, 
                                 const void *object, CFDictionaryRef userInfo);
 static void TBOnSafariLayerCount(CFNotificationCenterRef center, void *observer, CFStringRef name,
                                  const void *object, CFDictionaryRef userInfo);
+static void TBOnThermalDaemonCount(CFNotificationCenterRef center, void *observer, CFStringRef name,
+                                   const void *object, CFDictionaryRef userInfo);
 
 void TBStartObservingPreferences(void) {
     @try {
@@ -673,6 +679,18 @@ void TBStartObservingPreferences(void) {
                                                     NULL,
                                                     CFNotificationSuspensionBehaviorDeliverImmediately);
                 }
+            }
+
+            // 1.7.0：温控服务里的专用 dylib 报「接管了哪几项」（位掩码 0~63）。
+            // 只有在开关打开、且温控服务被重启过之后才会有这条记录。
+            for (int n = 0; n <= 63; n++) {
+                NSString *name = [NSString stringWithFormat:@"%@%d", TB_THERMAL_HOOKSP, n];
+                CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
+                                                NULL,
+                                                TBOnThermalDaemonCount,
+                                                (__bridge CFStringRef)name,
+                                                NULL,
+                                                CFNotificationSuspensionBehaviorDeliverImmediately);
             }
         } @catch (__unused NSException *e) {}
     }
@@ -1365,6 +1383,54 @@ static void TBOnSafariLayerCount(CFNotificationCenterRef center, void *observer,
         [all writeToFile:path atomically:YES];
         // 不再往主日志里写一行：这四层每装一项就发一次通知，日志会被刷满。
         // 数值已经在上面的 SafariLayers 里，诊断页直接读它。
+    } @catch (__unused NSException *e) {}
+}
+
+// 桌面：温控服务里的专用 dylib 报「接管了哪几项」。
+//
+// 这是唯一能证明「不降亮度 / 不降频」真的接管的凭据 —— 用户没有热到降频时
+// 是看不出效果的。所以它报的是位掩码而不是个数：只装上「配置表」那一条时
+// 个数也是 1，看上去像成功，实际上降频没关；分项列出来才分得清。
+static NSString *TBThermalItemName(NSInteger bit) {
+    switch (bit) {
+        case 0:  return @"背光表（不再越热越暗）";
+        case 1:  return @"温控决策（模拟正常温度）";
+        case 2:  return @"温控决策（不执行降温动作）";
+        case 3:  return @"温控决策（不模拟轻度过热）";
+        case 4:  return @"温控决策（不上报功率遥测）";
+        case 5:  return @"温度事件（不再交给上层）";
+        default: return nil;
+    }
+}
+
+static void TBOnThermalDaemonCount(CFNotificationCenterRef center, void *observer, CFStringRef name,
+                                   const void *object, CFDictionaryRef userInfo) {
+    @try {
+        NSString *full = (__bridge NSString *)name;
+        if (full.length <= TB_THERMAL_HOOKSP.length) return;
+        NSInteger mask = [[full substringFromIndex:TB_THERMAL_HOOKSP.length] integerValue];
+        if (mask < 0 || mask > 63) return;
+
+        NSMutableArray *items = [NSMutableArray array];
+        for (NSInteger bit = 0; bit < 6; bit++) {
+            if ((mask & (1 << bit)) == 0) continue;
+            NSString *text = TBThermalItemName(bit);
+            if (text.length) [items addObject:text];
+        }
+
+        NSString *path = TBHookStatusPath();
+        NSMutableDictionary *all = [NSMutableDictionary dictionaryWithContentsOfFile:path];
+        if (!all) all = [NSMutableDictionary dictionary];
+        all[@"ThermalDaemon"] = @{ @"mask": @(mask),
+                                   @"count": @(items.count),
+                                   @"items": items,
+                                   @"time": @([[NSDate date] timeIntervalSince1970]) };
+        [all writeToFile:path atomically:YES];
+
+        // 每次温控服务重启才报一次，不会刷屏。
+        TBLog(@"thermal", @"温控服务（thermalmonitord）已接管 %ld 项：%@",
+              (long)items.count,
+              items.count ? [items componentsJoinedByString:@"、"] : @"一项都没装上");
     } @catch (__unused NSException *e) {}
 }
 

@@ -31,6 +31,10 @@
 #include <notify.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/sysctl.h>
+#include <signal.h>
+#include <stdlib.h>
 
 // 跨沙盒状态通道：Safari 读不到偏好文件，只能靠 Darwin notify 传。
 // 这个头两边共用，键名/位定义不会错位。
@@ -553,6 +557,100 @@ static NSArray<NSString *> *TBReadBlockedList(void) {
     return clean;
 }
 
+// ---------------------------------------------------------------------------
+// 温控（发热降频 / 降亮度）—— 1.7.0
+//
+// 真正干活的是 iOS16ToolboxThermal.dylib（只注入 thermalmonitord）：
+// 它在温控服务里把「降亮度表」抹平、把降温动作变成空函数。
+// 但 dylib 只在进程启动时加载一次，所以开关一变必须让温控服务重启，
+// 新状态才会生效 —— 这件事只能由 root 的本服务来做（设置进程没这个权限）。
+//
+// 用 SIGTERM 而不是 launchctl：不依赖二进制路径，也不会留下 launchd 的状态。
+// 这个守护进程是 KeepAlive 的，被信号杀掉后 launchd 会立刻重新拉起，
+// 重新拉起时才轮到 ElleKit 注入新 dylib、dylib 再按开关决定装不装 hook。
+// 万一没有被拉起，设备只是回到「没有温控服务」的状态（本插件功能失效），
+// 重启一次即恢复，不会影响桌面、更不会进安全模式。
+// ---------------------------------------------------------------------------
+#define TB_KEY_THERMAL @"AntiThermalDim"
+
+static int    gThermalOn   = -1;    // -1 = 还不知道；0/1 = 上一次处理过的开关值
+static double gThermalAt   = 0;     // 上一次重启温控服务的时间
+static int    gThermalKick = 0;     // 重启过多少次（诊断用）
+
+static BOOL TBReadThermalPref(void) {
+    // 先问 cfprefsd（拿 mobile 用户的域）：设置页刚拨完开关时，
+    // 值一定已经在 cfprefsd 手里，而 plist 文件可能还没落盘。
+    // 顺序反过来的话会出现「开关变了、服务读到的还是旧值」，功能就不生效。
+    @try {
+        CFPropertyListRef raw = CFPreferencesCopyValue(CFSTR("AntiThermalDim"),
+                                                       (__bridge CFStringRef)TB_DOMAIN_STR,
+                                                       CFSTR("mobile"),
+                                                       kCFPreferencesAnyHost);
+        if (raw) {
+            id object = (__bridge_transfer id)raw;
+            if ([object isKindOfClass:[NSNumber class]]) return [object boolValue];
+        }
+    } @catch (__unused NSException *e) {}
+
+    @try {
+        NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:
+                               @"/var/mobile/Library/Preferences/com.zengyong.ios16toolbox.plist"];
+        if ([prefs isKindOfClass:[NSDictionary class]]) {
+            id value = prefs[TB_KEY_THERMAL];
+            if ([value isKindOfClass:[NSNumber class]]) return [value boolValue];
+        }
+    } @catch (__unused NSException *e) {}
+
+    return NO;
+}
+
+// 按进程名找 pid。p_comm 最长 16 字节，"thermalmonitord" 正好 15 个字符。
+static pid_t TBFindProcess(const char *name) {
+    if (!name) return -1;
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
+    size_t size = 0;
+    if (sysctl(mib, 4, NULL, &size, NULL, 0) != 0 || size == 0) return -1;
+
+    struct kinfo_proc *procs = (struct kinfo_proc *)malloc(size);
+    if (!procs) return -1;
+
+    pid_t found = -1;
+    if (sysctl(mib, 4, procs, &size, NULL, 0) == 0) {
+        int count = (int)(size / sizeof(struct kinfo_proc));
+        for (int i = 0; i < count; i++) {
+            if (strcmp(procs[i].kp_proc.p_comm, name) == 0) {
+                found = procs[i].kp_proc.p_pid;
+                break;
+            }
+        }
+    }
+    free(procs);
+    return found;
+}
+
+static BOOL TBRestartThermalDaemon(void) {
+    pid_t pid = TBFindProcess("thermalmonitord");
+    if (pid <= 0) return NO;
+    if (kill(pid, SIGTERM) != 0) return NO;
+    gThermalAt = CFAbsoluteTimeGetCurrent();
+    gThermalKick++;
+    return YES;
+}
+
+// 只在「开关值和上一次处理过的不一样」时才重启温控服务。
+// 10 秒防抖：设置页拨开关会连发几条通知，不要连着重启守护进程。
+static void TBSyncThermal(BOOL force) {
+    BOOL want = TBReadThermalPref();
+    int wantInt = want ? 1 : 0;
+    if (!force && gThermalOn == wantInt) return;
+
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (gThermalOn != -1 && (now - gThermalAt) < 10.0) return;
+
+    gThermalOn = wantInt;
+    TBRestartThermalDaemon();
+}
+
 static void TBWriteStatus(NSInteger blocked, BOOL ok, NSString *note) {
     @try {
         // 1.6.6：只写真正有意义的字段。
@@ -564,7 +662,12 @@ static void TBWriteStatus(NSInteger blocked, BOOL ok, NSString *note) {
             @"updated":  @([[NSDate date] timeIntervalSince1970]),
             @"blocked":  @(blocked),
             @"ok":       ok ? @YES : @NO,
-            @"note":     note.length ? note : @""
+            @"note":     note.length ? note : @"",
+            // 1.7.0：温控开关当前值 + 重启过温控服务几次 + 上次重启时间。
+            // 诊断页靠它判断「开关变了但服务没被重启」这种情况。
+            @"thermal":     @(gThermalOn == 1 ? 1 : 0),
+            @"thermalKick": @(gThermalKick),
+            @"thermalAt":   @(gThermalAt)
         };
         [status writeToFile:TB_STATUS_PATH atomically:YES];
         // 这条文件是给「设置」进程读的，权限必须是 mobile 可读。
@@ -951,6 +1054,8 @@ static void TBOnChanged(CFNotificationCenterRef center,
     TBSyncPolicies(applied);
     // 开关一变，立刻把新状态推给 Safari（不用等 30 秒心跳）。
     TBPublishToolboxState();
+    // 1.7.0：温控开关变了 → 重启温控服务，让它按新状态重新加载 dylib。
+    TBSyncThermal(NO);
     // 工作日闹钟刚打开时立刻取一次数据，不用等 6 小时的重试窗口。
     TBWorkdayRefreshIfNeeded(YES);
 }
@@ -977,6 +1082,12 @@ int main(int argc, char *argv[]) {
 
         // 跨沙盒状态：先把当前开关推给 Safari（它读不到偏好文件）。
         TBPublishToolboxState();
+
+        // 1.7.0：温控。启动时对齐一次：开关开着就把温控服务重启一次 ——
+        // 开机时守护进程可能比越狱注入环境更早就起来了，那一轮 dylib 没被加载，
+        // 重启一次才能保证接管。关着就完全不动系统服务。
+        gThermalOn = TBReadThermalPref() ? 1 : 0;
+        if (gThermalOn == 1) TBRestartThermalDaemon();
 
         // 策略接口是否可用，直接写在状态里 —— 用户/我们都不用猜。
         BOOL available = (TBPolicySessionCreate() != nil);
@@ -1012,6 +1123,7 @@ int main(int argc, char *argv[]) {
                 TBSyncPolicies(applied);
                 TBRelaySafariLogs();
                 TBPublishToolboxState();   // 状态自愈：就算某次通知丢了，30 秒内对齐
+                TBSyncThermal(NO);         // 开关通知丢了的兜底：30 秒内也会对齐
                 TBWorkdayRefreshIfNeeded(NO);   // 数据过期才真的联网
                 TBWriteStatus(applied.count, gPoliciesReady,
                               gPoliciesReady ? @"心跳" : (gPolicyNote ?: @"网络策略不可用"));
