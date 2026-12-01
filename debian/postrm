@@ -1,23 +1,29 @@
 #!/bin/sh
-# 卸载后脚本。
+# 卸载后脚本（1.8.3）。
 #
-# 只在「真正卸载」（remove / purge）时干活，做三件事：
-#   1) 停掉所有还在写这份配置的进程；
-#   2) 删掉本插件写在 /var/mobile 下的全部配置 / 日志 / 状态文件
-#      （dpkg 只删「包里的文件」，这些不属于任何包）；
-#   3) 清掉 cfprefsd 的内存缓存，再注销一次桌面。
+# 只在「真正卸载」（remove / purge）时干活，做四件事：
+#   1) 停掉还在写这份配置的进程（后台服务 / 温控服务 / 设置）；
+#   2) 删掉本插件写在磁盘上的全部配置 / 日志 / 状态文件；
+#   3) 踢一次 cfprefsd 丢掉内存缓存，再把文件删一遍（防止缓存回写）；
+#   4) 不做任何注销 —— 1.8.3 起卸载不再自动注销桌面，由用户自己注销。
 #
-# ★ 1.8.2 修的两个问题（1.8.1 删了文件，可重装还是上次的开关）：
+# ── 1.8.3 为什么要把清理范围扩到 jbroot ─────────────────────────────
+#   Dopamine 的根不是 /，而是 /private/preboot/<UUID>/dopamine-XXXX/procursus
+#   （/var/jb 指向它）。那个目录下面也有一份 var/mobile/Library/Preferences：
+#     · 有的越狱版本把它做成指向真实 /private/var 的符号链接 ——
+#       从 Filza 那个入口走进去，地址栏显示的是 preboot 下的路径，
+#       其实和 /var/mobile/Library/Preferences 是同一个目录、同一批文件；
+#     · 也有的版本是独立目录 —— 那里面就是实打实的第二份残留。
+#   分不清是哪种，就每个入口都按同一批文件名删一遍：
+#     同一个文件 → 第二遍删时已不存在，跳过，没有任何副作用；
+#     独立目录   → 正好把那段也清干净。
+#   通配 /private/preboot/*/dopamine-*/... 是为了连「以前某次越狱留下的旧会话
+#   目录」一起扫到 —— 那正是用户在 Filza 里能搜出来、却不知道从哪来的残留。
 #
-#   · **裸写 `killall` 在 dpkg 里根本跑不起来。** dpkg 执行维护脚本时用的
-#     PATH 只保证 /usr/bin:/bin 这类路径，而 rootless 的工具在 /var/jb/usr/bin
-#     下 —— `killall` 直接「command not found」，于是杀 cfprefsd、杀桌面
-#     两步全部静默失败。cfprefsd 内存里那份旧值随后又被写回磁盘，
-#     表现就是「明明删了，重装还是老样子」。现在按绝对路径找 killall / pkill。
-#
-#   · **顺序错了。** 1.8.1 是「先删文件、再杀进程」，中间那段时间里
-#     桌面进程里的插件、cfprefsd 都还活着，有机会把旧值整份写回来。
-#     现在改成「先停写方 → 再删 → 最后踢 cfprefsd」，删完没有任何人能回写。
+# ── 1.8.2 修过、这里继续保留的两个点 ───────────────────────────────
+#   · 裸写 `killall` 在 dpkg 里跑不起来（PATH 里没有 /var/jb/usr/bin），
+#     所以一律按绝对路径找工具，找不到就跳过。
+#   · 必须先停写方、再删文件、最后踢 cfprefsd；反过来会被缓存写回。
 #
 # 全程 set +e：任何一步失败都不阻塞卸载，最坏情况只是残留。
 
@@ -58,13 +64,15 @@ kill9 tbnetd
 # 温控服务的 dylib 已经不在磁盘上，重起一次就丢掉内存里的 hook，回到系统原样
 kill9 thermalmonitord
 
-# 设置进程：它可能正拿着这份偏好的内存缓存，先让它走
+# 设置进程：它可能正拿着这份偏好的内存缓存，先让它走。
+# 这只重启设置 App，不会引起注销。
 kill9 Preferences
 
-# ---------------------------------------------------------------- 2) 删除
-P=/var/mobile/Library/Preferences
-INSTALL_LOG=/var/mobile/ios16toolbox-install.log
+# ★ 桌面（SpringBoard）这里故意不踢：用户要求卸载后不自动注销，自己手动注销。
+#   在用户注销之前，桌面进程里已加载的插件代码仍可能再写一次状态文件，
+#   所以下面会把「删除」做两遍，并把最终没能删掉的如实报出来。
 
+# ---------------------------------------------------------------- 2) 删除
 # 本插件写过的全部文件。只写死全名，不用通配符 ——
 # 通配符万一写错会把别的插件的配置一起删掉。
 FILES='com.zengyong.ios16toolbox.plist
@@ -82,38 +90,80 @@ com.zengyong.ios16toolbox.workdayalarms.plist
 com.zengyong.ios16toolbox.cfgver'
 
 LEFT=''
-for f in $FILES; do
-    rm -f "$P/$f" 2>/dev/null
-    [ -e "$P/$f" ] && LEFT="$LEFT $f"
-done
+SEEN=''
 
-# 「设置」如果被沙盒限在自己的容器里，它写的副本会在这儿。
-# 只删我们自己这一个文件名，别的插件的配置一律不碰。
-for d in /var/mobile/Containers/Data/Application/*/Library/Preferences; do
-    [ -d "$d" ] && rm -f "$d/com.zengyong.ios16toolbox.plist" 2>/dev/null
-done
+# clean_dir <目录>：把这个目录下的 13 个文件逐个删掉。
+# 同一个目录只处理一次（符号链接指过去的同一处不会重复遍历）。
+clean_dir() {
+    d="$1"
+    [ -n "$d" ] || return 0
+    [ -d "$d" ] || return 0
+    case " $SEEN " in
+        *" $d "*) return 0 ;;
+    esac
+    SEEN="$SEEN $d"
+    for f in $FILES; do
+        [ -e "$d/$f" ] || continue
+        rm -f "$d/$f" 2>/dev/null
+        [ -e "$d/$f" ] && LEFT="$LEFT $d/$f"
+    done
+    return 0
+}
 
-rm -f "$INSTALL_LOG" 2>/dev/null
-[ -e "$INSTALL_LOG" ] && LEFT="$LEFT ios16toolbox-install.log"
+# clean_all：把三个入口 + 安装日志 + 设置沙盒容器全过一遍。
+clean_all() {
+    SEEN=''
 
-# ---------------------------------------------------------------- 3) 清缓存 + 注销
+    # 入口一：真实偏好目录（插件代码里写死的就是这个路径）
+    clean_dir /var/mobile/Library/Preferences
+
+    # 入口二：当前这次越狱的 jbroot（/var/jb 指向 preboot 下的 procursus）
+    clean_dir /var/jb/var/mobile/Library/Preferences
+
+    # 入口三：preboot 下所有 dopamine-* 会话目录（含以前越狱留下的旧会话）
+    for d in /private/preboot/*/dopamine-*/procursus/var/mobile/Library/Preferences; do
+        clean_dir "$d"
+    done
+
+    # 安装日志：同样三个入口
+    rm -f /var/mobile/ios16toolbox-install.log 2>/dev/null
+    [ -e /var/mobile/ios16toolbox-install.log ] && LEFT="$LEFT /var/mobile/ios16toolbox-install.log"
+    rm -f /var/jb/var/mobile/ios16toolbox-install.log 2>/dev/null
+    for d in /private/preboot/*/dopamine-*/procursus/var/mobile; do
+        [ -d "$d" ] && rm -f "$d/ios16toolbox-install.log" 2>/dev/null
+    done
+
+    # 「设置」如果被沙盒限在自己的容器里，它写的副本会在这儿。
+    # 只删我们自己这一个文件名，别的插件的配置一律不碰。
+    for d in /var/mobile/Containers/Data/Application/*/Library/Preferences; do
+        [ -d "$d" ] && rm -f "$d/com.zengyong.ios16toolbox.plist" 2>/dev/null
+    done
+
+    return 0
+}
+
+# 第一遍：写方都停了，先删干净
+clean_all
+
+# ---------------------------------------------------------------- 3) 清缓存 + 补删
 # 删完之后才踢 cfprefsd：它把每个域缓存在内存里，只删文件的话，
 # 下一次有进程读这个域、再顺手写一次，就会把缓存里的旧值整份写回磁盘。
 # 这时设置进程和后台服务都已经停了，它重启后只能读盘 —— 盘上已经空了。
 kill9 cfprefsd
 
-# 最后才注销桌面，理由有两个：
-#   · 卸载这一刻插件还活在桌面进程里（工作日判定每 30 分钟会写一次文件），
-#     不把它踢掉，已经加载的代码还会继续跑；
-#   · 放在最后，cfprefsd 已经换过一轮，重开的桌面不会撞上一个正在启动的缓存服务。
-# 只踢一次 —— 文件已经不在磁盘上，重开的桌面不会再加载插件，不会循环。
-kill9 SpringBoard
+# 第二遍：桌面还没注销（由用户手动注销），已加载的插件代码可能刚好在这一刻
+# 又写了一次状态文件；这里再删一遍把它收掉。删不掉就进 LEFT 如实报告。
+LEFT=''
+clean_all
 
-# 结论只写进 dpkg 的日志（不另建文件，否则又留下一个残留）。
+# ---------------------------------------------------------------- 4) 结论
+# 只写进 dpkg 的日志（不另建文件，否则又留下一个残留）。
 if [ -z "$LEFT" ]; then
-    echo "iOS16 工具箱：已清除全部残留配置（13 个配置/日志/标记文件 + 安装日志）"
+    echo "iOS16 工具箱：已清除全部残留配置（13 个配置/日志/标记文件 + 安装日志；含 jbroot 与 preboot 下的同路径）"
+    echo "iOS16 工具箱：卸载完成，请手动注销一次桌面（本版本不自动注销）"
 else
     echo "iOS16 工具箱：以下文件没能删除，仍占着位置：$LEFT"
+    echo "iOS16 工具箱：请手动注销一次桌面后再看；若仍未消失，重启一次设备"
 fi
 
 exit 0

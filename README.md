@@ -3,7 +3,7 @@
 面向 **iOS 16（Dopamine / rootless）** 的整合型越狱插件：一个设置入口，每个功能一个独立开关，
 装好默认全关（包括「启用日志」，要看诊断时先把它打开），随时可逆。
 
-- 包名 `com.zengyong.ios16toolbox` · 版本 **1.8.2**
+- 包名 `com.zengyong.ios16toolbox` · 版本 **1.8.3**
 - 架构 `iphoneos-arm64`（arm64 + arm64e 双切片）· rootless 路径 `/var/jb`
 - 无第三方运行时依赖（不链接 CydiaSubstrate / libhooker，只用系统库）
 - 实测环境：iPhone 13 Pro（iPhone14,2）· iOS 16.6.1 · Dopamine 3.0.13
@@ -48,15 +48,21 @@
 5. Safari 相关功能要求 Safari 是**装好插件之后新起的进程**：从后台卡片上滑彻底关掉
    再打开，否则它还在跑旧进程 —— 插件随进程加载，这是「改了没反应」最常见的原因。
 
-**卸载**：Sileo 卸载即可 —— 会自动注销一次桌面，所有改动消失。
-所有功能都是运行时 hook，不写系统文件。
+**卸载**：Sileo 卸载即可 —— **不会自动注销**，卸载完自己手动注销一次桌面，
+所有改动消失。所有功能都是运行时 hook，不写系统文件。
 
 卸载时会**一并清掉插件的全部配置文件**（开关、日志、状态、节假日缓存、安装日志），
+连 Dopamine 的 jbroot 里那份同名副本一起清。就是 Filza 里
+`/private/preboot/<UUID>/dopamine-XXXX/procursus/var/mobile/Library/Preferences`
+这个位置看到的文件：它要么就是 `/var/mobile/Library/Preferences` 本身（符号链接），
+要么是旧越狱会话留下的第二份 —— 两个入口都按同一批文件名清掉，
+别人的插件配置一个不碰。
+
 下次安装回到全默认；**升级不会**清除设置。
 
 安装脚本还会按「配置版本标记」兜一次底：全新安装、或从 1.8.1 及更早版本升级上来时，
 写入一次「十个开关全关」的默认值；之后升级只看标记，标记一致就一个字节都不动。
-（1.8.2 装上去会把 1.8.1 留下的开关复位一次，这是预期行为。）
+（装上带标记的 1.8.2 及以上版本时，1.8.1 留下的开关会被复位一次，这是预期行为。）
 
 ---
 
@@ -122,12 +128,12 @@ make package FINALPACKAGE=1
 
 ## 版本
 
-当前 **1.8.2**。历史安装包都留在 [`packages/`](packages/) 目录里存档，
+当前 **1.8.3**。历史安装包都留在 [`packages/`](packages/) 目录里存档，
 不再逐版写变更说明 —— 早期版本包含已废弃的功能（浮动 Dock、最近使用图标、Safari 探针等），
 部分版本已知有问题，**请只装最新版**。
 
 校验下载到的包：
 
 ```bash
-shasum -a 256 com.zengyong.ios16toolbox_1.8.2_iphoneos-arm64.deb
+shasum -a 256 com.zengyong.ios16toolbox_1.8.3_iphoneos-arm64.deb
 ```

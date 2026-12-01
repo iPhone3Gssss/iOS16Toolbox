@@ -204,6 +204,52 @@ if command -v xattr >/dev/null 2>&1; then
     [ -f "$DL/iOS16Toolbox.dylib" ] && xattr -c "$DL/iOS16Toolbox.dylib" 2>/dev/null
 fi
 
+# ---------------------------------------------------------------- 3.4) 清掉 jbroot / preboot 里的同名旧文件
+# ★ 1.8.3 新增。用户从 Filza 里能在
+#   /private/preboot/<UUID>/dopamine-XXXX/procursus/var/mobile/Library/Preferences
+#   看到本插件的文件，问「这里清了吗」。
+#
+# 原则：**只删「和真实偏好目录不是同一处」的副本**。
+#   · 若那个目录就是 /var/mobile/Library/Preferences 本身（符号链接 / bind），
+#     [ "$d" -ef /var/mobile/Library/Preferences ] 为真，直接跳过 ——
+#     绝不碰用户的真实设置，所以升级也不会丢配置；
+#   · 若它是独立目录（以前某次越狱会话留下的），按写死的 13 个文件名删掉，
+#     别人的文件一个不碰。
+# 这段升级时也执行，因为它只清「多出来的副本」，不清真实配置。
+CLONE_FILES='com.zengyong.ios16toolbox.plist
+com.zengyong.ios16toolbox.log
+com.zengyong.ios16toolbox.safari.log
+com.zengyong.ios16toolbox.status.plist
+com.zengyong.ios16toolbox.netd.plist
+com.zengyong.ios16toolbox.diagnostics.txt
+com.zengyong.ios16toolbox.trace.log
+com.zengyong.ios16toolbox.holidays.plist
+com.zengyong.ios16toolbox.workday.plist
+com.zengyong.ios16toolbox.workdayids.plist
+com.zengyong.ios16toolbox.workdaymasks.plist
+com.zengyong.ios16toolbox.workdayalarms.plist
+com.zengyong.ios16toolbox.cfgver'
+
+clean_clone() {
+    d="$1"
+    [ -n "$d" ] || return 0
+    [ -d "$d" ] || return 0
+    if [ "$d" -ef /var/mobile/Library/Preferences ]; then
+        return 0
+    fi
+    for f in $CLONE_FILES; do
+        if [ -e "$d/$f" ]; then
+            rm -f "$d/$f" 2>/dev/null
+        fi
+    done
+    return 0
+}
+
+for d in /var/jb/var/mobile/Library/Preferences \
+         /private/preboot/*/dopamine-*/procursus/var/mobile/Library/Preferences; do
+    clean_clone "$d"
+done
+
 # ---------------------------------------------------------------- 3.5) 复位到默认值
 # ★ 1.8.2 新增。用户要求「重装后回到默认（全部关闭）」。
 #
@@ -345,8 +391,11 @@ ls -lL "$DL" 2>&1 | head -20
 echo "=== 注入痕迹（存在说明 SpringBoard 已加载过插件） ==="
 ls -l /var/mobile/Library/Preferences/com.zengyong.ios16toolbox.status.plist 2>&1
 
-echo "=== respring ==="
-kill9 SpringBoard
+echo "=== 注销提示 ==="
+# ★ 1.8.3：不再自动注销（用户要求「不要替我注销，我手动注销」）。
+#   新的 dylib 要等桌面重开才会加载，所以这里只提示，不 kill SpringBoard ——
+#   安装过程中不会突然黑屏注销。设置 App 上面已经重启过，开关界面是最新的。
+echo "安装完成：请手动注销一次桌面，新版本才会生效（本版本不自动注销）"
 
 echo "=== done ==="
 exit 0
