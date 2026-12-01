@@ -104,6 +104,10 @@ static void tb_homeGrabberLayout(id self, SEL _cmd) {
 
 #pragma mark - Dock
 
+// 1.9.9 只读取证（定义在「系统自带的 iPad 浮动 Dock」那一段里）。
+static void TBDockProbeGeometrySequence(void);
+static void TBDockStartProbeObserver(void);
+
 // ---- 透明 Dock：只在「挂载到窗口」时应用，绝不挂在排版回调里 ----
 //
 // ★ 1.4.0：只剩这一条路径 —— 普通 Dock（SBDockView）挂载到窗口时应用一次，
@@ -128,6 +132,15 @@ static void tb_dockDidMoveToWindow(id self, SEL _cmd) {
         //   每个 Dock 视图生命周期里只触发一两次，而且我们自己不再新增任何系统 hook。
         //   开关关着时这个调用会立刻返回，什么都不做。
         TBFloatingDockDockViewAttached((UIView *)self);
+    } @catch (__unused NSException *e) {}
+    @try {
+        // ★ 1.9.9：只在「改用系统自带 iPad Dock」开着时取证。
+        //   Dock 重新挂到窗口的那一刻，正是「App 回桌面」的转场开始，
+        //   错位就发生在接下来的 1 秒里。只读 frame，不改任何状态。
+        if (TBool(kSystemFloatingDock)) {
+            TBDockStartProbeObserver();
+            TBDockProbeGeometrySequence();
+        }
     } @catch (__unused NSException *e) {}
 }
 
@@ -253,28 +266,22 @@ static void tb_setRecentsEnabled(id self, SEL _cmd, BOOL value) {
     if (tb_orig_setRecentsEnabled) tb_orig_setRecentsEnabled(self, _cmd, value);
 }
 
-// 「视图容量 + 模型数量」两条都装成功，才允许改数量；任一失败就两边都走系统原值。
-// 这是 1.9.8 的硬不变量：只要有一条没装上，就绝不再出现
-// 「模型 1 个、视图 3 个槽」的不一致 —— 那正是关 App 回桌面时图标先落错位再跳回去的来源。
-static BOOL gTBRecentsCountLive = NO;
-
-// 「视图容量」的实时 getter。这是 1.9.8 的关键一条：
-// 浮动 Dock 的视图实例是常驻的，只有 getter 才能当场改变它的容量。
-static unsigned long long (*tb_orig_maxNumberOfIcons)(id, SEL);
-static unsigned long long tb_maxNumberOfIcons(id self, SEL _cmd) {
-    if (gTBRecentsCountLive && TBSystemFloatingDockOn()) {
-        return (unsigned long long)TBSystemDockRecentsCount();
-    }
-    return tb_orig_maxNumberOfIcons ? tb_orig_maxNumberOfIcons(self, _cmd) : 0;
-}
-
-static unsigned long long (*tb_orig_maxSuggestions)(id, SEL);
-static unsigned long long tb_maxSuggestions(id self, SEL _cmd) {
-    if (gTBRecentsCountLive && TBSystemFloatingDockOn()) {
-        return (unsigned long long)TBSystemDockRecentsCount();
-    }
-    return tb_orig_maxSuggestions ? tb_orig_maxSuggestions(self, _cmd) : 0;
-}
+// ★ 1.9.9：数量控制整段停用。
+//
+//   1.9.8 的真机日志给了确定结论：
+//     `SBFloatingDockSuggestionsViewController 上没有 maxNumberOfIcons（视图容量），跳过`
+//     → TBInstallMethodGuarded 返回 NO → gTBRecentsCountLive = NO
+//     → 两条 getter 都原样转调系统实现，数量完全走系统默认值。
+//
+//   而用户在这个状态下**仍然错位**。所以：
+//     ① `maxNumberOfIcons` 在 16.6.1 上确实不存在（DockController 里那条
+//        针对的是别的系统版本或别的类），不能再用；
+//     ② 更重要的是 —— 错位与「改数量」无关，1.9.7 里那个
+//        「模型 1 个、视图 3 个槽」的推断是错的。
+//
+//   与其继续猜方法名，1.9.9 改成**只读取证**：把这三个类在真机上的
+//   真实方法名（含参数个数与返回类型）打进诊断日志，下一版照着真名写，
+//   一次到位。在拿到数据之前，数量一律走系统默认，不装任何数量相关的 hook。
 
 // 只装「无参 + 返回 BOOL」的 getter。返回 NO 时日志写清是哪一项没过，
 // 这样真机上一眼能看出「是类没有、方法没有，还是签名不符」。
@@ -367,6 +374,172 @@ static BOOL TBInstallMethodGuarded(const char *clsName, const char *selName,
     return YES;
 }
 
+// ===== 1.9.9 只读取证 =====
+//
+// 目的只有一个：把真机上真实存在的方法名、以及「回桌面那几帧」的几何带回诊断日志。
+// 全段只读 —— 不装 hook、不改任何视图状态、不建常驻定时器、不遍历整个类表。
+// 方法名那一半放后台队列；几何那一半必须在主线程，但只读 frame，开销很小。
+
+// 只挑与「数量 / 容量 / 图标 / 建议」相关的名字，避免把几百个方法全打出来撑爆日志。
+static BOOL TBDockNameLooksLikeCapacity(NSString *name) {
+    if (name.length < 4 || name.length > 140) return NO;
+    if ([name hasPrefix:@"_"]) return NO;              // 私有实现细节，不关心
+    static NSArray<NSString *> *keys = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        keys = @[@"icon", @"suggest", @"recent", @"max", @"limit", @"capacity"];
+    });
+    NSString *lower = [name lowercaseString];
+    for (NSString *key in keys) {
+        if ([lower containsString:key]) return YES;
+    }
+    return NO;
+}
+
+// 输出格式：选择器(参数个数)返回类型首字符 —— 这三个信息就够写一条正确的 hook。
+static NSString *TBDockDescribeCapacityMethods(const char *clsName) {
+    Class cls = objc_getClass(clsName);
+    if (!cls) return @"类不存在";
+    unsigned int count = 0;
+    Method *list = class_copyMethodList(cls, &count);
+    if (!list) return @"取不到方法表";
+
+    NSMutableArray<NSString *> *picked = [NSMutableArray array];
+    for (unsigned int i = 0; i < count; i++) {
+        NSString *sel = NSStringFromSelector(method_getName(list[i]));
+        if (!TBDockNameLooksLikeCapacity(sel)) continue;
+        const char *types = method_getTypeEncoding(list[i]);
+        char ret = (types && types[0]) ? types[0] : '?';
+        [picked addObject:[NSString stringWithFormat:@"%@(%u)%c",
+                           sel, method_getNumberOfArguments(list[i]), ret]];
+        if (picked.count >= 22) break;                // 单类最多 22 条，控日志长度
+    }
+    free(list);
+
+    if (picked.count == 0) return [NSString stringWithFormat:@"共 %u 个方法，无匹配", count];
+    return [picked componentsJoinedByString:@" "];
+}
+
+static void TBDockDumpClassMethodsOnce(void) {
+    static BOOL done = NO;
+    if (done) return;
+    done = YES;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSArray<NSString *> *names = @[
+            @"SBFloatingDockController",
+            @"SBFloatingDockSuggestionsModel",
+            @"SBFloatingDockSuggestionsViewController",
+            @"SBFloatingDockPlatterView",
+            @"SBRecentDisplayItemsController",
+        ];
+        for (NSString *name in names) {
+            NSString *desc = TBDockDescribeCapacityMethods(name.UTF8String);
+            TBLog(@"dock", @"取证方法 %@：%@", name, desc);
+        }
+    });
+}
+
+// ---- 几何取证 ----
+// 只看系统 Dock 自己的视图（类名前缀 SBFloatingDock / 普通 Dock 的 SBDockView），
+// 顺带记录当时的界面方向。错位是一闪而过的，所以一次触发连采 5 帧。
+static NSInteger gTBDockProbeRuns = 0;          // 本会话最多采 6 轮
+static CFAbsoluteTime gTBDockProbeLastAt = 0;   // 4 秒节流，避免连续触发刷屏
+
+static void TBDockCollectDockViews(UIView *view, NSMutableArray<UIView *> *out,
+                                   NSInteger depth, NSInteger *budget) {
+    if (!view || depth > 9 || *budget <= 0) return;
+    (*budget)--;
+    NSString *name = NSStringFromClass(object_getClass(view));
+    if ([name hasPrefix:@"SBFloatingDock"] || [name isEqualToString:@"SBDockView"]) {
+        [out addObject:view];
+    }
+    for (UIView *sub in view.subviews) {
+        TBDockCollectDockViews(sub, out, depth + 1, budget);
+    }
+}
+
+static void TBDockSnapshotDockGeometry(NSString *stage) {
+    @try {
+        NSMutableArray<UIWindow *> *windows = [NSMutableArray array];
+        UIWindow *key = nil;
+        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+            for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+                [windows addObject:window];
+                if (window.isKeyWindow) key = window;
+            }
+        }
+        if (!key) key = windows.firstObject;
+        if (!key) return;
+
+        NSMutableArray<UIView *> *views = [NSMutableArray array];
+        NSInteger budget = 900;                   // 节点预算，防止大树上耗时
+        for (UIWindow *window in windows) {
+            TBDockCollectDockViews(window, views, 0, &budget);
+        }
+
+        NSMutableString *detail = [NSMutableString string];
+        NSInteger shown = 0;
+        for (UIView *view in views) {
+            if (shown >= 10) break;
+            CGRect rect = [view convertRect:view.bounds toView:key];
+            [detail appendFormat:@"%@{%.0f,%.0f,%.0f,%.0f}a%.2f%@ ",
+             NSStringFromClass(object_getClass(view)),
+             rect.origin.x, rect.origin.y, rect.size.width, rect.size.height,
+             (double)view.alpha,
+             view.hidden ? @"H" : @""];
+            shown++;
+        }
+
+        TBLog(@"dock", @"取证几何[%@] 方向=%ld 窗口=%.0fx%.0f 透明Dock=%d 隐藏横条=%d 命中=%lu %@",
+              stage,
+              (long)key.windowScene.interfaceOrientation,
+              key.bounds.size.width, key.bounds.size.height,
+              TBool(kTransparentDock) ? 1 : 0,
+              TBool(kHideHomeBar) ? 1 : 0,
+              (unsigned long)views.count,
+              shown ? detail : @"(没有系统 Dock 视图)");
+    } @catch (__unused NSException *e) {}
+}
+
+static void TBDockProbeGeometrySequence(void) {
+    if (gTBDockProbeRuns >= 6) return;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (gTBDockProbeLastAt > 0 && (now - gTBDockProbeLastAt) < 4.0) return;
+    gTBDockProbeLastAt = now;
+    gTBDockProbeRuns++;
+
+    // 一次性阶梯采样（不是常驻定时器）：错位若发生在转场里，应该落在这 1 秒内。
+    NSArray<NSNumber *> *delays = @[@0.0, @0.12, @0.30, @0.60, @1.00];
+    for (NSNumber *number in delays) {
+        double sec = number.doubleValue;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(sec * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            TBDockSnapshotDockGeometry([NSString stringWithFormat:@"回桌面+%.2fs", sec]);
+        });
+    }
+}
+
+// 引爆点之二：SpringBoard 自己 become active。
+// 回到桌面时它一定会触发，比「Dock 是否重新挂载」可靠 —— 有些情况下 Dock
+// 视图一直挂着没有重新 didMoveToWindow，只靠那一条会一轮都采不到。
+// 这是普通通知观察（block 形式），不是 hook，也不改任何状态。
+static id gTBDockProbeObserver = nil;
+
+static void TBDockStartProbeObserver(void) {
+    if (gTBDockProbeObserver) return;
+    static BOOL started = NO;
+    if (started) return;
+    started = YES;
+    gTBDockProbeObserver = [[NSNotificationCenter defaultCenter]
+        addObserverForName:@"UIApplicationDidBecomeActiveNotification"
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(__unused NSNotification *note) {
+        if (TBool(kSystemFloatingDock)) TBDockProbeGeometrySequence();
+    }];
+}
+
 static void TBInstallSystemFloatingDockHooks(NSInteger *attached, NSInteger *total) {
     // 每个进程只装一次：这两个 orig 指针是全局唯一的，
     // 对同一位置装第二次会让「关掉开关」变成递归调用自己（1.6.3 的老坑）。
@@ -406,21 +579,10 @@ static void TBInstallSystemFloatingDockHooks(NSInteger *attached, NSInteger *tot
                            (IMP *)&tb_orig_setRecentsEnabled, attached, total,
                            @"setRecentsEnabled:");
 
-    // ---- 最近使用：数量（两条实时 getter，两条都成功才生效）----
-    BOOL iconsLive = TBInstallMethodGuarded("SBFloatingDockSuggestionsViewController",
-                                            "maxNumberOfIcons", 2, NO, "Qq",
-                                            (IMP)tb_maxNumberOfIcons,
-                                            (IMP *)&tb_orig_maxNumberOfIcons, attached, total,
-                                            @"maxNumberOfIcons（视图容量）");
-    BOOL modelLive = TBInstallMethodGuarded("SBFloatingDockSuggestionsModel", "maxSuggestions", 2, NO, "Qq",
-                                            (IMP)tb_maxSuggestions,
-                                            (IMP *)&tb_orig_maxSuggestions, attached, total,
-                                            @"maxSuggestions（模型数量）");
-    gTBRecentsCountLive = (iconsLive && modelLive);
-    if (!gTBRecentsCountLive) {
-        TBLog(@"dock", @"系统浮动 Dock 最近使用：数量控制未启用（视图容量=%@ 模型数量=%@），两边都走系统默认",
-              iconsLive ? @"已装" : @"未装", modelLive ? @"已装" : @"未装");
-    }
+    // ---- 最近使用：数量（1.9.9 起不装，只取证）----
+    // maxNumberOfIcons 在 16.6.1 上不存在（1.9.8 真机日志已证实），
+    // 真实方法名交给下面的只读取证带回，拿到之后再照着写。
+    // 这一版数量一律走系统默认，不装任何数量相关的 hook。
 
     // 只读：把两个类的真实存在情况写一行，下一轮不用再猜。
     // 不调用任何方法、不装 hook，只问 objc_getClass 与 class_getInstanceMethod。
@@ -432,10 +594,17 @@ static void TBInstallSystemFloatingDockHooks(NSInteger *attached, NSInteger *tot
           fluid ? @"在" : @"无", fluidHas ? 1 : 0,
           mainSwitcher ? @"在" : @"无", mainHas ? 1 : 0,
           gestureHooked ? 1 : 0);
-    TBLog(@"dock", @"系统浮动 Dock 最近使用：开关=%@ 数量=%ld 视图容量=%@",
+    TBLog(@"dock", @"系统浮动 Dock 最近使用：开关=%@ 设置值=%ld 本版数量控制=未启用（走系统默认，只取证）",
           tb_orig_recentsEnabled ? @"已接管" : @"未接管",
-          (long)TBSystemDockRecentsCount(),
-          gTBRecentsCountLive ? @"实时生效" : @"未接管（数量按系统默认）");
+          (long)TBSystemDockRecentsCount());
+
+    // 取证①：把相关类的真实方法名带回来（只读，后台队列，每进程一次）。
+    TBDockDumpClassMethodsOnce();
+
+    // 取证②：注册「回到桌面」这个引爆点（普通通知观察，不是 hook）。
+    if (TBool(kSystemFloatingDock)) {
+        TBDockStartProbeObserver();
+    }
 }
 
 #pragma mark - 控制中心

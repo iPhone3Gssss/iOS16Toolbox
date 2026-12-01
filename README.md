@@ -3,7 +3,7 @@
 面向 **iOS 16（Dopamine / rootless）** 的整合型越狱插件：一个设置入口，每个功能一个独立开关，
 装好默认全关（包括「启用日志」，要看诊断时先把它打开），随时可逆。
 
-- 包名 `com.zengyong.ios16toolbox` · 版本 **1.9.8**
+- 包名 `com.zengyong.ios16toolbox` · 版本 **1.9.9**
 - 架构 `iphoneos-arm64`（arm64 + arm64e 双切片）· rootless 路径 `/var/jb`
 - 无第三方运行时依赖（不链接 CydiaSubstrate / libhooker，只用系统库）
 - 实测环境：iPhone 13 Pro（iPhone14,2）· iOS 16.6.1 · Dopamine 3.0.13
@@ -76,6 +76,19 @@
   同时加了硬不变量：**两条 getter 都装成功才改数量**，任一失败就两边都走系统默认，
   从结构上杜绝「模型 N 个、视图 M 个槽」。原来那两个 init 注入已删除 ——
   它们对活着的实例无效，却会改掉与 App 切换器共用的那个类的容量，是纯风险。
+- **1.9.8 → 1.9.9：数量控制暂停，改成只读取证。**
+  1.9.8 的真机日志给出了确定结论：
+  `SBFloatingDockSuggestionsViewController 上没有 maxNumberOfIcons（视图容量），跳过`
+  —— 那个方法在 16.6.1 上根本不存在（`tomaszpoliszuk/DockController` 里那条对应的是别的系统版本），
+  两条 getter 因此都没生效，数量完全走系统默认值。**而这个状态下错位依旧发生**，
+  所以「槽位数不一致」不是错位的成因，1.9.7 那个推断是错的。
+  1.9.9 把数量控制整段停用（不再装任何数量相关 hook），换成两段**只读**取证：
+  ① 把 `SBFloatingDockController` / `SBFloatingDockSuggestionsModel` /
+  `SBFloatingDockSuggestionsViewController` / `SBFloatingDockPlatterView` /
+  `SBRecentDisplayItemsController` 在真机上的真实方法名（含参数个数与返回类型）
+  写进诊断日志；② 回到桌面后连采 5 帧系统 Dock 视图的几何（类名、窗口坐标 frame、
+  alpha、hidden、界面方向），用来定位错位到底发生在哪个视图、哪一帧。
+  两段都不装 hook、不改任何视图状态、不建常驻定时器。
 - **工作日闹钟永远是开着的。** 只是节假日不响；标记写在闹钟自身的重复位里，
   删掉闹钟即自然失效，插件不依赖任何闹钟 ID 名单。
 
