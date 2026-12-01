@@ -1,14 +1,84 @@
 #!/bin/sh
-# 卸载后脚本（1.7.0 新增）。
+# 卸载后脚本。
 #
-# 温控抑制是「把 dylib 注入温控服务」实现的：dylib 文件删掉之后，
-# 已经跑着的 thermalmonitord 内存里还留着那些 hook。让它重新起一次，
-# 就回到系统原样了 —— 不用重启设备，也不会影响其它任何功能。
+# 做两件事：
+#   1) 温控抑制是「把 dylib 注入温控服务」实现的：dylib 文件删掉之后，
+#      已经跑着的 thermalmonitord 内存里还留着那些 hook，让它重起一次
+#      就回到系统原样了 —— 不用重启设备。
+#   2) ★ 1.8.1：清掉本插件写在 /var/mobile 下的全部配置文件。
 #
-# 失败也不阻塞卸载。
+# 为什么必须自己删：
+#   dpkg 只会删「包里的文件」。偏好、日志、状态、节假日缓存这些都写在
+#   /var/mobile/Library/Preferences 下，不属于任何包 —— 不主动删就会一直
+#   留到下次安装，表现就是「卸了重装，上次的开关还在」。
+#
+# ★ 升级时绝不能删：
+#   dpkg 升级时会用 `upgrade` 参数调用旧包的 postrm。如果那时也清理，
+#   用户每升一次版本就丢一次设置。所以只认 remove / purge 两个参数。
+#
+# 全程 set +e：任何一步失败都不阻塞卸载，最坏情况只是残留。
 
 set +e
 
+# ---------------------------------------------------------------- 1) 温控
+# dylib 已经不在磁盘上了，让温控服务重新起一次，把内存里的 hook 丢掉。
 killall -9 thermalmonitord 2>/dev/null
+
+# ---------------------------------------------------------------- 2) 清理
+# 只处理真正的卸载。abort-install / abort-upgrade / upgrade / disappear
+# 都不能删 —— 前两个是安装失败回滚，后两个是升级 / 被别的包取代。
+case "$1" in
+    remove|purge) ;;
+    *) exit 0 ;;
+esac
+
+P=/var/mobile/Library/Preferences
+INSTALL_LOG=/var/mobile/ios16toolbox-install.log
+
+# 本插件写过的全部文件。只写死全名，不用通配符 ——
+# 通配符万一写错会把别的插件的配置一起删掉。
+FILES='com.zengyong.ios16toolbox.plist
+com.zengyong.ios16toolbox.log
+com.zengyong.ios16toolbox.safari.log
+com.zengyong.ios16toolbox.status.plist
+com.zengyong.ios16toolbox.netd.plist
+com.zengyong.ios16toolbox.diagnostics.txt
+com.zengyong.ios16toolbox.trace.log
+com.zengyong.ios16toolbox.holidays.plist
+com.zengyong.ios16toolbox.workday.plist
+com.zengyong.ios16toolbox.workdayids.plist
+com.zengyong.ios16toolbox.workdaymasks.plist
+com.zengyong.ios16toolbox.workdayalarms.plist'
+
+LEFT=''
+for f in $FILES; do
+    rm -f "$P/$f" 2>/dev/null
+    [ -e "$P/$f" ] && LEFT="$LEFT $f"
+done
+
+rm -f "$INSTALL_LOG" 2>/dev/null
+[ -e "$INSTALL_LOG" ] && LEFT="$LEFT ios16toolbox-install.log"
+
+# 先把结论写进 dpkg 的安装日志（不另建文件，否则又留下一个残留）。
+# 放在注销之前，保证这句话一定被记下来。
+if [ -z "$LEFT" ]; then
+    echo "iOS16 工具箱：已清除全部残留配置（12 个配置/日志文件 + 安装日志）"
+else
+    echo "iOS16 工具箱：以下文件没能删除，仍占着位置：$LEFT"
+fi
+
+# 让 cfprefsd 丢掉内存里的缓存。
+# 它把每个域的内容缓存在内存里，只删文件的话，下一次有进程读这个域、
+# 再顺手写一次，就会把缓存里的旧值整份写回磁盘 —— 那就是
+# 「明明删了，重装又回来了」。放在删除之后踢，它重新读盘只能读到空。
+killall -9 cfprefsd 2>/dev/null
+
+# 让桌面重新加载。
+# 卸载这一刻插件**还活在桌面进程里**：dylib 文件删了，但已经加载的代码还在跑
+# （工作日判定每 30 分钟会写一次文件、Safari 探针会写状态文件）。不把它踢掉，
+# 刚清干净的文件过一会儿又会被写回来 —— 这就是光删文件不够的原因。
+# 只踢一次：文件已经不在磁盘上，重开的桌面不会再加载插件，
+# 也就不存在反复注销的可能。
+killall -9 SpringBoard 2>/dev/null
 
 exit 0
