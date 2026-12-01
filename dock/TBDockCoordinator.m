@@ -45,6 +45,8 @@ static CGFloat gTBDockSavedAlpha = 1.0;
 
 static id gTBDockActiveObserver = nil;
 static NSTimeInterval gTBDockLastRecoverAttempt = 0;
+// 本会话「回到桌面补挂」的次数上限，避免在真的挂不上时反复扫窗口树。
+static NSInteger gTBDockRecoverAttempts = 0;
 
 // 观察的「应用到了前台」通知候选。
 //
@@ -66,10 +68,12 @@ static NSArray<NSString *> *TBDockForegroundNotificationNames(void) {
 // 启动熔断记录（卸载脚本会一起删掉）
 #define TB_DOCK_GUARD_PATH @"/var/mobile/Library/Preferences/com.zengyong.ios16toolbox.dockguard.plist"
 #define TB_DOCK_APPROVAL_PATH @"/var/mobile/Library/Preferences/com.zengyong.ios16toolbox.dockapproval.plist"
-#define TB_DOCK_APPROVAL_VERSION @"1.9.2-band-anchor"
+#define TB_DOCK_APPROVAL_VERSION @"1.9.3-transient-tolerant"
 #define TB_DOCK_OVERLAY_HEIGHT 88.0
-// 找宿主时最多向上找几层（Dock → 容器 → 图标页 → 根视图 → 窗口）
-#define TB_DOCK_HOST_MAX_DEPTH 6
+// 找宿主时最多向上找几层。iOS 16 的图标层比想象中深
+// （Dock → Dock 容器 → 图标列表 → 页面 → 根文件夹 → 桌面视图 → 窗口根视图 → 窗口），
+// 6 层在真机上会「爬到一半就放弃」，所以放宽到 12；每次最多 12 次坐标换算，开销可忽略。
+#define TB_DOCK_HOST_MAX_DEPTH 12
 
 #pragma mark - 本版本人工批准
 
@@ -326,15 +330,18 @@ static CGRect TBDockBottomIconsUnion(UIView *dockView, UIWindow *window, CGFloat
 // 无论走哪条，窄带都被夹在「窗口底部 88pt、下沿不越过 20pt 安全线、
 // 上沿不高于屏幕 55%」，所以结构上不可能再出现「挂到屏幕中部」或「压住手势条」。
 static BOOL TBDockResolveBand(UIView *dockView, UIView **outHost, CGRect *outHostFrame,
-                              CGRect *outWindowFrame, NSString **outWhy) {
+                              CGRect *outWindowFrame, NSString **outWhy, BOOL *outTransient) {
     if (outWhy) *outWhy = @"未说明";
+    // 默认按「环境还没准备好」处理：这种失败只说明这次算不出来，绝不代表功能坏了。
+    // 只有后面的「坐标换算不一致 / 窄带越界」才降级成真失败（那才是真的算错了）。
+    if (outTransient) *outTransient = YES;
     if (!dockView || !dockView.superview) {
-        if (outWhy) *outWhy = @"Dock 没有父视图";
+        if (outWhy) *outWhy = @"Dock 没有父视图（可能正在重建）";
         return NO;
     }
     UIWindow *window = dockView.window;
     if (!window) {
-        if (outWhy) *outWhy = @"Dock 不在窗口上";
+        if (outWhy) *outWhy = @"Dock 不在窗口上（可能正在转场）";
         return NO;
     }
     if (window.hidden || window.alpha < 0.01) {
@@ -417,6 +424,7 @@ static BOOL TBDockResolveBand(UIView *dockView, UIView **outHost, CGRect *outHos
         fabs(CGRectGetHeight(band) - TB_DOCK_OVERLAY_HEIGHT) > 0.5 ||
         fabs(CGRectGetWidth(band) - CGRectGetWidth(win)) > 0.5) {
         if (outWhy) *outWhy = @"窄带超出窗口";
+        if (outTransient) *outTransient = NO;     // 算错了，属于真失败
         return NO;
     }
 
@@ -425,11 +433,22 @@ static BOOL TBDockResolveBand(UIView *dockView, UIView **outHost, CGRect *outHos
     UIView *host = nil;
     CGRect hostFrame = CGRectZero;
     UIView *probe = dockView.superview;
+    UIView *lastProbe = nil;
+    NSInteger reached = 0;
+    BOOL hitHiddenAncestor = NO;
     for (NSInteger depth = 0; depth < TB_DOCK_HOST_MAX_DEPTH && probe; depth++) {
+        reached = depth + 1;
         // ★ UIWindow 自己的 -window 返回 nil，所以 probe == window 要单独放行，
         //   否则「根视图不满足时退到窗口」这一步永远走不到。
         if (probe != window && probe.window != window) break;
-        if (probe.hidden || probe.alpha < 0.01) break;
+        // 祖先被隐藏 / 被整体淡出：说明桌面此刻根本没显示（App 在前台、切换器、转场）。
+        // 这是「环境未就绪」，不是功能坏了 —— 1.9.2 就是把它当成真失败，连着三次就把
+        // 自己锁死了（真机日志 21:40:25 那三行）。
+        if (probe.hidden || probe.alpha < 0.01) {
+            hitHiddenAncestor = YES;
+            break;
+        }
+        lastProbe = probe;
         CGRect converted = CGRectZero;
         @try { converted = [window convertRect:band toView:probe]; }
         @catch (__unused NSException *e) { break; }
@@ -443,7 +462,17 @@ static BOOL TBDockResolveBand(UIView *dockView, UIView **outHost, CGRect *outHos
         probe = probe.superview;
     }
     if (!host) {
-        if (outWhy) *outWhy = @"没有能完整容纳窄带的宿主视图";
+        if (outWhy) {
+            *outWhy = [NSString stringWithFormat:
+                       @"没有能完整容纳窄带的宿主（向上 %ld 层，%@；末层 %@ %@；dock %@）",
+                       (long)reached,
+                       hitHiddenAncestor ? @"桌面未显示（祖先被隐藏）" : @"到顶或超出层数上限",
+                       lastProbe ? NSStringFromClass([lastProbe class]) : @"nil",
+                       lastProbe ? NSStringFromCGRect(lastProbe.bounds) : @"-",
+                       NSStringFromCGRect(dockInWindow)];
+        }
+        // 桌面没显示 → 停在这里就好，等回桌面再挂；不要据此认为几何坏了。
+        if (outTransient) *outTransient = YES;
         return NO;
     }
 
@@ -455,6 +484,7 @@ static BOOL TBDockResolveBand(UIView *dockView, UIView **outHost, CGRect *outHos
         fabs(CGRectGetMidY(back) - CGRectGetMidY(band)) > 2.0 ||
         fabs(CGRectGetWidth(back) - CGRectGetWidth(band)) > 4.0) {
         if (outWhy) *outWhy = @"宿主坐标换算不一致（可能带 transform）";
+        if (outTransient) *outTransient = NO;
         return NO;
     }
 
@@ -462,20 +492,48 @@ static BOOL TBDockResolveBand(UIView *dockView, UIView **outHost, CGRect *outHos
     if (outHostFrame) *outHostFrame = hostFrame;
     if (outWindowFrame) *outWindowFrame = band;
     if (outWhy) *outWhy = @"通过";
+    if (outTransient) *outTransient = NO;
     return YES;
 }
 
-static BOOL TBDockPositionOverlay(UIView *dockView) {
+// 上一次成功定位时，系统 Dock 在窗口里的矩形。用来做「什么都没变就什么都不做」的快速判定。
+static CGRect gTBDockLastDockRect;   // 静态区变量默认全 0
+static BOOL gTBDockLastDockRectValid = NO;
+
+static BOOL TBDockPositionOverlay(UIView *dockView, BOOL *outTransient) {
     TBFloatingDockView *view = gTBDockView;
     UIView *host = gTBDockHost;
+    if (outTransient) *outTransient = YES;
     if (!view || !dockView || !host) return NO;
+
+    CGRect dockNow = CGRectZero;
+    @try { dockNow = [dockView convertRect:dockView.bounds toView:dockView.window]; }
+    @catch (__unused NSException *e) { dockNow = CGRectZero; }
+
+    // ── 快速路径：宿主没变、Dock 的矩形一像素没动 → 直接算通过 ──────────────
+    // 回桌面、切应用、改任一设置都会触发位置复核。此时若 Dock 位置没变，
+    // 重新解析 band 只会引入噪声（转场中祖先视图可能暂时不可见/尺寸是临时的），
+    // 而 overlay 的 frame 是挂载时已经验收过的。1.9.2 就是在这里反复判失败，
+    // 连续三次后把自己锁死（真机 21:40:25 那三行）。
+    if (view.superview == host && view.window && view.window == dockView.window &&
+        gTBDockLastDockRectValid && TBDockRectHasFiniteValues(dockNow) &&
+        fabs(CGRectGetMinY(dockNow) - CGRectGetMinY(gTBDockLastDockRect)) < 1.0 &&
+        fabs(CGRectGetMinX(dockNow) - CGRectGetMinX(gTBDockLastDockRect)) < 1.0 &&
+        fabs(CGRectGetWidth(dockNow) - CGRectGetWidth(gTBDockLastDockRect)) < 1.0 &&
+        fabs(CGRectGetHeight(dockNow) - CGRectGetHeight(gTBDockLastDockRect)) < 1.0) {
+        if (outTransient) *outTransient = NO;
+        return YES;
+    }
 
     UIView *newHost = nil;
     CGRect hostFrame = CGRectZero;
     CGRect bandWindow = CGRectZero;
     NSString *why = nil;
-    if (!TBDockResolveBand(dockView, &newHost, &hostFrame, &bandWindow, &why)) {
-        TBLogThrottled(@"dock", @"geo-reject", 5.0, @"几何拒绝：%@；保留原生 Dock", why ?: @"未说明");
+    BOOL transient = YES;
+    if (!TBDockResolveBand(dockView, &newHost, &hostFrame, &bandWindow, &why, &transient)) {
+        if (outTransient) *outTransient = transient;
+        TBLogThrottled(@"dock", @"geo-reject", 5.0, @"几何未通过（%@）：%@；稍后再验",
+                       transient ? @"环境未就绪" : @"真失败", why ?: @"未说明");
         return NO;
     }
 
@@ -486,6 +544,7 @@ static BOOL TBDockPositionOverlay(UIView *dockView) {
             [view removeFromSuperview];
             [newHost addSubview:view];
         } @catch (__unused NSException *e) {
+            if (outTransient) *outTransient = NO;
             return NO;
         }
         gTBDockHost = newHost;
@@ -498,6 +557,7 @@ static BOOL TBDockPositionOverlay(UIView *dockView) {
 
     if (!view.window || ![view validateInteractiveGeometry]) {
         TBLog(@"dock", @"几何拒绝：overlay 未进入窗口或按钮 hitTest 校验失败");
+        if (outTransient) *outTransient = NO;
         return NO;
     }
 
@@ -508,8 +568,15 @@ static BOOL TBDockPositionOverlay(UIView *dockView) {
         fabs(CGRectGetMinY(actualWindowFrame) - CGRectGetMinY(bandWindow)) > 2.0 ||
         fabs(CGRectGetMaxY(actualWindowFrame) - CGRectGetMaxY(bandWindow)) > 2.0) {
         TBLog(@"dock", @"几何拒绝：overlay 实际 window frame 与目标不一致");
+        if (outTransient) *outTransient = NO;
         return NO;
     }
+
+    if (TBDockRectHasFiniteValues(dockNow)) {
+        gTBDockLastDockRect = dockNow;
+        gTBDockLastDockRectValid = YES;
+    }
+    if (outTransient) *outTransient = NO;
     return YES;
 }
 
@@ -565,9 +632,19 @@ static void TBDockValidateOrRecover(NSString *reason) {
         return;
     }
 
-    if (TBDockPositionOverlay(dock)) {
+    BOOL transient = NO;
+    if (TBDockPositionOverlay(dock, &transient)) {
         gTBDockRewrapCount = 0;          // 稳定了，重挂计数清零
         gTBDockValidateFailures = 0;
+        return;
+    }
+
+    // ★ 瞬时（桌面此刻没显示 / 正在转场）→ 什么都不做：
+    //   胶囊留在原宿主里（那块区域本来也看不见），原生 Dock 的 alpha 保持我们设的 0；
+    //   回到桌面时激活通知会再复核一次。绝不因为这种状态撤除或锁死。
+    if (transient) {
+        TBLogThrottled(@"dock", @"geo-transient", 8.0,
+                       @"位置复核本次不适用（%@）；胶囊保持原样，回桌面再验", reason ?: @"未说明");
         return;
     }
 
@@ -577,13 +654,16 @@ static void TBDockValidateOrRecover(NSString *reason) {
         return;
     }
 
-    // ★ 单次几何/命中失败不锁死。回桌面、滤镜切换、转场中继都可能让一次复核不过，
-    //   而 1.9.1 是「一次不过就解除授权」，真机上等于迟早自己把自己关掉。
+    // 真失败（坐标算出来但对不上 / 按钮命中不到）：先还原原生 Dock，再计数。
+    // 连续 3 次才「停止本次会话」，而且不写盘 —— 重启后自动再试。
+    // 写盘锁死（1.9.2 的 denied）会把一次偶发故障变成永久不生效，风险远大于收益。
     gTBDockValidateFailures += 1;
     TBDockDetach();
     if (gTBDockValidateFailures >= 3) {
         gTBDockValidateFailures = 0;
-        TBDockTripSafetyLatch(reason ?: @"位置复核连续失败");
+        gTBDockSessionArmed = NO;
+        TBLog(@"dock", @"位置复核连续 3 次真失败（%@）；本次会话不再尝试，原生 Dock 已还原。"
+                       @"重启后会自动再试，或把开关关掉再打开立即重试", reason ?: @"未说明");
     } else {
         TBLog(@"dock", @"位置复核未通过（第 %ld 次）：%@；已还原原生 Dock，回桌面时会再试",
               (long)gTBDockValidateFailures, reason ?: @"未说明");
@@ -861,7 +941,7 @@ static UIView *TBDockFindDockView(void) {
         for (UIView *candidate in tier) {
             total++;
             NSString *why = nil;
-            if (TBDockResolveBand(candidate, NULL, NULL, NULL, &why)) return candidate;
+            if (TBDockResolveBand(candidate, NULL, NULL, NULL, &why, NULL)) return candidate;
             if (!firstWhy) {
                 firstWhy = why;
                 CGRect dockRect = CGRectZero;
@@ -964,6 +1044,7 @@ static void TBDockDetach(void) {
     gTBDockSystemDock = nil;
     gTBDockHost = nil;
     gTBDockAttached = NO;
+    gTBDockLastDockRectValid = NO;
     TBLog(@"dock", @"悬浮 Dock 已撤除，系统 Dock 交互与透明度已恢复");
 }
 
@@ -974,9 +1055,15 @@ static void TBDockAttach(UIView *dockView) {
     if (gTBDockAttached && gTBDockSystemDock == dockView &&
         gTBDockView && gTBDockView.superview == gTBDockHost) {
         TBDockApplyContent(YES);
-        if (!TBDockPositionOverlay(dockView)) {
-            // 走同一套分级：单次失败只还原原生 Dock，连续三次才上安全锁。
-            TBDockValidateOrRecover(@"重复挂载时位置复核失败");
+        BOOL transient = NO;
+        if (!TBDockPositionOverlay(dockView, &transient)) {
+            if (transient) {
+                TBLogThrottled(@"dock", @"reattach-transient", 8.0,
+                               @"重复挂载：环境未就绪，保持现状，稍后再验");
+            } else {
+                // 走同一套分级：单次真失败只还原原生 Dock，连续三次才停本次会话。
+                TBDockValidateOrRecover(@"重复挂载时位置复核失败");
+            }
         } else TBDockSampleGeometry(@"reattach");
         return;
     }
@@ -1030,13 +1117,21 @@ static void TBDockAttach(UIView *dockView) {
         CGRect hostFrame = CGRectZero;
         CGRect bandWindow = CGRectZero;
         NSString *why = nil;
-        if (!TBDockResolveBand(dockView, &host, &hostFrame, &bandWindow, &why)) {
-            TBLog(@"dock", @"几何拒绝：%@；原生 Dock 完全保持原样", why ?: @"未说明");
+        BOOL transient = YES;
+        if (!TBDockResolveBand(dockView, &host, &hostFrame, &bandWindow, &why, &transient)) {
             [view removeFromSuperview];
             gTBDockView = nil;
             gTBDockSystemDock = nil;
             gTBDockHost = nil;
-            TBDockNoteMountFailure(why ?: @"底部窄带坐标校验失败");
+            if (transient) {
+                // 桌面此刻没显示（App 在前台 / 正在转场）：这不是故障，不累计失败，
+                // 回桌面时激活通知会再挂一次。
+                TBLogThrottled(@"dock", @"mount-skip", 6.0,
+                               @"这次先不挂（环境未就绪）：%@；原生 Dock 完全没动", why ?: @"未说明");
+            } else {
+                TBLog(@"dock", @"几何拒绝：%@；原生 Dock 完全保持原样", why ?: @"未说明");
+                TBDockNoteMountFailure(why ?: @"底部窄带坐标校验失败");
+            }
             return;
         }
 
@@ -1050,13 +1145,20 @@ static void TBDockAttach(UIView *dockView) {
         [view layoutIfNeeded];
 
         // 先验证 overlay 自己的 window 坐标与按钮 hitTest，再允许隐藏原生 Dock。
-        if (!TBDockPositionOverlay(dockView) || ![view validateInteractiveGeometry]) {
-            TBLog(@"dock", @"挂载前验收失败：overlay 几何或按钮 hitTest 不通过，回退原生 Dock");
+        BOOL verifyTransient = NO;
+        if (!TBDockPositionOverlay(dockView, &verifyTransient) ||
+            ![view validateInteractiveGeometry]) {
             [view removeFromSuperview];
             gTBDockView = nil;
             gTBDockSystemDock = nil;
             gTBDockHost = nil;
-            TBDockNoteMountFailure(@"overlay frame 或按钮 hitTest 校验失败");
+            if (verifyTransient) {
+                TBLogThrottled(@"dock", @"verify-transient", 6.0,
+                               @"挂载前验收遇到环境变化，本次放弃；原生 Dock 未改动");
+            } else {
+                TBLog(@"dock", @"挂载前验收失败：overlay 几何或按钮 hitTest 不通过，回退原生 Dock");
+                TBDockNoteMountFailure(@"overlay frame 或按钮 hitTest 校验失败");
+            }
             return;
         }
 
@@ -1074,6 +1176,8 @@ static void TBDockAttach(UIView *dockView) {
         TBDockScheduleStagedSample();
         TBDockStoreCurrentApproval();
         gTBDockSoftFailures = 0;
+        gTBDockRecoverAttempts = 0;
+        gTBDockValidateFailures = 0;
         TBDockGuardNoteStable();
     } @catch (__unused NSException *e) {
         TBDockDetach();
@@ -1108,11 +1212,13 @@ static void TBDockActiveNotification(NSNotification *note) {
         // 没挂上（开机太早 / 上次复核失败已还原）→ 回到桌面时补挂一次，5 秒节流。
         // 这条同时也是开机阶梯之外的最后一道保险：只要用户回到桌面，就有一次机会。
         if (!gTBDockAttached) {
-            // 本次会话已经失败太多次就不要再反复扫窗口树了（原生 Dock 一直是好的）。
-            if (gTBDockSoftFailures >= 6) return;
+            // 每次回桌面最多补挂一次（5 秒节流），整个会话最多 20 次。
+            // 这是纯上限保护：不是周期定时器，用完就不再扫窗口树。
+            if (gTBDockRecoverAttempts >= 20) return;
             NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
             if (now - gTBDockLastRecoverAttempt >= 5.0) {
                 gTBDockLastRecoverAttempt = now;
+                gTBDockRecoverAttempts += 1;
                 TBDockAttemptAttach(@"回到桌面");
             }
             return;
@@ -1173,7 +1279,9 @@ static void TBDockAttemptAttach(NSString *tag) {
     if (!TBDockFeatureEnabled()) return;
     UIView *dock = TBDockFindDockView();
     if (!dock) {
-        gTBDockSoftFailures += 1;
+        // 找不到宿主绝大多数是「桌面此刻没显示」（App 在前台 / 正在转场），
+        // 所以这里不累计失败次数 —— 一旦累计到上限，「回到桌面自动补挂」这条唯一的
+        // 兜底就会被永久关掉，用户就只能靠重启。
         TBLogThrottled(@"dock", @"find-fail", 10.0,
                        @"没有可用的 Dock 宿主（%@），保留原生 Dock", tag ?: @"");
         return;
@@ -1278,9 +1386,13 @@ void TBFloatingDockPreferencesChanged(void) {
             return;
         }
 
-        // 只有用户明确从关切到开才给本次进程授权；其它偏好刷新不能绕过升级保护。
+        // armed=NO 只有两种来源：起读时读到旧版安全锁，或本次会话连续三次真失败。
+        // 都不应该在每次偏好刷新时反复尝试；日志写清楚「怎么恢复」即可，
+        // 不要再出现「人工批准」这种让人误解的说法。
         if (!justEnabled && !gTBDockSessionArmed) {
-            TBLog(@"dock", @"悬浮 Dock 尚未获得本版本人工批准；请关闭后重新打开");
+            TBLogThrottled(@"dock", @"disarmed", 30.0,
+                           @"本次会话已停止尝试悬浮 Dock（开关仍是开）；重启会自动再试，"
+                           @"或把开关关掉再打开立即重试");
             return;
         }
         if (justEnabled) {
