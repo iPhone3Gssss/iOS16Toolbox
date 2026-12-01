@@ -145,6 +145,138 @@ static void tb_dockDidMoveToWindow(id self, SEL _cmd) {
 //   仍然保留的是「透明 Dock」——它只作用于普通 Dock（SBDockView），
 //   见下面一段与 TBDockApplyStyle。
 
+#pragma mark - 系统自带的 iPad 浮动 Dock（1.9.6 实验）
+
+// 思路：**不接管手势、不写 ivar、不动排版**，只翻系统自己的能力位，
+// 让系统自己那套「iPad Dock（App 内从底部上滑浮出）」跑起来。
+//
+// ★ 依据（可查证的源码，不是推测）：
+//   github.com/nahtedetihw/FloatingDockXVI 的 Tweak.xm，iOS 16 分支上用的就是：
+//     %hook SBFloatingDockController
+//       + (BOOL)isFloatingDockSupported { return YES; }
+//     %hook SBFluidSwitcherViewController
+//       - (BOOL)isFloatingDockGesturePossible { ... return YES / NO; }
+//   前者是「iPhone 支不支持浮动 Dock」的总能力位；
+//   后者才是 iOS 16 上「上滑能不能把 Dock 叫出来」的闸门。
+//   两个都翻才有效 —— 只翻前一个是 1.4.0 之前那批版本没做到位的地方。
+//
+// ★ 为什么这样是安全的（对照 1.2.x 的两次安全模式）：
+//   · 两条都是「无参 + 返回 BOOL」的 getter，不改任何视图、不写任何 ivar；
+//   · 安装前校验：类存在、方法存在、参数个数 == 2、返回类型是 c/B/b，
+//     任何一项不符就直接放弃，绝不往系统类里加方法；
+//   · 开关关着时原样转调系统实现 —— 拨回去立刻恢复原生行为，不需要注销；
+//   · 不碰 suggestions 的容量 / 槽位 / init，也就是当年真正把桌面搞崩的那一层。
+//
+// ★ 已知代价（如实写在这里）：打开后 Dock 由系统管，我们那条自绘胶囊必须让位
+//   （见 TBDockRuntime.m 的互斥），且「最近使用」会按系统默认来。切换后可能需要注销一次。
+
+// ★ 为什么这里要缓存：-isFloatingDockGesturePossible 会在手势判定里被高频查询
+//   （一次上滑可能几十到上百次），而 TBool() 每次都要读一遍 plist。
+//   在手势热路径上读盘会掉帧，所以最多每 0.5 秒读一次；
+//   关掉开关后 0.5 秒内也会自动回到系统原值，不需要注销。
+static BOOL TBSystemFloatingDockOn(void) {
+    static BOOL cached = NO;
+    static CFAbsoluteTime cachedAt = 0;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (cachedAt > 0 && (now - cachedAt) < 0.5) return cached;
+    cached = TBool(kSystemFloatingDock);
+    cachedAt = now;
+    return cached;
+}
+
+static BOOL (*tb_orig_systemFloatingDockSupported)(id, SEL);
+static BOOL tb_systemFloatingDockSupported(id self, SEL _cmd) {
+    if (TBSystemFloatingDockOn()) return YES;
+    return tb_orig_systemFloatingDockSupported ? tb_orig_systemFloatingDockSupported(self, _cmd) : NO;
+}
+
+static BOOL (*tb_orig_floatingDockGesturePossible)(id, SEL);
+static BOOL tb_floatingDockGesturePossible(id self, SEL _cmd) {
+    if (TBSystemFloatingDockOn()) return YES;
+    return tb_orig_floatingDockGesturePossible ? tb_orig_floatingDockGesturePossible(self, _cmd) : NO;
+}
+
+// 只装「无参 + 返回 BOOL」的 getter。返回 NO 时日志写清是哪一项没过，
+// 这样真机上一眼能看出「是类没有、方法没有，还是签名不符」。
+static BOOL TBInstallBoolGetterGuarded(const char *clsName, const char *selName,
+                                       BOOL asClassMethod, IMP replacement, IMP *original,
+                                       NSInteger *attached, NSInteger *total) {
+    if (!clsName || !selName || !replacement || !original) return NO;
+
+    Class cls = objc_getClass(clsName);
+    if (!cls) {
+        TBLog(@"dock", @"系统浮动 Dock：类 %@ 不存在，跳过", @(clsName));
+        return NO;
+    }
+    (*total)++;
+
+    SEL sel = sel_registerName(selName);
+    Class target = asClassMethod ? object_getClass((id)cls) : cls;
+    Method method = target ? class_getInstanceMethod(target, sel) : NULL;
+    if (!method) {
+        TBLog(@"dock", @"系统浮动 Dock：%@ 上没有 %@，跳过", @(clsName), @(selName));
+        return NO;
+    }
+    if (method_getNumberOfArguments(method) != 2) {
+        TBLog(@"dock", @"系统浮动 Dock：%@ 的参数个数不是 2，跳过", @(selName));
+        return NO;
+    }
+    const char *types = method_getTypeEncoding(method);
+    char ret = (types && types[0]) ? types[0] : '\0';
+    if (ret != 'c' && ret != 'B' && ret != 'b') {
+        TBLog(@"dock", @"系统浮动 Dock：%@ 返回类型不是 BOOL（%c），跳过", @(selName), ret ? ret : '?');
+        return NO;
+    }
+
+    if (!TBInstallHook(cls, selName, 2, replacement, original, asClassMethod)) {
+        TBLog(@"dock", @"系统浮动 Dock：%@ 安装失败（已装过或取不到原始实现）", @(selName));
+        return NO;
+    }
+    (*attached)++;
+    TBLog(@"dock", @"系统浮动 Dock：%@ 已接管（开关关着时原样返回）", @(selName));
+    return YES;
+}
+
+static void TBInstallSystemFloatingDockHooks(NSInteger *attached, NSInteger *total) {
+    // 每个进程只装一次：这两个 orig 指针是全局唯一的，
+    // 对同一位置装第二次会让「关掉开关」变成递归调用自己（1.6.3 的老坑）。
+    static BOOL installed = NO;
+    if (installed) return;
+    installed = YES;
+
+    TBInstallBoolGetterGuarded("SBFloatingDockController", "isFloatingDockSupported",
+                               YES, (IMP)tb_systemFloatingDockSupported,
+                               (IMP *)&tb_orig_systemFloatingDockSupported, attached, total);
+
+    // 上滑闸门：iOS 16 上这个 getter 可能挂在 SBFluidSwitcherViewController，
+    // 也可能只在子类 SBMainSwitcherViewController 上。先试前者，装不上再试后者。
+    // ★ 两者只能装一个 —— tb_orig_floatingDockGesturePossible 是唯一指针，
+    //   两边都装会让「开关关着时转调原始实现」调回我们自己（1.6.3 的递归坑）。
+    BOOL gestureHooked = TBInstallBoolGetterGuarded("SBFluidSwitcherViewController",
+                                                    "isFloatingDockGesturePossible", NO,
+                                                    (IMP)tb_floatingDockGesturePossible,
+                                                    (IMP *)&tb_orig_floatingDockGesturePossible,
+                                                    attached, total);
+    if (!gestureHooked) {
+        gestureHooked = TBInstallBoolGetterGuarded("SBMainSwitcherViewController",
+                                                   "isFloatingDockGesturePossible", NO,
+                                                   (IMP)tb_floatingDockGesturePossible,
+                                                   (IMP *)&tb_orig_floatingDockGesturePossible,
+                                                   attached, total);
+    }
+
+    // 只读：把两个类的真实存在情况写一行，下一轮不用再猜。
+    // 不调用任何方法、不装 hook，只问 objc_getClass 与 class_getInstanceMethod。
+    Class fluid = objc_getClass("SBFluidSwitcherViewController");
+    Class mainSwitcher = objc_getClass("SBMainSwitcherViewController");
+    BOOL fluidHas = (fluid != Nil) && (class_getInstanceMethod(fluid, sel_registerName("isFloatingDockGesturePossible")) != NULL);
+    BOOL mainHas = (mainSwitcher != Nil) && (class_getInstanceMethod(mainSwitcher, sel_registerName("isFloatingDockGesturePossible")) != NULL);
+    TBLog(@"dock", @"系统浮动 Dock：闸门类 SBFluidSwitcher=%@ 有方法=%d · SBMainSwitcher=%@ 有方法=%d · 已接管=%d",
+          fluid ? @"在" : @"无", fluidHas ? 1 : 0,
+          mainSwitcher ? @"在" : @"无", mainHas ? 1 : 0,
+          gestureHooked ? 1 : 0);
+}
+
 #pragma mark - 控制中心
 
 static void (*tb_orig_buttonTapped)(id, SEL, id);
@@ -909,6 +1041,12 @@ void TBIInstallSpringBoardHooks(void) {
 
     // 监听开关变更：透明 Dock / 手势横条改动后立即重画，不需要注销。
     TBStartVisualRefreshObserver();
+
+    // ★ 1.9.6：系统自带 iPad 浮动 Dock（实验）。两条「返回 BOOL」的 getter，
+    //   开关关着时原样转调系统实现，行为与不装完全一致。
+    //   装在这里（而不是开关打开时再装）是为了让「拨开关 → 下一次注销即生效」，
+    //   不需要在运行时动态装 hook —— 那是 1.2.x 反复出事的做法。
+    TBInstallSystemFloatingDockHooks(&attached, &total);
 
     TBWriteHookStatus(@"SpringBoard", attached, total);
     TBLog(@"sb", @"桌面 hook 安装完成：%ld 项", (long)attached);

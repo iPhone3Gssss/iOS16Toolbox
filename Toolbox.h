@@ -21,7 +21,7 @@
 // 不带 CFBundleShortVersionString，读不到就退到 1.1.0 —— 之前诊断页显示
 // 「插件版本 1.1.0」就是这么来的。改成一个唯一的编译期常量，主程序 / 设置页
 // / 诊断页都读它，不会再对不上。
-#define TB_VERSION_STRING @"1.9.5"
+#define TB_VERSION_STRING @"1.9.6"
 
 // 设置页要主动发出的一条 Darwin 通知：让桌面立刻重算一次「今天要不要响」。
 #define TB_NOTIFY_WORKDAY_SYNC    @"com.zengyong.ios16toolbox/workdaysync"
@@ -55,6 +55,10 @@
 //   注意：这两个键只有桌面与设置页读，不参与跨沙盒状态通道。
 #define kFloatingDock        @"FloatingDock"
 #define kFloatingDockRecents @"FloatingDockRecents"
+// ★ 1.9.6：改用「系统自带的 iPad 浮动 Dock」（实验，默认关闭）。
+//   与 kFloatingDock 互斥：两个都开时本开关优先，自绘那套不挂载。
+//   实现只有两条「返回 BOOL 的 getter」，不接管手势、不写 ivar、不碰排版。
+#define kSystemFloatingDock  @"SystemFloatingDock"
 // ★ 1.4.0：kFloatingDock / kRecentCount 已删除（浮动 Dock 与最近使用图标功能移除）。
 //   偏好 plist 里可能还留着旧值，但已经没有任何代码读它们，也不会影响系统。
 //   ↑ 1.9.0 重新启用了新的键名（FloatingDock / FloatingDockRecents），语义与旧键不同：

@@ -3,7 +3,7 @@
 面向 **iOS 16（Dopamine / rootless）** 的整合型越狱插件：一个设置入口，每个功能一个独立开关，
 装好默认全关（包括「启用日志」，要看诊断时先把它打开），随时可逆。
 
-- 包名 `com.zengyong.ios16toolbox` · 版本 **1.9.5**
+- 包名 `com.zengyong.ios16toolbox` · 版本 **1.9.6**
 - 架构 `iphoneos-arm64`（arm64 + arm64e 双切片）· rootless 路径 `/var/jb`
 - 无第三方运行时依赖（不链接 CydiaSubstrate / libhooker，只用系统库）
 - 实测环境：iPhone 13 Pro（iPhone14,2）· iOS 16.6.1 · Dopamine 3.0.13
@@ -55,10 +55,16 @@
   就按「环境未就绪」跳过，原地不动；转场结束后补一次一次性复核再确认位置。
   同时挡掉了 `com.apple.Spotlight`、锁屏这类系统界面进程（它们会被
   `-runningApplications` 一起返回，放进 Dock 里既没意义图标也不对），胶囊也加厚到 80pt 左右。
-- **关于「从底部上滑呼出 Dock」**：iPhone 上没有 iPad 那条手势链路，要复刻必须接管
-  SpringBoard 的 home 手势管理器 —— 那是桌面最核心的一层，钩错就是死机 / 无限注销。
-  1.9.5 先加了**只读**的手势栈探测（不 hook、不改状态），把真实类名和主窗口上的
-  手势识别器写进诊断日志，拿到准确信息后才会考虑下钩子。
+- **关于「从底部上滑呼出 Dock」——1.9.6 更正了 1.9.5 的说法。**
+  1.9.5 写过「iPhone 上没有这条链路、必须接管手势管理器」，这句话是错的。
+  复核旧版源码（1.2.7–1.3.0）后确认：那时全树 0 处手势代码，开启浮动 Dock 只用了
+  `SBFloatingDockController +isFloatingDockSupported → YES` 一条 —— 也就是说
+  iPad 那条链路在 iPhone 的二进制里**是存在的**，只是被这个能力位关掉了。
+  对照开源实现 `FloatingDockXVI` 的 `Tweak.xm`（iOS 16 分支）还多一条：
+  `SBFluidSwitcherViewController -isFloatingDockGesturePossible` —— 这才是上滑的闸门。
+  所以 1.9.6 新增一个**实验开关**「改用系统自带 iPad Dock」：只接管这两个
+  「无参 + 返回 BOOL」的方法，不接管手势、不写 ivar、不碰排版；开关关着时原样转调
+  系统实现。它与自绘胶囊互斥（系统版优先），切换后注销一次生效。
 - **工作日闹钟永远是开着的。** 只是节假日不响；标记写在闹钟自身的重复位里，
   删掉闹钟即自然失效，插件不依赖任何闹钟 ID 名单。
 

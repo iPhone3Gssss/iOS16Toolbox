@@ -22,8 +22,13 @@ BOOL TBDockSystemSupported(void) {
 }
 
 BOOL TBDockFeatureEnabled(void) {
-    // 总开关默认关。首次安装时 postinst 会写一份十个开关全 false 的 plist，
+    // 总开关默认关。首次安装时 postinst 会写一份全 false 的 plist，
     // 所以「没有配置」和「用户关掉」都会得到 NO —— 两者行为一致，符合预期。
+    //
+    // ★ 1.9.6：与「系统自带 iPad Dock」互斥。那套一旦生效，Dock 由系统自己
+    //   管理，我们再画一条胶囊就重叠了 —— 所以它开着时这里一律返回 NO。
+    //   所有挂载路径都会问这个函数，在这里判一次即可，不需要在别处再补。
+    if (TBool(kSystemFloatingDock)) return NO;
     return TBool(kFloatingDock);
 }
 

@@ -64,6 +64,8 @@ extern char **environ;
 // 1.9.0 新增：仿 iPad 悬浮 Dock
 #define kFloatingDock        @"FloatingDock"
 #define kFloatingDockRecents @"FloatingDockRecents"
+// 1.9.6 新增：改用系统自带的 iPad 浮动 Dock（实验，与上面那条互斥）
+#define kSystemFloatingDock  @"SystemFloatingDock"
 
 // 行标识：didSelect 靠它认行，和界面文案完全解耦（改文案也不会点错行）
 // ★ 1.8.0：删掉 TBRowRespring / TBRowRefreshBatt —— 对应的两行已经移除。
@@ -894,8 +896,9 @@ static void TBAppend(NSMutableArray *array, id object) {
     // ★ 1.9.4：点图标改走系统自己的图标点击入口（毫秒级、不卡桌面），
     //   「最近使用」补了一条不依赖通知的来源（运行中的应用按最后激活时间排序）。
     TBAppend(list, [self tb_group:@"悬浮 Dock"
-                           footer:@"打开后会把系统 Dock 视觉隐藏，换成自绘的胶囊 Dock（读不到你现有的固定应用时不会接管）。\n本版不需要手动关开：开机和每次回桌面都会自动尝试；在 App 里改设置不会误判失败。\n点图标走系统原生启动，回桌面不会跳位，「最近使用」取的是当前在运行的应用（已过滤系统界面）；胶囊区域不响应系统 Dock 的长按菜单与拖拽，要编辑 Dock 请先关掉本开关。"]);
+                           footer:@"两条路二选一，都开时下面那条（系统版）优先，「仿 iPad 悬浮 Dock」不会挂载。\n① 仿 iPad 悬浮 Dock：自绘胶囊，常驻在桌面底部。不需要手动关开；点图标走系统原生启动，回桌面不会跳位。它不响应系统 Dock 的长按菜单与拖拽。\n② 系统自带：只打开系统自己的能力位，让 iPad 那套 Dock 自己跑（App 内从底部上滑叫出）。不接管手势、不写任何系统字段，关掉即恢复。\n★ 系统版是实验功能：切换后请注销一次（右上角）；如果出现异常，把这个开关关掉再注销就回到原样。"]);
     TBAppend(list, [self tb_switch:@"仿 iPad 悬浮 Dock" key:kFloatingDock]);
+    TBAppend(list, [self tb_switch:@"改用系统自带 iPad Dock（实验）" key:kSystemFloatingDock]);
     TBAppend(list, [self tb_button:[NSString stringWithFormat:@"最近应用数量：%ld 个", (long)TBDockRecentsSetting()]
                             action:nil id:TBRowDockRecents]);
 
