@@ -72,8 +72,8 @@ static NSArray<NSString *> *TBDockForegroundNotificationNames(void) {
 // 启动熔断记录（卸载脚本会一起删掉）
 #define TB_DOCK_GUARD_PATH @"/var/mobile/Library/Preferences/com.zengyong.ios16toolbox.dockguard.plist"
 #define TB_DOCK_APPROVAL_PATH @"/var/mobile/Library/Preferences/com.zengyong.ios16toolbox.dockapproval.plist"
-#define TB_DOCK_APPROVAL_VERSION @"1.9.4-icon-launch"
-#define TB_DOCK_OVERLAY_HEIGHT 88.0
+#define TB_DOCK_APPROVAL_VERSION @"1.9.5-stealth-geometry"
+#define TB_DOCK_OVERLAY_HEIGHT 96.0
 // 找宿主时最多向上找几层。iOS 16 的图标层比想象中深
 // （Dock → Dock 容器 → 图标列表 → 页面 → 根文件夹 → 桌面视图 → 窗口根视图 → 窗口），
 // 6 层在真机上会「爬到一半就放弃」，所以放宽到 12；每次最多 12 次坐标换算，开销可忽略。
@@ -386,6 +386,25 @@ static BOOL TBDockResolveBand(UIView *dockView, UIView **outHost, CGRect *outHos
     CGRect dockInWindow = CGRectZero;
     @try { dockInWindow = [dockView convertRect:dockView.bounds toView:window]; }
     @catch (__unused NSException *e) { dockInWindow = CGRectZero; }
+
+    // ★ 1.9.5：转场期间整个桌面层会被整体缩放（回桌面约 0.88）。
+    //   这时 Dock 的窗口矩形是**临时值**，按它算出来的 band 会整体上移约 20pt
+    //   （真机日志 21:51:15.707：root 从 {0,722} 变成 {0,701.84}），
+    //   动画一结束再跳回来 —— 用户看到的就是「图标错位一下再归位」。
+    //   只接受缩放已回到 1.0 的采样；否则按「环境未就绪」跳过，胶囊原地不动。
+    if (TBDockRectHasFiniteValues(dockInWindow) &&
+        dockView.bounds.size.width > 1.0 && dockView.bounds.size.height > 1.0) {
+        CGFloat scaleX = CGRectGetWidth(dockInWindow) / dockView.bounds.size.width;
+        CGFloat scaleY = CGRectGetHeight(dockInWindow) / dockView.bounds.size.height;
+        if (fabs(scaleX - 1.0) > 0.02 || fabs(scaleY - 1.0) > 0.02) {
+            if (outWhy) {
+                *outWhy = [NSString stringWithFormat:@"桌面正在转场/缩放（%.3f × %.3f），暂不重算位置",
+                           (double)scaleX, (double)scaleY];
+            }
+            if (outTransient) *outTransient = YES;
+            return NO;
+        }
+    }
 
     if (TBDockRectHasFiniteValues(dockInWindow)) {
         CGFloat dw = CGRectGetWidth(dockInWindow);
@@ -1030,6 +1049,10 @@ static void TBDockApplyContent(BOOL reloadFixed) {
         view.fixedIdentifiers = fixed;
         view.recentIdentifiers = recent;
         [view reloadContent];
+        // 1.9.5：重建出来的按钮默认 frame 是 (0,0)，要等下一次 layout 才排到位。
+        // 回桌面时如果跨了一帧，用户就会看到图标先在左上角挤一下再散开。
+        // 这里同帧排好，视觉上直接是最终位置。
+        [view layoutIfNeeded];
     } @catch (__unused NSException *e) {}
 }
 
@@ -1198,6 +1221,91 @@ static void TBDockAttach(UIView *dockView) {
     }
 }
 
+#pragma mark - 手势栈探测（只读）
+
+// ★ 1.9.5：为「从底部上滑呼出浮动 Dock」做前置勘察。
+//
+// 为什么先探测而不直接 hook：真机上要让底部上滑「先浮出 Dock」，必须接管 SpringBoard
+// 的 home 手势链路。那条链路在 iOS 16.6.1 上具体是哪些类、挂在哪个 window 上，
+// 我在本地无法离线确认。盲 hook 等于拿桌面赌安全模式 —— 一旦钩错，表现就是死机 /
+// 无限注销。所以这一轮**只读不写**：把真实存在的类名、主窗口上挂着的手势识别器
+// 记进诊断日志，下一版据此精确下钩子，不猜。
+//
+// 这一层严格约束：
+//   · 只调 objc_getClass 和读属性/GestureRecognizer 数组，不 hook、不改任何状态、不创建手势；
+//   · 每进程只跑一次（3 秒后，等 SpringBoard 把窗口建完）；
+//   · 日志最多 16 个类名 / 16 个识别器，避免刷屏。
+static void TBDockProbeGestureStack(void) {
+    @try {
+        NSArray<NSString *> *interesting = @[
+            @"SBFluidSwitcherGestureManager",
+            @"SBFluidSwitcherViewController",
+            @"SBHomeGestureSettings",
+            @"SBHomeGesturePanGestureRecognizer",
+            @"SBScreenEdgePanGestureRecognizer",
+            @"SBSwitcherController",
+            @"SBWorkspace",
+            @"SBApplicationController",
+            @"SBIconController",
+        ];
+        NSMutableArray<NSString *> *present = [NSMutableArray array];
+        for (NSString *name in interesting) {
+            if (objc_getClass(name.UTF8String)) [present addObject:name];
+        }
+        TBLog(@"dock", @"手势探测：相关类 %lu/%lu 存在：%@",
+              (unsigned long)present.count, (unsigned long)interesting.count,
+              [present componentsJoinedByString:@", "]);
+
+        UIWindow *mainWindow = nil;
+        @try {
+            Class appClass = objc_getClass("UIApplication");
+            if (appClass) {
+                id app = ((id (*)(id, SEL))objc_msgSend)(appClass, sel_registerName("sharedApplication"));
+                if (app) {
+                    // app.windows 在 iOS 15 起弃用，本工程 -Werror 会直接编译失败，
+                    // 所以一律走运行时取值（1.9.1 踩过这个坑）。
+                    id windows = ((id (*)(id, SEL))objc_msgSend)(app, sel_registerName("windows"));
+                    if ([windows isKindOfClass:[NSArray class]]) {
+                        for (id candidate in (NSArray *)windows) {
+                            if (![candidate isKindOfClass:[UIWindow class]]) continue;
+                            UIWindow *window = (UIWindow *)candidate;
+                            if (window.isKeyWindow) { mainWindow = window; break; }
+                        }
+                        if (!mainWindow) {
+                            for (id candidate in (NSArray *)windows) {
+                                if (![candidate isKindOfClass:[UIWindow class]]) continue;
+                                mainWindow = (UIWindow *)candidate;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        } @catch (__unused NSException *e) {}
+
+        if (!mainWindow) {
+            TBLog(@"dock", @"手势探测：没有找到可用的主窗口，跳过识别器枚举");
+            return;
+        }
+
+        NSMutableArray<NSString *> *recognizers = [NSMutableArray array];
+        @try {
+            for (UIGestureRecognizer *recognizer in mainWindow.gestureRecognizers) {
+                if (![recognizer isKindOfClass:[UIGestureRecognizer class]]) continue;
+                NSString *name = NSStringFromClass([recognizer class]);
+                if (!name.length || [recognizers containsObject:name]) continue;
+                [recognizers addObject:name];
+                if (recognizers.count >= 16) break;
+            }
+        } @catch (__unused NSException *e) {}
+
+        TBLog(@"dock", @"手势探测：主窗口 %@ 上识别器 %lu 个：%@",
+              NSStringFromClass([mainWindow class]),
+              (unsigned long)recognizers.count,
+              recognizers.count ? [recognizers componentsJoinedByString:@", "] : @"无");
+    } @catch (__unused NSException *e) {}
+}
+
 #pragma mark - 通知
 
 static void TBDockForegroundNotification(NSNotification *note) {
@@ -1242,6 +1350,17 @@ static void TBDockActiveNotification(NSNotification *note) {
         UIView *dock = gTBDockSystemDock;
         if (dock) TBDockValidateOrRecover(@"SpringBoard 激活后位置复核失败");
         if (gTBDockAttached) TBDockScheduleStagedSample();
+
+        // ★ 1.9.5：上面这次复核多半会被「桌面正在缩放」挡回（那是对的，不该在动画里重排）。
+        // 这里补一次一次性复核，等转场结束、缩放回到 1.0 再确认位置。
+        // 只是一个 dispatch_after，跑一次就结束，不是周期定时器。
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.7 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (!gTBDockAttached || !gTBDockSessionArmed) return;
+            if (!gTBDockView || !gTBDockSystemDock) return;
+            TBDockApplyContent(NO);
+            TBDockValidateOrRecover(@"回桌面转场结束后位置复核失败");
+        });
     });
 }
 
@@ -1343,6 +1462,14 @@ void TBFloatingDockStart(void) {
 
     TBDockInstallActiveObserver();
     TBDockInstallRecentsObservers();
+
+    // 手势栈只读探测：3 秒后跑一次（等 SpringBoard 把窗口建完），每进程一次。
+    // 只在功能开启时做，关着的时候一行日志都不写。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (!TBDockFeatureEnabled()) return;
+        TBDockProbeGestureStack();
+    });
 
     // 清理已卸载的条目：内部是一次 LaunchServices 查询，放到后台，
     // 不要占着开机主线程（1.9.3 真机上这段曾让桌面起来慢半秒）。

@@ -45,8 +45,16 @@ static BOOL TBDockIdentifierLooksValid(NSString *identifier) {
     if (identifier.length < 3 || identifier.length > 200) return NO;
     if ([identifier rangeOfString:@"."].location == NSNotFound) return NO;
     if ([identifier rangeOfString:@" "].location != NSNotFound) return NO;
-    // 桌面自身不该出现在「最近使用」里
-    if ([identifier isEqualToString:@"com.apple.springboard"]) return NO;
+
+    // ★ 1.9.5：-runningApplications 会把系统界面进程也列进来（搜索、锁屏、通知中心），
+    //   它们的图标放进 Dock 里既不和谐也没有意义。按名字挡掉，
+    //   比逐条去查 LSApplicationProxy 便宜得多（后者在主线程上是多余的 XPC 往返）。
+    //   注意这里只挡系统 UI，Safari（com.apple.mobilesafari）、设置这类真实应用要保留。
+    if ([identifier rangeOfString:@"springboard" options:NSCaseInsensitiveSearch].location != NSNotFound) return NO;
+    if ([identifier rangeOfString:@"spotlight" options:NSCaseInsensitiveSearch].location != NSNotFound) return NO;
+    if ([identifier rangeOfString:@"lockScreen" options:NSCaseInsensitiveSearch].location != NSNotFound) return NO;
+    if ([identifier isEqualToString:@"com.apple.SBUserNotification"]) return NO;
+    if ([identifier isEqualToString:@"com.apple.IncomingCall"]) return NO;
     return YES;
 }
 

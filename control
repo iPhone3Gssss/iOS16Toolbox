@@ -1,6 +1,6 @@
 Package: com.zengyong.ios16toolbox
 Name: iOS16 Toolbox
-Version: 1.9.4
+Version: 1.9.5
 Architecture: iphoneos-arm64
 Description: 整合型小工具（iOS 16.0–16.6.1 / Dopamine rootless）：禁用 App 资源库、隐藏底部手势横条、透明 Dock、控制中心真实关闭 Wi-Fi/蓝牙、禁用 Safari 网址自动补全、时钟「重复」里的工作日（含调休）闹钟、App 联网控制、隐藏「未知部件」提示并显示真实电池健康、温控抑制、诊断日志。
 Maintainer: zengyong

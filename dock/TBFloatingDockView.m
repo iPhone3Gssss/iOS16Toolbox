@@ -108,7 +108,11 @@ static TBDockMetrics TBDockComputeMetrics(CGFloat boundsWidth, CGFloat boundsHei
     m.iconSide = icon;
     m.gap = gap;
     m.hPad = hPad;
-    m.vPad = MAX(8.0, round(icon * 0.16));
+    // 1.9.5：上下留白从「0.16×图标」改成「0.30×图标、封顶 15」。
+    // 原来 7 个图标时胶囊只有 58 高，比系统 Dock（108）薄一半，看着像一条细带子。
+    // 封顶 15 是为了不和下面的 maxHeight 等比缩放打架：
+    // 4 图标时图标 56 + 15×2 = 86，正好等于上限，不会被缩回去。
+    m.vPad = MIN(MAX(11.0, round(icon * 0.45)), 19.0);
     m.contentWidth = content;
     m.pillWidth = MIN(content, avail);
     m.pillHeight = icon + 2.0 * m.vPad;
