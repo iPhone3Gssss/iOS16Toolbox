@@ -3,7 +3,7 @@
 面向 **iOS 16（Dopamine / rootless）** 的整合型越狱插件：一个设置入口，每个功能一个独立开关，
 装好默认全关（包括「启用日志」，要看诊断时先把它打开），随时可逆。
 
-- 包名 `com.zengyong.ios16toolbox` · 版本 **1.8.3**
+- 包名 `com.zengyong.ios16toolbox` · 版本 **1.8.4**
 - 架构 `iphoneos-arm64`（arm64 + arm64e 双切片）· rootless 路径 `/var/jb`
 - 无第三方运行时依赖（不链接 CydiaSubstrate / libhooker，只用系统库）
 - 实测环境：iPhone 13 Pro（iPhone14,2）· iOS 16.6.1 · Dopamine 3.0.13
@@ -41,7 +41,7 @@
 ## 安装
 
 1. 用 Sileo / Zebra 打开最新 deb 安装（或 Filza 里点开 → 用 Sileo 打开）。
-2. 装完**注销一次桌面**。
+2. 装完脚本会**自动注销一次**桌面（新的 dylib 才会加载）。卸载则不会自动注销，见下。
 3. 打开 `设置` → 最下方「**iOS16 工具箱**」，逐项打开开关
    （十个开关默认全部关闭，包括「启用日志」—— 不打开它，诊断页只有插件状态）。
 4. 「禁用 App 资源库」需要注销一次生效；其余开关拨完即生效，温控约 10 秒。
@@ -107,7 +107,8 @@ iOS16Toolbox/
    防止重复安装导致原始 IMP 指向自己而无限递归。
 3. 私有 API 与 KVC 全部包 `@try`，偏好读取失败一律当作「关闭」。
 4. 不 hook 任何排版 / 布局链（`layoutSubviews`、容量方法等），不对视图树做写操作。
-5. 插件内**没有**任何自动重启 / 自动注销 / 定时重启逻辑。
+5. 插件运行时**没有**任何自动重启 / 自动注销 / 定时重启逻辑。
+   只有安装脚本在装完那一刻注销一次（让新 dylib 加载）；**卸载脚本不会注销**。
 
 ---
 
@@ -128,12 +129,12 @@ make package FINALPACKAGE=1
 
 ## 版本
 
-当前 **1.8.3**。历史安装包都留在 [`packages/`](packages/) 目录里存档，
+当前 **1.8.4**。历史安装包都留在 [`packages/`](packages/) 目录里存档，
 不再逐版写变更说明 —— 早期版本包含已废弃的功能（浮动 Dock、最近使用图标、Safari 探针等），
 部分版本已知有问题，**请只装最新版**。
 
 校验下载到的包：
 
 ```bash
-shasum -a 256 com.zengyong.ios16toolbox_1.8.3_iphoneos-arm64.deb
+shasum -a 256 com.zengyong.ios16toolbox_1.8.4_iphoneos-arm64.deb
 ```

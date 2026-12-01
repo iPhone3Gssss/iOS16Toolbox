@@ -391,11 +391,12 @@ ls -lL "$DL" 2>&1 | head -20
 echo "=== 注入痕迹（存在说明 SpringBoard 已加载过插件） ==="
 ls -l /var/mobile/Library/Preferences/com.zengyong.ios16toolbox.status.plist 2>&1
 
-echo "=== 注销提示 ==="
-# ★ 1.8.3：不再自动注销（用户要求「不要替我注销，我手动注销」）。
-#   新的 dylib 要等桌面重开才会加载，所以这里只提示，不 kill SpringBoard ——
-#   安装过程中不会突然黑屏注销。设置 App 上面已经重启过，开关界面是最新的。
-echo "安装完成：请手动注销一次桌面，新版本才会生效（本版本不自动注销）"
+echo "=== respring ==="
+# ★ 1.8.4：安装 / 升级后自动注销一次，让新 dylib 立即加载。
+#   用户的要求是「安装完自动注销、卸载完不自动注销」——
+#   卸载那一侧在 debian/postrm 里，那里没有 kill SpringBoard，只打印提示。
+#   这里只调用一次，postinst 也只跑一次，不存在循环注销。
+kill9 SpringBoard
 
 echo "=== done ==="
 exit 0
