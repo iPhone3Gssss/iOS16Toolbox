@@ -891,8 +891,10 @@ static void TBAppend(NSMutableArray *array, id object) {
     //   「App 在前台、桌面没显示、正在转场」当成真失败，连续三次就写安全锁 → 用户看到
     //   「开关是开的、桌面没变化」。现在这类状态一律按「环境未就绪」跳过，不撤除、
     //   不计数、不写盘；只有坐标真的算错才停本次会话，重启即恢复。
+    // ★ 1.9.4：点图标改走系统自己的图标点击入口（毫秒级、不卡桌面），
+    //   「最近使用」补了一条不依赖通知的来源（运行中的应用按最后激活时间排序）。
     TBAppend(list, [self tb_group:@"悬浮 Dock"
-                           footer:@"打开后会把系统 Dock 视觉隐藏，换成自绘的胶囊 Dock（读不到你现有的固定应用时不会接管）。\n本版不需要手动关开：开机和每次回桌面都会自动尝试；在 App 里改设置不会误判失败。\n胶囊区域不响应系统 Dock 的长按菜单与拖拽，要编辑 Dock 请先关掉本开关。"]);
+                           footer:@"打开后会把系统 Dock 视觉隐藏，换成自绘的胶囊 Dock（读不到你现有的固定应用时不会接管）。\n本版不需要手动关开：开机和每次回桌面都会自动尝试；在 App 里改设置不会误判失败。\n点图标走系统原生启动，「最近使用」取的是当前在运行的应用；胶囊区域不响应系统 Dock 的长按菜单与拖拽，要编辑 Dock 请先关掉本开关。"]);
     TBAppend(list, [self tb_switch:@"仿 iPad 悬浮 Dock" key:kFloatingDock]);
     TBAppend(list, [self tb_button:[NSString stringWithFormat:@"最近应用数量：%ld 个", (long)TBDockRecentsSetting()]
                             action:nil id:TBRowDockRecents]);

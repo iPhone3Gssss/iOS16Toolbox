@@ -51,24 +51,28 @@ static NSInteger gTBDockRecoverAttempts = 0;
 // 观察的「应用到了前台」通知候选。
 //
 // ★ 说明（诚实记录）：这几个名字在 iOS 16.6.1 上是否全部存在，我无法在本地离线证实。
-//   这里的处理方式是：
+//   1.9.3 真机上前三个一次都没触发过（日志里没有任何「最近使用数据源命中」），
+//   所以 1.9.4 补了三个 SBWorkspace 系候选，同时给 RecentStore 加了不依赖通知的兜底来源
+//   （SBApplicationController -runningApplications）。即使这里全部落空，最近使用也能有内容。
 //     · 注册错名字**不会崩**，只是收不到事件；
-//     · 三个名字都注册，事件进到同一个去重队列（同 identifier 只保留最新一条），
-//       因此即使两个名字都命中也不会重复插入；
-//     · 谁真的触发过会写进诊断日志（每个名字只记一次），下一轮据此裁剪成一条。
-//   这一层是整个功能里唯一「依赖运行时验证」的地方，所以必须做成可观察、可收敛。
+//     · 全部注册，事件进到同一个去重队列（同 identifier 只保留最新一条）；
+//     · 谁真的触发过会写进诊断日志（每个名字只记一次），下一轮据此裁剪。
 static NSArray<NSString *> *TBDockForegroundNotificationNames(void) {
     return @[
         @"SBApplicationDidBecomeActiveNotification",
         @"SBApplicationWillBecomeActiveNotification",
         @"SBApplicationDidFinishLaunchingNotification",
+        // 1.9.4 新增：iOS 14+ 里应用生命周期有一部分改由 SBWorkspace 广播。
+        @"SBWorkspaceApplicationDidBecomeActiveNotification",
+        @"SBWorkspaceApplicationDidLaunchNotification",
+        @"SBApplicationActivationDidChangeNotification",
     ];
 }
 
 // 启动熔断记录（卸载脚本会一起删掉）
 #define TB_DOCK_GUARD_PATH @"/var/mobile/Library/Preferences/com.zengyong.ios16toolbox.dockguard.plist"
 #define TB_DOCK_APPROVAL_PATH @"/var/mobile/Library/Preferences/com.zengyong.ios16toolbox.dockapproval.plist"
-#define TB_DOCK_APPROVAL_VERSION @"1.9.3-transient-tolerant"
+#define TB_DOCK_APPROVAL_VERSION @"1.9.4-icon-launch"
 #define TB_DOCK_OVERLAY_HEIGHT 88.0
 // 找宿主时最多向上找几层。iOS 16 的图标层比想象中深
 // （Dock → Dock 容器 → 图标列表 → 页面 → 根文件夹 → 桌面视图 → 窗口根视图 → 窗口），
@@ -1081,16 +1085,25 @@ static void TBDockAttach(UIView *dockView) {
         __weak typeof(view) weakView = view;
         view.tapHandler = ^(NSString *identifier) {
             @try {
-                BOOL ok = [[TBDockIconProvider sharedProvider] launchBundleIdentifier:identifier];
-                if (ok) [[TBDockRecentStore sharedStore] recordForegroundApp:identifier];
-                TBLog(@"dock", @"点击 %@ → 启动%@", identifier, ok ? @"成功" : @"失败");
-                TBFloatingDockView *strongView = weakView;
-                if (strongView) {
-                    strongView.recentIdentifiers = [[TBDockRecentStore sharedStore]
-                        recentIdentifiersExcluding:[NSSet setWithArray:strongView.fixedIdentifiers ?: @[]]];
-                    [strongView reloadContent];
-                    [strongView setNeedsLayout];
-                }
+                // 1.9.4：launchBundleIdentifier 现在保证「主线程毫秒级返回」。
+                // 返回 YES 表示已派发给系统，不代表已确认启动成功。
+                BOOL dispatched = [[TBDockIconProvider sharedProvider] launchBundleIdentifier:identifier];
+                if (dispatched) [[TBDockRecentStore sharedStore] recordForegroundApp:identifier];
+                TBLog(@"dock", @"点击 %@ → %@", identifier,
+                      dispatched ? @"已派发" : @"未派发（1 秒内重复点击，或启动接口不可用）");
+                // 刷新放到本 runloop 之后：在 touchUpInside 里拆掉按钮本身，
+                // 会把 UIControl 的触摸收尾流程打断（表现为图标闪一下或高亮不恢复）。
+                __weak TBFloatingDockView *weakInner = weakView;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    TBFloatingDockView *strongView = weakInner;
+                    if (!strongView) return;
+                    @try {
+                        strongView.recentIdentifiers = [[TBDockRecentStore sharedStore]
+                            recentIdentifiersExcluding:[NSSet setWithArray:strongView.fixedIdentifiers ?: @[]]];
+                        [strongView reloadContent];
+                        [strongView setNeedsLayout];
+                    } @catch (__unused NSException *e) {}
+                });
             } @catch (__unused NSException *e) {}
         };
 
@@ -1331,8 +1344,14 @@ void TBFloatingDockStart(void) {
     TBDockInstallActiveObserver();
     TBDockInstallRecentsObservers();
 
-    @try { [[TBDockRecentStore sharedStore] removeUninstalledApplications]; }
-    @catch (__unused NSException *e) {}
+    // 清理已卸载的条目：内部是一次 LaunchServices 查询，放到后台，
+    // 不要占着开机主线程（1.9.3 真机上这段曾让桌面起来慢半秒）。
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @autoreleasepool {
+            @try { [[TBDockRecentStore sharedStore] removeUninstalledApplications]; }
+            @catch (__unused NSException *e) {}
+        }
+    });
 
     gTBDockLastEnabled = TBDockFeatureEnabled();
     gTBDockLastEnabledKnown = YES;
