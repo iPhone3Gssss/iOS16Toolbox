@@ -896,7 +896,7 @@ static void TBAppend(NSMutableArray *array, id object) {
     // ★ 1.9.4：点图标改走系统自己的图标点击入口（毫秒级、不卡桌面），
     //   「最近使用」补了一条不依赖通知的来源（运行中的应用按最后激活时间排序）。
     TBAppend(list, [self tb_group:@"悬浮 Dock"
-                           footer:@"两条路二选一，都开时下面那条（系统版）优先，「仿 iPad 悬浮 Dock」不会挂载。\n① 仿 iPad 悬浮 Dock：自绘胶囊，常驻在桌面底部。不需要手动关开；点图标走系统原生启动，回桌面不会跳位。它不响应系统 Dock 的长按菜单与拖拽。\n② 系统自带：只打开系统自己的能力位，让 iPad 那套 Dock 自己跑（App 内从底部上滑叫出）。不接管手势、不写任何系统字段，关掉即恢复。\n★ 系统版是实验功能：切换后请注销一次（右上角）；如果出现异常，把这个开关关掉再注销就回到原样。"]);
+                           footer:@"两条路二选一，都开时下面那条（系统版）优先，「仿 iPad 悬浮 Dock」不会挂载。\n① 仿 iPad 悬浮 Dock：自绘胶囊，常驻在桌面底部。不需要手动关开；点图标走系统原生启动，回桌面不会跳位。它不响应系统 Dock 的长按菜单与拖拽。\n② 系统自带：只打开系统自己的能力位，让 iPad 那套 Dock 自己跑（App 内从底部上滑叫出）。不接管手势、不写任何系统字段，关掉即恢复。\n「最近应用数量」对两条路都生效：系统版接管的是系统自己的「显示最近使用」开关与槽位数。\n★ 系统版是实验功能：切换开关或改数量后请注销一次（右上角）；如果出现异常，把开关关掉再注销就回到原样。"]);
     TBAppend(list, [self tb_switch:@"仿 iPad 悬浮 Dock" key:kFloatingDock]);
     TBAppend(list, [self tb_switch:@"改用系统自带 iPad Dock（实验）" key:kSystemFloatingDock]);
     TBAppend(list, [self tb_button:[NSString stringWithFormat:@"最近应用数量：%ld 个", (long)TBDockRecentsSetting()]

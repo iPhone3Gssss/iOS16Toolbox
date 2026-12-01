@@ -196,6 +196,77 @@ static BOOL tb_floatingDockGesturePossible(id self, SEL _cmd) {
     return tb_orig_floatingDockGesturePossible ? tb_orig_floatingDockGesturePossible(self, _cmd) : NO;
 }
 
+// ---- 1.9.7：最近使用（1 / 2 / 3 个） ----
+//
+// ★ 为什么 1.9.6 的「最近应用数量」不起作用：
+//   那一行只写偏好 FloatingDockRecents，而读它的只有自绘 Dock；
+//   系统 Dock 打开后自绘那套被互斥关掉，于是系统完全按自己的默认值走。
+//   要让 1 / 2 / 3 真的生效，必须接管系统这三处（照 FloatingDockXVI 的 iOS 16 写法）：
+//     SBFloatingDockDefaults                -recentsEnabled / -setRecentsEnabled:
+//     SBFloatingDockSuggestionsModel        -maxSuggestions
+//                                            -initWithMaximumNumberOfSuggestions:…（8 参）
+//     SBFloatingDockSuggestionsViewController -initWithNumberOfRecents:…（6 参）
+//
+// ★ 与 1.2.x 的区别（那两次安全模式不是白挨的）：
+//   · 不写任何 ivar、不调 _reloadRecentsAndSuggestions、不在 layoutSubviews 里改视图；
+//   · init 只改「传进去的第一个数字」，对象自己照常走系统实现；
+//   · 全部四条（含 getter / setter）都严格校验参数个数与返回类型，对不上就不装。
+
+// 数量与开关都读同一份偏好；缓存 0.5 秒，理由同上（这些会在布局时被连续查询）。
+static NSInteger TBSystemDockRecentsCount(void) {
+    static NSInteger cached = 3;
+    static CFAbsoluteTime cachedAt = 0;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (cachedAt > 0 && (now - cachedAt) < 0.5) return cached;
+    NSInteger n = TBInteger(kFloatingDockRecents, 3);
+    if (n < 1) n = 1;
+    if (n > 3) n = 3;
+    cached = n;
+    cachedAt = now;
+    return cached;
+}
+
+static BOOL (*tb_orig_recentsEnabled)(id, SEL);
+static BOOL tb_recentsEnabled(id self, SEL _cmd) {
+    if (TBSystemFloatingDockOn()) return YES;
+    return tb_orig_recentsEnabled ? tb_orig_recentsEnabled(self, _cmd) : NO;
+}
+
+static void (*tb_orig_setRecentsEnabled)(id, SEL, BOOL);
+static void tb_setRecentsEnabled(id self, SEL _cmd, BOOL value) {
+    // 系统启动时会按「iPhone 不支持」把它设成 NO，那之后只改 getter 是没用的，
+    // 必须让写入值也保持一致（照 FloatingDockXVI 的 %orig(YES)）。
+    if (TBSystemFloatingDockOn()) value = YES;
+    if (tb_orig_setRecentsEnabled) tb_orig_setRecentsEnabled(self, _cmd, value);
+}
+
+static unsigned long long (*tb_orig_maxSuggestions)(id, SEL);
+static unsigned long long tb_maxSuggestions(id self, SEL _cmd) {
+    if (TBSystemFloatingDockOn()) return (unsigned long long)TBSystemDockRecentsCount();
+    return tb_orig_maxSuggestions ? tb_orig_maxSuggestions(self, _cmd) : 0;
+}
+
+// iOS 16 的 8 参版本：只替换第一个数字，其余原样透传。
+static id (*tb_orig_suggestionsModelInit)(id, SEL, NSUInteger, id, id, id, id, id, id, id);
+static id tb_suggestionsModelInit(id self, SEL _cmd, NSUInteger n,
+                                  id a2, id a3, id a4, id a5, id a6, id a7, id a8) {
+    NSUInteger use = TBSystemFloatingDockOn() ? (NSUInteger)TBSystemDockRecentsCount() : n;
+    return tb_orig_suggestionsModelInit
+        ? tb_orig_suggestionsModelInit(self, _cmd, use, a2, a3, a4, a5, a6, a7, a8)
+        : nil;
+}
+
+// 视图侧的 6 参版本：槽位数同样要在出生时就对上，否则「模型 1 个、视图 3 个槽」。
+static id (*tb_orig_suggestionsViewInit)(id, SEL, unsigned long long, id, id, id, id, id);
+static id tb_suggestionsViewInit(id self, SEL _cmd, unsigned long long n,
+                                 id a2, id a3, id a4, id a5, id a6) {
+    unsigned long long use = TBSystemFloatingDockOn()
+        ? (unsigned long long)TBSystemDockRecentsCount() : n;
+    return tb_orig_suggestionsViewInit
+        ? tb_orig_suggestionsViewInit(self, _cmd, use, a2, a3, a4, a5, a6)
+        : nil;
+}
+
 // 只装「无参 + 返回 BOOL」的 getter。返回 NO 时日志写清是哪一项没过，
 // 这样真机上一眼能看出「是类没有、方法没有，还是签名不符」。
 static BOOL TBInstallBoolGetterGuarded(const char *clsName, const char *selName,
@@ -237,6 +308,56 @@ static BOOL TBInstallBoolGetterGuarded(const char *clsName, const char *selName,
     return YES;
 }
 
+// 通用版：校验「参数个数 + 返回类型首字符」后再装。用于带参数的 init 与
+// 返回整数/void 的方法。allowedReturns 里列出允许的返回类型首字符（如 "Qq"、"v"、"@"）。
+static BOOL TBInstallMethodGuarded(const char *clsName, const char *selName,
+                                   unsigned int expectedArgs, BOOL asClassMethod,
+                                   const char *allowedReturns,
+                                   IMP replacement, IMP *original,
+                                   NSInteger *attached, NSInteger *total,
+                                   NSString *tag) {
+    if (!clsName || !selName || !replacement || !original || !allowedReturns) return NO;
+
+    Class cls = objc_getClass(clsName);
+    if (!cls) {
+        TBLog(@"dock", @"系统浮动 Dock：类 %@ 不存在，跳过 %@", @(clsName), tag ?: @"");
+        return NO;
+    }
+    (*total)++;
+
+    SEL sel = sel_registerName(selName);
+    Class target = asClassMethod ? object_getClass((id)cls) : cls;
+    Method method = target ? class_getInstanceMethod(target, sel) : NULL;
+    if (!method) {
+        TBLog(@"dock", @"系统浮动 Dock：%@ 上没有 %@，跳过", @(clsName), tag ?: @(selName));
+        return NO;
+    }
+    if (expectedArgs > 0 && method_getNumberOfArguments(method) != expectedArgs) {
+        TBLog(@"dock", @"系统浮动 Dock：%@ 参数个数是 %u（期望 %u），跳过",
+              tag ?: @(selName), method_getNumberOfArguments(method), expectedArgs);
+        return NO;
+    }
+    const char *types = method_getTypeEncoding(method);
+    char ret = (types && types[0]) ? types[0] : '\0';
+    BOOL allowed = NO;
+    for (const char *p = allowedReturns; *p; p++) {
+        if (*p == ret) { allowed = YES; break; }
+    }
+    if (!allowed) {
+        TBLog(@"dock", @"系统浮动 Dock：%@ 返回类型 %c 不在允许列表，跳过",
+              tag ?: @(selName), ret ? ret : '?');
+        return NO;
+    }
+
+    if (!TBInstallHook(cls, selName, expectedArgs, replacement, original, asClassMethod)) {
+        TBLog(@"dock", @"系统浮动 Dock：%@ 安装失败（已装过或取不到原始实现）", tag ?: @(selName));
+        return NO;
+    }
+    (*attached)++;
+    TBLog(@"dock", @"系统浮动 Dock：%@ 已接管", tag ?: @(selName));
+    return YES;
+}
+
 static void TBInstallSystemFloatingDockHooks(NSInteger *attached, NSInteger *total) {
     // 每个进程只装一次：这两个 orig 指针是全局唯一的，
     // 对同一位置装第二次会让「关掉开关」变成递归调用自己（1.6.3 的老坑）。
@@ -265,6 +386,35 @@ static void TBInstallSystemFloatingDockHooks(NSInteger *attached, NSInteger *tot
                                                    attached, total);
     }
 
+    // ---- 最近使用：开关（getter + setter）----
+    // 这两个方法挂在 SBFloatingDockDefaults 上，就是「桌面设置 → 主屏幕与程序坞」
+    // 里那个「在程序坞中显示建议与最近使用」的底层开关。
+    TBInstallBoolGetterGuarded("SBFloatingDockDefaults", "recentsEnabled", NO,
+                               (IMP)tb_recentsEnabled,
+                               (IMP *)&tb_orig_recentsEnabled, attached, total);
+    TBInstallMethodGuarded("SBFloatingDockDefaults", "setRecentsEnabled:", 3, NO, "v",
+                           (IMP)tb_setRecentsEnabled,
+                           (IMP *)&tb_orig_setRecentsEnabled, attached, total,
+                           @"setRecentsEnabled:");
+
+    // ---- 最近使用：数量（getter + 模型/视图两处 init）----
+    TBInstallMethodGuarded("SBFloatingDockSuggestionsModel", "maxSuggestions", 2, NO, "Qq",
+                           (IMP)tb_maxSuggestions,
+                           (IMP *)&tb_orig_maxSuggestions, attached, total,
+                           @"maxSuggestions");
+    TBInstallMethodGuarded("SBFloatingDockSuggestionsModel",
+                           "initWithMaximumNumberOfSuggestions:iconController:recentsController:recentsDataStore:recentsDefaults:floatingDockDefaults:appSuggestionManager:applicationController:",
+                           10, NO, "@",
+                           (IMP)tb_suggestionsModelInit,
+                           (IMP *)&tb_orig_suggestionsModelInit, attached, total,
+                           @"建议模型 init（8 参）");
+    TBInstallMethodGuarded("SBFloatingDockSuggestionsViewController",
+                           "initWithNumberOfRecents:iconController:applicationController:layoutStateTransitionCoordinator:suggestionsModel:iconViewProvider:",
+                           8, NO, "@",
+                           (IMP)tb_suggestionsViewInit,
+                           (IMP *)&tb_orig_suggestionsViewInit, attached, total,
+                           @"建议视图 init（6 参）");
+
     // 只读：把两个类的真实存在情况写一行，下一轮不用再猜。
     // 不调用任何方法、不装 hook，只问 objc_getClass 与 class_getInstanceMethod。
     Class fluid = objc_getClass("SBFluidSwitcherViewController");
@@ -275,6 +425,9 @@ static void TBInstallSystemFloatingDockHooks(NSInteger *attached, NSInteger *tot
           fluid ? @"在" : @"无", fluidHas ? 1 : 0,
           mainSwitcher ? @"在" : @"无", mainHas ? 1 : 0,
           gestureHooked ? 1 : 0);
+    TBLog(@"dock", @"系统浮动 Dock 最近使用：开关=%@ 数量=%ld",
+          tb_orig_recentsEnabled ? @"已接管" : @"未接管",
+          (long)TBSystemDockRecentsCount());
 }
 
 #pragma mark - 控制中心
