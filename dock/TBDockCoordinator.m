@@ -25,6 +25,9 @@ static BOOL gTBDockSampling = NO;
 // 熔断只在「本进程第一次挂载」时判定：用户后来手动开关不算启动尝试。
 static BOOL gTBDockGuardChecked = NO;
 static BOOL gTBDockGuardAllowed = YES;
+// 上一次看到的开关值：用来区分「用户主动从关切到开」和「别的开关变更顺带触发」
+static BOOL gTBDockLastEnabled = NO;
+static BOOL gTBDockLastEnabledKnown = NO;
 
 static __weak UIView *gTBDockSystemDock = nil;
 static TBFloatingDockView *gTBDockView = nil;
@@ -68,20 +71,33 @@ static BOOL TBDockGuardAllowAttach(void) {
         NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
         NSTimeInterval last = 0;
         NSInteger attempts = 0;
+        BOOL blocked = NO;
         if ([dict isKindOfClass:[NSDictionary class]]) {
             last = [dict[@"last"] doubleValue];
             attempts = [dict[@"attempts"] integerValue];
+            blocked = [dict[@"blocked"] boolValue];
             if (attempts < 0 || attempts > 64) attempts = 0;
+        }
+
+        // 已经熔断过：本次启动不再自动挂载。
+        // 不清标记 —— 只有用户在设置里主动重新打开开关才算「再试一次」。
+        if (blocked) {
+            TBLog(@"dock", @"上次挂载疑似导致桌面重启，本次启动不自动挂载；"
+                           @"要再试请在设置里把这个开关关掉再打开");
+            return NO;
         }
 
         if (last > 0 && now - last < 15.0) attempts += 1;
         else attempts = 1;
 
-        [@{ @"last" : @(now), @"attempts" : @(attempts), @"version" : @1 }
+        BOOL nowBlocked = (attempts > 3);
+        [@{ @"last" : @(now), @"attempts" : @(attempts),
+            @"blocked" : @(nowBlocked), @"version" : @2 }
             writeToFile:TB_DOCK_GUARD_PATH atomically:YES];
 
-        if (attempts > 3) {
-            TBLog(@"dock", @"最近 %ld 次启动都在 15 秒内挂载，疑似启动崩溃循环，本次不挂载悬浮 Dock",
+        if (nowBlocked) {
+            TBLog(@"dock", @"最近 %ld 次启动都在 15 秒内挂载，疑似启动崩溃循环，"
+                           @"本次不挂载悬浮 Dock（下次开机也不会自动挂载）",
                   (long)attempts);
             return NO;
         }
@@ -91,12 +107,23 @@ static BOOL TBDockGuardAllowAttach(void) {
     }
 }
 
+// 用户主动重试：清掉熔断标记并允许挂载（只由「在设置里重新打开开关」触发）
+static void TBDockGuardUserRetry(void) {
+    @try {
+        [@{ @"last" : @0, @"attempts" : @1, @"blocked" : @NO, @"version" : @2 }
+            writeToFile:TB_DOCK_GUARD_PATH atomically:YES];
+    } @catch (__unused NSException *e) {}
+    gTBDockGuardAllowed = YES;
+    gTBDockGuardChecked = YES;
+    TBLog(@"dock", @"用户在设置里重新打开了悬浮 Dock，清除熔断标记并重试");
+}
+
 static void TBDockGuardNoteStable(void) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC),
                    dispatch_get_main_queue(), ^{
         @try {
             if (!gTBDockAttached) return;
-            [@{ @"last" : @0, @"attempts" : @0, @"version" : @1 }
+            [@{ @"last" : @0, @"attempts" : @0, @"blocked" : @NO, @"version" : @2 }
                 writeToFile:TB_DOCK_GUARD_PATH atomically:YES];
         } @catch (__unused NSException *e) {}
     });
@@ -156,35 +183,26 @@ static NSString *TBDockBundleIdentifierFromObject(id object) {
 //   是它的兄弟视图。只扫自己的子树会得到 0 个图标 —— 那样我们的胶囊里就只剩
 //   最近应用，而系统 Dock 又被藏了，等于把用户的 Dock 弄没了。
 //
-//   所以这里从窗口往下找，但用「图标中心点必须落在这块 Dock 的纵向范围里」
-//   做严格过滤：只会命中停靠区那一排图标，主屏网格里的图标一个都不会进来。
-//   整个遍历有深度与节点上限，且只在挂载/手动刷新时执行一次，不是周期扫描。
-static NSArray<NSString *> *TBDockReadFixedIdentifiers(UIView *dockView) {
-    NSMutableArray<NSString *> *result = [NSMutableArray array];
-    if (!dockView) return result;
-
+//   所以按「由近到远」三段搜索，前一段没结果才走下一段，每段都有深度与节点上限：
+//     ① Dock 自己的子树（深度 8 / 400 节点）
+//     ② Dock 的父视图（深度 6 / 800 节点）—— 覆盖「图标列表是兄弟视图」
+//     ③ 整个窗口（深度 18 / 5000 节点）—— 最后兜底
+//   命中条件：图标中心点必须落在这块 Dock 的纵向范围里（±6pt 容差），
+//   主屏网格与其它页面的图标一律不会进来。
+static NSArray<UIView *> *TBDockIconViewsInBand(UIView *anchor, CGFloat minY, CGFloat maxY) {
+    NSMutableArray<UIView *> *out = [NSMutableArray array];
     Class iconViewClass = TBDockClass("SBIconView");
-    if (!iconViewClass) return result;
+    if (!anchor || !iconViewClass) return out;
 
-    UIView *anchor = dockView.window ?: dockView.superview;
-    if (!anchor) return result;
-
-    // Dock 在 anchor 坐标系里的纵向范围（留 6pt 容差，缩放动画期间也能命中）
-    CGRect dockRect = dockView.frame;
-    if (dockView.superview && dockView.superview != anchor) {
-        dockRect = [dockView.superview convertRect:dockView.frame toView:anchor];
-    }
-    if (dockRect.size.height < 8.0) return result;
-    CGFloat minY = CGRectGetMinY(dockRect) - 6.0;
-    CGFloat maxY = CGRectGetMaxY(dockRect) + 6.0;
+    NSInteger maxDepth = [anchor isKindOfClass:[UIWindow class]] ? 18 : 8;
+    NSUInteger maxNodes = [anchor isKindOfClass:[UIWindow class]] ? 5000 : 800;
 
     NSMutableArray *queue = [NSMutableArray arrayWithObject:anchor];
     NSMutableArray<NSNumber *> *depths = [NSMutableArray arrayWithObject:@0];
-    NSMutableArray<UIView *> *found = [NSMutableArray array];
     NSUInteger cursor = 0;
     NSUInteger visited = 0;
 
-    while (cursor < queue.count && visited < 3000) {
+    while (cursor < queue.count && visited < maxNodes) {
         visited++;
         UIView *view = queue[cursor];
         NSInteger depth = depths[cursor].integerValue;
@@ -195,33 +213,71 @@ static NSArray<NSString *> *TBDockReadFixedIdentifiers(UIView *dockView) {
                 CGRect rect = [view convertRect:view.bounds toView:anchor];
                 CGFloat centerY = CGRectGetMidY(rect);
                 if (CGRectGetWidth(rect) >= 8.0 && centerY >= minY && centerY <= maxY) {
-                    [found addObject:view];
+                    [out addObject:view];
                 }
             } @catch (__unused NSException *e) {}
             continue;   // 图标视图内部不用再往下找
         }
 
-        if (depth >= 16) continue;
+        if (depth >= maxDepth) continue;
         for (UIView *child in view.subviews) {
             [queue addObject:child];
             [depths addObject:@(depth + 1)];
         }
-        if (queue.count > 4000) break;
+        if (queue.count > maxNodes * 2) break;
+    }
+
+    if (out.count > 1) {
+        // 按屏幕横向位置从左到右排，顺序与系统 Dock 一致
+        [out sortUsingComparator:^NSComparisonResult(UIView *a, UIView *b) {
+            CGFloat ax = 0, bx = 0;
+            @try {
+                ax = [a convertRect:a.bounds toView:anchor].origin.x;
+                bx = [b convertRect:b.bounds toView:anchor].origin.x;
+            } @catch (__unused NSException *e) {}
+            if (ax < bx) return NSOrderedAscending;
+            if (ax > bx) return NSOrderedDescending;
+            return NSOrderedSame;
+        }];
+    }
+    return out;
+}
+
+static NSArray<NSString *> *TBDockReadFixedIdentifiers(UIView *dockView) {
+    NSMutableArray<NSString *> *result = [NSMutableArray array];
+    if (!dockView) return result;
+    if (!TBDockClass("SBIconView")) return result;
+
+    // Dock 在「它所在的父视图」坐标系里的纵向范围
+    CGRect dockRect = dockView.frame;
+    if (dockRect.size.height < 8.0) return result;
+
+    NSArray *anchors = @[
+        dockView,
+        dockView.superview ?: dockView,
+        dockView.window ?: (dockView.superview ?: dockView),
+    ];
+
+    NSMutableArray<UIView *> *found = [NSMutableArray array];
+    for (UIView *anchor in anchors) {
+        CGRect band = dockRect;
+        if (anchor != dockView.superview && anchor != dockView) {
+            @try { band = [dockView.superview convertRect:dockRect toView:anchor]; }
+            @catch (__unused NSException *e) { band = dockRect; }
+        } else if (anchor == dockView) {
+            band = dockView.bounds;
+        }
+        @try {
+            found = [TBDockIconViewsInBand(anchor,
+                                           CGRectGetMinY(band) - 6.0,
+                                           CGRectGetMaxY(band) + 6.0) mutableCopy];
+        } @catch (__unused NSException *e) {
+            found = [NSMutableArray array];
+        }
+        if (found.count) break;
     }
 
     if (found.count == 0) return result;
-
-    // 按屏幕上的横向位置从左到右排，顺序与系统 Dock 一致
-    [found sortUsingComparator:^NSComparisonResult(UIView *a, UIView *b) {
-        CGFloat ax = 0, bx = 0;
-        @try {
-            ax = [a convertRect:a.bounds toView:anchor].origin.x;
-            bx = [b convertRect:b.bounds toView:anchor].origin.x;
-        } @catch (__unused NSException *e) {}
-        if (ax < bx) return NSOrderedAscending;
-        if (ax > bx) return NSOrderedDescending;
-        return NSOrderedSame;
-    }];
 
     for (UIView *view in found) {
         @try {
@@ -571,7 +627,10 @@ void TBFloatingDockStart(void) {
         [[TBDockRecentStore sharedStore] removeUninstalledApplications];
     } @catch (__unused NSException *e) {}
 
-    if (TBDockFeatureEnabled()) {
+    gTBDockLastEnabled = TBDockFeatureEnabled();
+    gTBDockLastEnabledKnown = YES;
+
+    if (gTBDockLastEnabled) {
         TBDockRunOnMain(^{
             UIView *dock = TBDockFindDockView();
             if (dock) {
@@ -601,6 +660,13 @@ void TBFloatingDockPreferencesChanged(void) {
 
     TBDockRunOnMain(^{
         BOOL enabled = TBDockFeatureEnabled();
+
+        // 先更新「上一次看到的开关值」，再分派 —— 否则关掉再打开时判断不到 justEnabled，
+        // 熔断就永远清不掉了。
+        BOOL justEnabled = enabled && (!gTBDockLastEnabledKnown || !gTBDockLastEnabled);
+        gTBDockLastEnabled = enabled;
+        gTBDockLastEnabledKnown = YES;
+
         if (!enabled) {
             if (gTBDockAttached) TBDockDetach();
             return;
@@ -613,6 +679,10 @@ void TBFloatingDockPreferencesChanged(void) {
             TBDockSampleGeometry(@"prefs");
             return;
         }
+
+        // 只有「开关从关切到开」才算用户主动重试；其它开关变更顺带触发的这次调用
+        // 不允许清熔断标记（否则别的开关一动就绕过了熔断）。
+        if (!gTBDockGuardAllowed && justEnabled) TBDockGuardUserRetry();
 
         UIView *dock = TBDockFindDockView();
         if (dock) {
