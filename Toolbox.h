@@ -21,7 +21,7 @@
 // 不带 CFBundleShortVersionString，读不到就退到 1.1.0 —— 之前诊断页显示
 // 「插件版本 1.1.0」就是这么来的。改成一个唯一的编译期常量，主程序 / 设置页
 // / 诊断页都读它，不会再对不上。
-#define TB_VERSION_STRING @"1.8.4"
+#define TB_VERSION_STRING @"1.9.0"
 
 // 设置页要主动发出的一条 Darwin 通知：让桌面立刻重算一次「今天要不要响」。
 #define TB_NOTIFY_WORKDAY_SYNC    @"com.zengyong.ios16toolbox/workdaysync"
@@ -49,8 +49,16 @@
 //   Safari 的探针计数也不再往桌面报（那是每次开 Safari 几十条通知 + 几十次写盘的开销）。
 //   「插件状态」不受影响：它来自 TBWriteHookStatus，只在进程启动时写一次。
 #define kEnableLogging      @"EnableLogging"
+// ★ 1.9.0：仿 iPad 悬浮 Dock（独立自绘实现，默认关闭）。
+//   kFloatingDock        总开关
+//   kFloatingDockRecents 分隔线右侧显示几个最近应用（1~3，默认 3）
+//   注意：这两个键只有桌面与设置页读，不参与跨沙盒状态通道。
+#define kFloatingDock        @"FloatingDock"
+#define kFloatingDockRecents @"FloatingDockRecents"
 // ★ 1.4.0：kFloatingDock / kRecentCount 已删除（浮动 Dock 与最近使用图标功能移除）。
 //   偏好 plist 里可能还留着旧值，但已经没有任何代码读它们，也不会影响系统。
+//   ↑ 1.9.0 重新启用了新的键名（FloatingDock / FloatingDockRecents），语义与旧键不同：
+//     旧键控制的是「改系统 suggestions 容量」，新键控制的是「挂一套自绘的 Dock」。
 
 // ---- 偏好读取 ----
 FOUNDATION_EXPORT BOOL TBool(NSString *key);
@@ -96,12 +104,18 @@ FOUNDATION_EXPORT BOOL TBHookIntegerGetterForced(Class cls, const char *selName,
 // ---- 功能实现 ----
 FOUNDATION_EXPORT void TBHandleConnectivityTap(id button, id fallbackTitle);
 FOUNDATION_EXPORT void TBDockApplyStyle(UIView *dockView);
-
 // ---- hook 安装入口 ----
 FOUNDATION_EXPORT void TBIInstallSpringBoardHooks(void);
 FOUNDATION_EXPORT void TBIInstallPreferencesHooks(void);
 FOUNDATION_EXPORT void TBIInstallSafariHooks(void);
 FOUNDATION_EXPORT void TBIInstallThermalHooks(void);
+
+// ---- 1.9.0：仿 iPad 悬浮 Dock（独立实现，见 dock/ 目录）----
+// 三个入口都在 dock/TBDockCoordinator.h 里声明，这里转一次，
+// 让 Hooks.m 不必额外包含子目录头文件。
+FOUNDATION_EXPORT void TBFloatingDockStart(void);
+FOUNDATION_EXPORT void TBFloatingDockDockViewAttached(UIView *dockView);
+FOUNDATION_EXPORT void TBFloatingDockPreferencesChanged(void);
 
 // ---- 诊断：记录本次进程成功挂载了多少 hook ----
 FOUNDATION_EXPORT void TBWriteHookStatus(NSString *process, NSInteger attached, NSInteger total);

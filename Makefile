@@ -13,7 +13,9 @@ include $(THEOS)/makefiles/common.mk
 TWEAK_NAME = iOS16Toolbox iOS16ToolboxThermal
 # 全部手写 hook，不用 Logos，因此也不链接 CydiaSubstrate：
 # 只依赖系统库，Dopamine/ellekit 上加载成功率最高。
-iOS16Toolbox_FILES = Tweak.m Toolbox.m Hooks.m HooksClock.m
+iOS16Toolbox_FILES = Tweak.m Toolbox.m Hooks.m HooksClock.m \
+	dock/TBDockRuntime.m dock/TBDockRecentStore.m dock/TBDockIconProvider.m \
+	dock/TBFloatingDockView.m dock/TBDockCoordinator.m
 iOS16Toolbox_CFLAGS = -fobjc-arc
 iOS16Toolbox_FRAMEWORKS = Foundation UIKit IOKit
 iOS16Toolbox_LIBRARIES =

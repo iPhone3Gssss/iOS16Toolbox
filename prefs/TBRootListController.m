@@ -61,6 +61,9 @@ extern char **environ;
 #define kHideUnknownPart    @"HideUnknownPart"
 // 1.0.8 新增
 #define kAntiThermal        @"AntiThermalDim"     // 禁止发热降亮度 / 降温控
+// 1.9.0 新增：仿 iPad 悬浮 Dock
+#define kFloatingDock        @"FloatingDock"
+#define kFloatingDockRecents @"FloatingDockRecents"
 
 // 行标识：didSelect 靠它认行，和界面文案完全解耦（改文案也不会点错行）
 // ★ 1.8.0：删掉 TBRowRespring / TBRowRefreshBatt —— 对应的两行已经移除。
@@ -70,6 +73,7 @@ extern char **environ;
 // 1.6.1：「立即检查一次」改成真的联网取数据；另开一页管数据源
 #define TBRowHolidayFetch @"tb_row_holidayfetch"
 #define TBRowHolidayData  @"tb_row_holidaydata"
+#define TBRowDockRecents  @"tb_row_dockrecents"
 
 #pragma mark - 偏好读写（1.2.1 重写）
 
@@ -135,6 +139,28 @@ static void TBWritePrefValue(NSString *key, id value) {
     } @catch (__unused NSException *e) {}
     TBWritePrefFileValue(key, value);
     TBPostPrefsChanged();
+}
+
+// 1.9.0：最近应用数量（1~3，默认 3）。和开关一样，先读 plist 文件再退回 CFPreferences。
+static NSInteger TBDockRecentsSetting(void) {
+    NSInteger value = 0;
+    BOOL found = NO;
+    @try {
+        id raw = TBReadPrefFileValue(kFloatingDockRecents);
+        if (!raw) {
+            CFPreferencesAppSynchronize((__bridge CFStringRef)TB_DOMAIN);
+            raw = (__bridge_transfer id)CFPreferencesCopyAppValue(
+                (__bridge CFStringRef)kFloatingDockRecents, (__bridge CFStringRef)TB_DOMAIN);
+        }
+        if ([raw isKindOfClass:[NSNumber class]]) {
+            value = [(NSNumber *)raw integerValue];
+            found = YES;
+        }
+    } @catch (__unused NSException *e) {}
+    if (!found) value = 3;
+    if (value < 1) value = 1;
+    if (value > 3) value = 3;
+    return value;
 }
 
 // Preferences.framework 的单元格类型枚举（值必须与系统一致，不能猜）：
@@ -753,6 +779,17 @@ static void TBAppend(NSMutableArray *array, id object) {
             } @catch (__unused NSException *e) {}
             return;
         }
+        if ([identifier isEqualToString:TBRowDockRecents]) {
+            // 点一次 +1，1 → 2 → 3 → 1 循环。只改我们自己的数据数组长度，
+            // 不碰系统建议块的任何容量。
+            @try {
+                NSInteger next = TBDockRecentsSetting() + 1;
+                if (next > 3) next = 1;
+                TBWritePrefValue(kFloatingDockRecents, @(next));
+                dispatch_async(dispatch_get_main_queue(), ^{ [self tb_reloadRows]; });
+            } @catch (__unused NSException *e) {}
+            return;
+        }
     }
 
     // 其它行交回框架（例如系统自己的链接行）。
@@ -845,6 +882,14 @@ static void TBAppend(NSMutableArray *array, id object) {
     TBAppend(list, [self tb_switch:@"禁用 App 资源库" key:kDisableAppLibrary]);
     TBAppend(list, [self tb_switch:@"隐藏底部手势横条" key:kHideHomeBar]);
     TBAppend(list, [self tb_switch:@"透明 Dock" key:kTransparentDock]);
+
+    // ---------- 悬浮 Dock（1.9.0）----------
+    // 独立自绘的一套 Dock：底板 + 固定应用区 + 分隔线 + 最近应用区。
+    // 不接管系统 Dock 的任何容量或布局，关掉立刻回到系统原生 Dock。
+    TBAppend(list, [self tb_group:@"悬浮 Dock" footer:nil]);
+    TBAppend(list, [self tb_switch:@"仿 iPad 悬浮 Dock" key:kFloatingDock]);
+    TBAppend(list, [self tb_button:[NSString stringWithFormat:@"最近应用数量：%ld 个", (long)TBDockRecentsSetting()]
+                            action:nil id:TBRowDockRecents]);
 
     // ---------- 控制中心 ----------
     TBAppend(list, [self tb_group:@"控制中心" footer:nil]);

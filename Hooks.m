@@ -122,6 +122,13 @@ static void tb_dockDidMoveToWindow(id self, SEL _cmd) {
     @try {
         TBDockApplyStyle((UIView *)self);
     } @catch (__unused NSException *e) {}
+    @try {
+        // ★ 1.9.0：悬浮 Dock 的挂载时机。
+        //   只借用这一条已经存在的「挂到窗口」回调 —— 它不在排版链上，
+        //   每个 Dock 视图生命周期里只触发一两次，而且我们自己不再新增任何系统 hook。
+        //   开关关着时这个调用会立刻返回，什么都不做。
+        TBFloatingDockDockViewAttached((UIView *)self);
+    } @catch (__unused NSException *e) {}
 }
 
 // ★ 1.4.0：**「iPad 风格浮动 Dock」与「最近使用图标」整个功能已移除。**
@@ -893,6 +900,12 @@ void TBIInstallSpringBoardHooks(void) {
 
     // 温控抑制：hook 一直装着，是否生效由开关决定（和其它功能保持一致）。
     TBIInstallThermalHooks();
+
+    // ★ 1.9.0：悬浮 Dock 协调器。只做预检与注册，不创建任何 UI；
+    //   开关关着时它只写一行「保持系统原生 Dock」就退出。
+    @try {
+        TBFloatingDockStart();
+    } @catch (__unused NSException *e) {}
 
     // 监听开关变更：透明 Dock / 手势横条改动后立即重画，不需要注销。
     TBStartVisualRefreshObserver();

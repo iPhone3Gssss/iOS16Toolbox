@@ -313,6 +313,10 @@ if [ "$NEED_RESET" = "1" ]; then
 	<false/>
 	<key>EnableLogging</key>
 	<false/>
+	<key>FloatingDock</key>
+	<false/>
+	<key>FloatingDockRecents</key>
+	<integer>3</integer>
 </dict>
 </plist>
 PLIST

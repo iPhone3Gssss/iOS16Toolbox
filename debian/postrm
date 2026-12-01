@@ -87,7 +87,9 @@ com.zengyong.ios16toolbox.workday.plist
 com.zengyong.ios16toolbox.workdayids.plist
 com.zengyong.ios16toolbox.workdaymasks.plist
 com.zengyong.ios16toolbox.workdayalarms.plist
-com.zengyong.ios16toolbox.cfgver'
+com.zengyong.ios16toolbox.cfgver
+com.zengyong.ios16toolbox.dockrecents.plist
+com.zengyong.ios16toolbox.dockguard.plist'
 
 LEFT=''
 SEEN=''
