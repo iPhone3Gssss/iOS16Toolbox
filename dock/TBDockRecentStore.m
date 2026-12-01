@@ -5,6 +5,7 @@
 #import "TBDockRecentStore.h"
 #import "TBDockRuntime.h"
 #import "../Toolbox.h"
+#import <time.h>
 
 // 原始队列上限：比显示上限（3）多留几条，容量从 1 调回 3 时还能看到历史。
 // 显示多少由 -recentIdentifiersExcluding: 按容量切片，队列本身只存 identifier。
@@ -16,7 +17,8 @@ static id TBDockApplicationProxy(NSString *bundleIdentifier) {
     @try {
         Class proxyClass = TBDockClass("LSApplicationProxy");
         if (!proxyClass || bundleIdentifier.length == 0) return nil;
-        if (!TBDockMethodOK(proxyClass, "applicationProxyForIdentifier:", YES, 3, "@")) return nil;
+        if (!TBDockMethodOK(proxyClass, "applicationProxyForIdentifier:", YES, 3, "@") ||
+            !TBDockMethodArgumentOK(proxyClass, "applicationProxyForIdentifier:", YES, 2, "@")) return nil;
         SEL sel = sel_registerName("applicationProxyForIdentifier:");
         return ((id (*)(id, SEL, id))objc_msgSend)(proxyClass, sel, bundleIdentifier);
     } @catch (__unused NSException *e) {

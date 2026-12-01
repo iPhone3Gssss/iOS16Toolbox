@@ -14,6 +14,7 @@
 
 #import <objc/runtime.h>
 #import <objc/message.h>
+#import <math.h>
 
 #pragma mark - 状态
 
@@ -28,6 +29,9 @@ static BOOL gTBDockGuardAllowed = YES;
 // 上一次看到的开关值：用来区分「用户主动从关切到开」和「别的开关变更顺带触发」
 static BOOL gTBDockLastEnabled = NO;
 static BOOL gTBDockLastEnabledKnown = NO;
+// 1.9.0 曾把全屏 SBDockView.frame 当成 Dock frame。升级后不能直接继承旧的“已开启”状态。
+// 新版本需经过用户一次明确 off→on 且几何校验成功，才写入本版本批准标记。
+static BOOL gTBDockSessionArmed = NO;
 
 static __weak UIView *gTBDockSystemDock = nil;
 static TBFloatingDockView *gTBDockView = nil;
@@ -56,6 +60,51 @@ static NSArray<NSString *> *TBDockForegroundNotificationNames(void) {
 
 // 启动熔断记录（卸载脚本会一起删掉）
 #define TB_DOCK_GUARD_PATH @"/var/mobile/Library/Preferences/com.zengyong.ios16toolbox.dockguard.plist"
+#define TB_DOCK_APPROVAL_PATH @"/var/mobile/Library/Preferences/com.zengyong.ios16toolbox.dockapproval.plist"
+#define TB_DOCK_APPROVAL_VERSION @"1.9.1-p0-geometry-hit-test"
+#define TB_DOCK_OVERLAY_HEIGHT 88.0
+#define TB_DOCK_BOTTOM_MARGIN 8.0
+#define TB_DOCK_MAX_OVERLAY_HEIGHT 120.0
+
+#pragma mark - 本版本人工批准
+
+static BOOL TBDockHasCurrentApproval(void) {
+    @try {
+        NSDictionary *dict = [NSDictionary dictionaryWithContentsOfFile:TB_DOCK_APPROVAL_PATH];
+        return [dict isKindOfClass:[NSDictionary class]] &&
+               [dict[@"approved"] boolValue] &&
+               [dict[@"version"] isEqualToString:TB_DOCK_APPROVAL_VERSION];
+    } @catch (__unused NSException *e) {
+        return NO;
+    }
+}
+
+static void TBDockStoreCurrentApproval(void) {
+    @try {
+        NSDictionary *dict = @{ @"approved" : @YES,
+                                @"version" : TB_DOCK_APPROVAL_VERSION,
+                                @"time" : @([[NSDate date] timeIntervalSince1970]) };
+        [dict writeToFile:TB_DOCK_APPROVAL_PATH atomically:YES];
+    } @catch (__unused NSException *e) {}
+}
+
+static void TBDockTripSafetyLatch(NSString *reason) {
+    gTBDockSessionArmed = NO;
+    @try {
+        // 用明确的 approved=NO 覆盖旧批准标记，并保留该拒绝状态。
+        // 用户之后手动关闭→打开且挂载通过时，TBDockStoreCurrentApproval 再写回 YES。
+        NSDictionary *denied = @{ @"approved" : @NO,
+                                  @"version" : TB_DOCK_APPROVAL_VERSION,
+                                  @"time" : @([[NSDate date] timeIntervalSince1970]) };
+        BOOL persisted = [denied writeToFile:TB_DOCK_APPROVAL_PATH atomically:YES];
+        if (!persisted) {
+            // 如果不能写入拒绝状态，至少尝试删除旧的 YES 批准标记。
+            [[NSFileManager defaultManager] removeItemAtPath:TB_DOCK_APPROVAL_PATH error:nil];
+        }
+    } @catch (__unused NSException *e) {}
+    TBLog(@"dock", @"安全锁已触发：%@；原生 Dock 保持可用。再次启用需手动关闭后重新打开",
+          reason ?: @"未说明原因");
+}
 
 #pragma mark - 启动熔断
 
@@ -91,9 +140,15 @@ static BOOL TBDockGuardAllowAttach(void) {
         else attempts = 1;
 
         BOOL nowBlocked = (attempts > 3);
-        [@{ @"last" : @(now), @"attempts" : @(attempts),
-            @"blocked" : @(nowBlocked), @"version" : @2 }
-            writeToFile:TB_DOCK_GUARD_PATH atomically:YES];
+        NSDictionary *nextGuard = @{ @"last" : @(now), @"attempts" : @(attempts),
+                                      @"blocked" : @(nowBlocked), @"version" : @2 };
+        BOOL persisted = [nextGuard writeToFile:TB_DOCK_GUARD_PATH atomically:YES];
+        if (!persisted) {
+            // 熔断状态无法落盘时不允许挂载：否则每次 SpringBoard 重启都会重置计数，
+            // 失去防注销循环的保护。
+            TBLog(@"dock", @"启动熔断状态写入失败，本次拒绝挂载以避免重启循环");
+            return NO;
+        }
 
         if (nowBlocked) {
             TBLog(@"dock", @"最近 %ld 次启动都在 15 秒内挂载，疑似启动崩溃循环，"
@@ -103,7 +158,8 @@ static BOOL TBDockGuardAllowAttach(void) {
         }
         return YES;
     } @catch (__unused NSException *e) {
-        return YES;
+        // 无法读取/更新熔断状态时采用 fail-closed，保留原生 Dock。
+        return NO;
     }
 }
 
@@ -172,6 +228,167 @@ static NSString *TBDockBundleIdentifierFromObject(id object) {
         }
     } @catch (__unused NSException *e) {}
     return nil;
+}
+
+#pragma mark - 安全宿主几何
+
+static BOOL TBDockRectHasFiniteValues(CGRect rect) {
+    return isfinite((double)rect.origin.x) && isfinite((double)rect.origin.y) &&
+           isfinite((double)rect.size.width) && isfinite((double)rect.size.height) &&
+           rect.size.width > 0.0 && rect.size.height > 0.0;
+}
+
+// 目标不是把系统 SBDockView 复制过来，而是只建立一个窄的底部 overlay。
+// 所有坐标先在 UIWindow 坐标系中确定，再转换到 SBDockView.superview。
+static BOOL TBDockCalculateOverlayFrame(UIView *dockView, CGRect *outFrame, CGRect *outWindowFrame) {
+    if (!dockView || !dockView.superview || !dockView.window) return NO;
+    UIView *parent = dockView.superview;
+    UIWindow *window = dockView.window;
+    if (parent.window != window || window.hidden || window.alpha < 0.01) return NO;
+
+    UIEdgeInsets safe = window.safeAreaInsets;
+    // ★ 下界必须是 20 而不是 0：safeAreaInsets 在窗口刚建好时可能还是 0，
+    //   那时算出来的 overlay 会贴到屏幕底 8pt，胶囊（高 74）压进 Home Indicator
+    //   手势区（iPhone 13 Pro 为最下面 34pt），落在那一带的 Y 轴上滑会被胶囊吞掉。
+    //   取到 0/过小就当作「几何还没就绪」，直接拒绝（fail-closed，原生 Dock 不动）。
+    //   横屏 iPhone 的 safe.bottom 是 21，所以下界取 20 不会误伤横屏。
+    if (!isfinite((double)safe.bottom) || safe.bottom < 20.0 || safe.bottom > 200.0) return NO;
+
+    CGRect safeWindow = UIEdgeInsetsInsetRect(window.bounds, safe);
+    if (!TBDockRectHasFiniteValues(safeWindow) || CGRectGetWidth(safeWindow) < 240.0 ||
+        CGRectGetHeight(safeWindow) < 300.0) return NO;
+
+    CGRect safeParent = CGRectZero;
+    @try { safeParent = [window convertRect:safeWindow toView:parent]; }
+    @catch (__unused NSException *e) { return NO; }
+    if (!TBDockRectHasFiniteValues(safeParent)) return NO;
+
+    CGFloat overlayHeight = TB_DOCK_OVERLAY_HEIGHT;
+    if (overlayHeight < 74.0 || overlayHeight > TB_DOCK_MAX_OVERLAY_HEIGHT) return NO;
+
+    CGRect frame = CGRectMake(CGRectGetMinX(safeParent),
+                              CGRectGetMaxY(safeParent) - TB_DOCK_BOTTOM_MARGIN - overlayHeight,
+                              CGRectGetWidth(safeParent),
+                              overlayHeight);
+    if (!TBDockRectHasFiniteValues(frame)) return NO;
+
+    // overlay 必须完整位于宿主 bounds 内；不允许用超出 bounds 的全屏覆盖层“兜底”。
+    CGRect parentBoundsWithTolerance = CGRectInset(parent.bounds, -1.0, -1.0);
+    if (!CGRectContainsRect(parentBoundsWithTolerance, frame)) return NO;
+
+    CGRect windowFrame = CGRectZero;
+    @try { windowFrame = [parent convertRect:frame toView:window]; }
+    @catch (__unused NSException *e) { return NO; }
+    if (!TBDockRectHasFiniteValues(windowFrame)) return NO;
+
+    // 防止宿主带 transform 或坐标层级不匹配导致换算后落到屏幕中部。
+    CGFloat expectedBottom = CGRectGetMaxY(safeWindow) - TB_DOCK_BOTTOM_MARGIN;
+    if (fabs(CGRectGetMaxY(windowFrame) - expectedBottom) > 2.0) return NO;
+    if (fabs(CGRectGetWidth(windowFrame) - CGRectGetWidth(safeWindow)) > 2.0) return NO;
+    if (CGRectGetHeight(windowFrame) > TB_DOCK_MAX_OVERLAY_HEIGHT) return NO;
+    if (CGRectGetMinY(windowFrame) < CGRectGetMinY(safeWindow) +
+        CGRectGetHeight(safeWindow) * 0.55) return NO;
+
+    if (outFrame) *outFrame = frame;
+    if (outWindowFrame) *outWindowFrame = windowFrame;
+    return YES;
+}
+
+static BOOL TBDockPositionOverlay(UIView *dockView) {
+    TBFloatingDockView *view = gTBDockView;
+    if (!view || !dockView || view.superview != dockView.superview) return NO;
+
+    CGRect frame = CGRectZero;
+    CGRect windowFrame = CGRectZero;
+    if (!TBDockCalculateOverlayFrame(dockView, &frame, &windowFrame)) {
+        TBLog(@"dock", @"几何拒绝：宿主/窗口坐标校验失败，保留原生 Dock");
+        return NO;
+    }
+
+    view.frame = frame;
+    view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleTopMargin;
+    [view setNeedsLayout];
+    [view layoutIfNeeded];
+
+    if (!view.window || ![view validateInteractiveGeometry]) {
+        TBLog(@"dock", @"几何拒绝：overlay 未进入窗口或按钮 hitTest 校验失败");
+        return NO;
+    }
+
+    CGRect actualWindowFrame = [view convertRect:view.bounds toView:view.window];
+    if (!TBDockRectHasFiniteValues(actualWindowFrame) ||
+        fabs(CGRectGetMinY(actualWindowFrame) - CGRectGetMinY(windowFrame)) > 2.0 ||
+        fabs(CGRectGetMaxY(actualWindowFrame) - CGRectGetMaxY(windowFrame)) > 2.0) {
+        TBLog(@"dock", @"几何拒绝：overlay 实际 window frame 与目标不一致");
+        return NO;
+    }
+    return YES;
+}
+
+// 位置复核失败的三种情况必须区别对待，否则会变成「一次转场抖动就永久失效」：
+//   ① 宿主父视图变了（转场/重建中很常见）→ 撤除后延迟重挂一次，**不解除授权**；
+//   ② 宿主已经不在窗口上 → 只撤除（原生 Dock 随宿主一起消失），**不解除授权**；
+//   ③ 几何 / hitTest 明确不通过 → 撤除 + 解除授权（需用户手动关开才再试）。
+//   1.9.1 原稿把三种都当成 ③，而它挂在 UIApplicationDidBecomeActive 上 ——
+//   SpringBoard 每次回桌面都会触发，等于「迟早自己把自己锁死」。
+#define TB_DOCK_REWRAP_INTERVAL 2.0
+#define TB_DOCK_REWRAP_MAX      3
+
+static void TBDockDetach(void);
+static void TBDockAttach(UIView *dockView);
+
+static NSInteger gTBDockRewrapCount = 0;
+static NSTimeInterval gTBDockRewrapLastTime = 0;
+
+static void TBDockReattachAfterRewrap(UIView *dockView) {
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (now - gTBDockRewrapLastTime < TB_DOCK_REWRAP_INTERVAL) gTBDockRewrapCount += 1;
+    else gTBDockRewrapCount = 1;
+    gTBDockRewrapLastTime = now;
+
+    if (gTBDockRewrapCount > TB_DOCK_REWRAP_MAX) {
+        TBLog(@"dock", @"宿主在 2 秒内反复变形 %ld 次，本次放弃重挂，保留原生 Dock",
+              (long)gTBDockRewrapCount);
+        return;
+    }
+
+    __weak UIView *weakDock = dockView;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        UIView *dock = weakDock;
+        if (!dock || !dock.superview || !dock.window) return;
+        if (!TBDockFeatureEnabled() || !gTBDockSessionArmed) return;
+        TBDockAttach(dock);
+    });
+}
+
+static void TBDockValidateOrRecover(NSString *reason) {
+    TBFloatingDockView *view = gTBDockView;
+    UIView *dock = gTBDockSystemDock;
+    if (!view) return;
+    if (!dock) { TBDockDetach(); return; }
+
+    if (view.superview != dock.superview) {
+        TBLog(@"dock", @"位置复核：宿主父视图已变化（%@），撤除后重挂一次，不解除授权",
+              reason ?: @"未说明");
+        TBDockDetach();
+        TBDockReattachAfterRewrap(dock);
+        return;
+    }
+
+    if (TBDockPositionOverlay(dock)) {
+        gTBDockRewrapCount = 0;          // 稳定了，重挂计数清零
+        return;
+    }
+
+    if (!dock.window || !dock.superview) {
+        TBLog(@"dock", @"位置复核：宿主已离开窗口，只撤除（不解除授权）");
+        TBDockDetach();
+        return;
+    }
+
+    TBDockDetach();
+    TBDockTripSafetyLatch(reason ?: @"位置复核失败");
 }
 
 #pragma mark - 读取固定 Dock
@@ -243,14 +460,21 @@ static NSArray<UIView *> *TBDockIconViewsInBand(UIView *anchor, CGFloat minY, CG
     return out;
 }
 
+// 只相信「Dock 底部的一条」，不相信 dockView.frame 的高度。
+//
+// ★ 为什么必须这样：1.9.0「悬浮 Dock 挂到屏幕中部」的根因就是
+//   SBDockView.frame 可能对应全屏/大区域。1.9.1 只改了 overlay 的坐标计算，
+//   这里如果仍旧拿整个 frame 当纵向 band，第二段（退到父视图）就会把整页
+//   主屏图标都满足「中心落在 band 内」，被当成固定 Dock 应用读进来 ——
+//   胶囊里塞进二十多个图标、挤进横向滚动，最近使用区被推出视口。
+//   真机上 1.9.0 只读到 4 个，是因为第一段（Dock 子树）先命中，属于碰巧。
+#define TB_DOCK_BAND_MAX_HEIGHT 140.0
+#define TB_DOCK_BAND_MAX_ICONS  16
+
 static NSArray<NSString *> *TBDockReadFixedIdentifiers(UIView *dockView) {
     NSMutableArray<NSString *> *result = [NSMutableArray array];
     if (!dockView) return result;
     if (!TBDockClass("SBIconView")) return result;
-
-    // Dock 在「它所在的父视图」坐标系里的纵向范围
-    CGRect dockRect = dockView.frame;
-    if (dockRect.size.height < 8.0) return result;
 
     NSArray *anchors = @[
         dockView,
@@ -260,17 +484,24 @@ static NSArray<NSString *> *TBDockReadFixedIdentifiers(UIView *dockView) {
 
     NSMutableArray<UIView *> *found = [NSMutableArray array];
     for (UIView *anchor in anchors) {
-        CGRect band = dockRect;
-        if (anchor != dockView.superview && anchor != dockView) {
-            @try { band = [dockView.superview convertRect:dockRect toView:anchor]; }
-            @catch (__unused NSException *e) { band = dockRect; }
-        } else if (anchor == dockView) {
-            band = dockView.bounds;
+        // 直接把 dockView 的 bounds 转到当前 anchor，再只截取底部一条。
+        // 这样 anchor 是 dockView / superview / window 时都不用分别写坐标分支。
+        CGRect dockInAnchor = CGRectZero;
+        @try { dockInAnchor = [dockView convertRect:dockView.bounds toView:anchor]; }
+        @catch (__unused NSException *e) { continue; }
+        if (dockInAnchor.size.height < 8.0 || dockInAnchor.size.width < 8.0) continue;
+
+        if (dockInAnchor.size.height > TB_DOCK_BAND_MAX_HEIGHT) {
+            dockInAnchor = CGRectMake(CGRectGetMinX(dockInAnchor),
+                                      CGRectGetMaxY(dockInAnchor) - TB_DOCK_BAND_MAX_HEIGHT,
+                                      CGRectGetWidth(dockInAnchor),
+                                      TB_DOCK_BAND_MAX_HEIGHT);
         }
+
         @try {
             found = [TBDockIconViewsInBand(anchor,
-                                           CGRectGetMinY(band) - 6.0,
-                                           CGRectGetMaxY(band) + 6.0) mutableCopy];
+                                           CGRectGetMinY(dockInAnchor) - 6.0,
+                                           CGRectGetMaxY(dockInAnchor) + 6.0) mutableCopy];
         } @catch (__unused NSException *e) {
             found = [NSMutableArray array];
         }
@@ -278,6 +509,11 @@ static NSArray<NSString *> *TBDockReadFixedIdentifiers(UIView *dockView) {
     }
 
     if (found.count == 0) return result;
+    if (found.count > TB_DOCK_BAND_MAX_ICONS) {
+        TBLog(@"dock", @"固定图标读取异常：一次读到 %lu 个（上限 %d），整批丢弃、本次不接管",
+              (unsigned long)found.count, TB_DOCK_BAND_MAX_ICONS);
+        return result;
+    }
 
     for (UIView *view in found) {
         @try {
@@ -333,31 +569,76 @@ static UIView *TBDockFindDockView(void) {
     Class dockClass = TBDockClass("SBDockView");
     if (!dockClass) return nil;
 
+    UIApplication *app = nil;
+    @try { app = [UIApplication sharedApplication]; } @catch (__unused NSException *e) {}
+    if (!app) return nil;
+
     NSMutableArray<UIWindow *> *windows = [NSMutableArray array];
+    NSHashTable<UIWindow *> *seenWindows = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
     @try {
-        UIApplication *app = [UIApplication sharedApplication];
-        id scenes = [app valueForKey:@"connectedScenes"];
+        // 优先取 scene windows；SpringBoard 的部分窗口生命周期并不一定经由
+        // UIApplication.connectedScenes 暴露，所以同时保留 iOS 16 的 windows 兜底。
+        id scenes = nil;
+        @try { scenes = [app valueForKey:@"connectedScenes"]; } @catch (__unused NSException *e) {}
         if ([scenes isKindOfClass:[NSSet class]]) {
             for (id scene in (NSSet *)scenes) {
                 if (![scene isKindOfClass:[UIWindowScene class]]) continue;
                 for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+                    if (![window isKindOfClass:[UIWindow class]] || window.hidden || window.alpha < 0.01 ||
+                        [seenWindows containsObject:window]) continue;
+                    [seenWindows addObject:window];
                     [windows addObject:window];
                 }
             }
         }
+        @try {
+            // ★ 不能写 app.windows：iOS 15 起该属性被标记弃用，而本工程把弃用声明
+            //   当错误（-Werror,-Wdeprecated-declarations），写了就编译不过。
+            //   这里按「私有/弃用接口探测」处理：运行时取值，取不到就是 nil（下面已判空）。
+            NSArray<UIWindow *> *legacyWindows = ((id (*)(id, SEL))objc_msgSend)(
+                app, sel_registerName("windows"));
+            if ([legacyWindows isKindOfClass:[NSArray class]]) {
+                for (UIWindow *window in legacyWindows) {
+                    if (![window isKindOfClass:[UIWindow class]] || window.hidden || window.alpha < 0.01 ||
+                        [seenWindows containsObject:window]) continue;
+                    [seenWindows addObject:window];
+                    [windows addObject:window];
+                }
+            }
+        } @catch (__unused NSException *e) {}
     } @catch (__unused NSException *e) {}
+
+    // 候选分三档：0 = key window，1 = 前台活跃 scene，2 = 其它可见窗口。
+    //
+    // ★ 为什么不再要求「全屏唯一」：
+    //   1.9.1 原稿写成「可见 SBDockView 不唯一就 return nil」。但 SpringBoard 里
+    //   同时存在多个 SBDockView 是常态（主屏、应用切换器、多 scene 各一个），
+    //   那样首次「关→开」永远拿不到批准标记，之后开机也不挂载 ——
+    //   用户看到的现象是「开关打开了、桌面什么都没变」。
+    //   现在的做法：先按优先级挑，再逐个过一遍底部几何校验（TBDockCalculateOverlayFrame），
+    //   第一个通过的才用。都不过才返回 nil（也不解除授权，只是这一次不挂）。
+    NSMutableArray<UIView *> *tier0 = [NSMutableArray array];
+    NSMutableArray<UIView *> *tier1 = [NSMutableArray array];
+    NSMutableArray<UIView *> *tier2 = [NSMutableArray array];
 
     for (UIWindow *window in windows) {
         NSMutableArray *queue = [NSMutableArray arrayWithObject:window];
         NSMutableArray<NSNumber *> *depths = [NSMutableArray arrayWithObject:@0];
         NSUInteger cursor = 0;
         NSUInteger visited = 0;
+        UIView *candidate = nil;
         while (cursor < queue.count && visited < 3000) {
             visited++;
             UIView *view = queue[cursor];
             NSInteger depth = depths[cursor].integerValue;
             cursor++;
-            if ([view isKindOfClass:dockClass]) return view;
+            if ([view isKindOfClass:dockClass]) {
+                if (view.window == window && view.superview && !view.hidden && view.alpha > 0.01) {
+                    candidate = view;
+                    break;
+                }
+                continue;
+            }
             if (depth >= 12) continue;
             for (UIView *child in view.subviews) {
                 [queue addObject:child];
@@ -365,6 +646,32 @@ static UIView *TBDockFindDockView(void) {
             }
             if (queue.count > 4000) break;
         }
+        if (!candidate) continue;
+
+        BOOL isKey = NO;
+        BOOL isActiveScene = NO;
+        @try { isKey = [window isKeyWindow]; } @catch (__unused NSException *e) {}
+        @try {
+            UIWindowScene *scene = window.windowScene;
+            isActiveScene = (scene && scene.activationState == UISceneActivationStateForegroundActive);
+        } @catch (__unused NSException *e) {}
+
+        if (isKey) [tier0 addObject:candidate];
+        else if (isActiveScene) [tier1 addObject:candidate];
+        else [tier2 addObject:candidate];
+    }
+
+    for (NSArray<UIView *> *tier in @[ tier0, tier1, tier2 ]) {
+        for (UIView *candidate in tier) {
+            if (TBDockCalculateOverlayFrame(candidate, NULL, NULL)) return candidate;
+        }
+    }
+
+    NSUInteger total = tier0.count + tier1.count + tier2.count;
+    if (total > 0) {
+        TBLog(@"dock", @"宿主拒绝：找到 %lu 个可见 SBDockView，但都过不了底部几何校验；"
+                       @"本次不接管（原生 Dock 保持原样）",
+              (unsigned long)total);
     }
     return nil;
 }
@@ -377,11 +684,16 @@ static void TBDockSampleGeometry(NSString *tag) {
         TBFloatingDockView *view = gTBDockView;
         if (!view) return;
         NSDictionary *snapshot = [view geometrySnapshot];
-        TBLog(@"dock", @"几何[%@] 固定=%@ 最近=%@ pill=%@ 图标=%@ 安全区=%@ 滚动=%@ 父宽=%@ 系统Dock=%d",
-              tag ?: @"",
-              snapshot[@"fixed"], snapshot[@"recent"], snapshot[@"pill"], snapshot[@"icons"],
-              snapshot[@"safe"], snapshot[@"scroll"], snapshot[@"superW"],
-              gTBDockAttached ? 1 : 0);
+        UIView *nativeDock = gTBDockSystemDock;
+        NSString *nativeFrame = nativeDock ? NSStringFromCGRect(nativeDock.frame) : @"nil";
+        NSString *nativeBounds = nativeDock ? NSStringFromCGRect(nativeDock.bounds) : @"nil";
+        TBLog(@"dock", @"几何[%@] 固定=%@ 最近=%@ root=%@ bounds=%@ win=%@ parent=%@ pill=%@ 图标=%@ 安全区=%@ 滚动=%@ 原生DockFrame=%@ 原生DockBounds=%@ overlayAttached=%d nativeAlpha=%.2f nativeInteraction=%d",
+              tag ?: @"", snapshot[@"fixed"], snapshot[@"recent"],
+              snapshot[@"rootFrame"], snapshot[@"rootBounds"], snapshot[@"windowFrame"],
+              snapshot[@"parentBounds"], snapshot[@"pill"], snapshot[@"icons"],
+              snapshot[@"safe"], snapshot[@"scroll"], nativeFrame, nativeBounds,
+              gTBDockAttached ? 1 : 0, nativeDock ? nativeDock.alpha : -1.0,
+              nativeDock ? (nativeDock.userInteractionEnabled ? 1 : 0) : -1);
     } @catch (__unused NSException *e) {}
 }
 
@@ -431,34 +743,38 @@ static void TBDockApplyContent(BOOL reloadFixed) {
 }
 
 static void TBDockDetach(void) {
+    // 幂等恢复：即使 overlay 已丢失 superview，也尽力恢复原生 Dock。
+    UIView *dock = gTBDockSystemDock;
     @try {
-        UIView *dock = gTBDockSystemDock;
         if (dock) {
             dock.alpha = gTBDockSavedAlpha;
             dock.userInteractionEnabled = gTBDockSavedInteractionEnabled;
         }
-        TBFloatingDockView *view = gTBDockView;
-        if (view) [view removeFromSuperview];
-        gTBDockView = nil;
-        gTBDockSystemDock = nil;
-        gTBDockAttached = NO;
-        TBLog(@"dock", @"悬浮 Dock 已撤除，系统 Dock 已还原");
     } @catch (__unused NSException *e) {}
+
+    @try { [gTBDockView removeFromSuperview]; } @catch (__unused NSException *e) {}
+    gTBDockView = nil;
+    gTBDockSystemDock = nil;
+    gTBDockAttached = NO;
+    TBLog(@"dock", @"悬浮 Dock 已撤除，系统 Dock 交互与透明度已恢复");
 }
 
 static void TBDockAttach(UIView *dockView) {
-    if (!dockView || !dockView.superview) return;
+    if (!gTBDockSessionArmed) return;
+    if (!dockView || !dockView.superview || !dockView.window) return;
 
-    if (gTBDockView && gTBDockView.superview == dockView.superview) {
-        gTBDockSystemDock = dockView;
-        gTBDockAttached = YES;
+    if (gTBDockAttached && gTBDockSystemDock == dockView &&
+        gTBDockView && gTBDockView.superview == dockView.superview) {
         TBDockApplyContent(YES);
+        if (!TBDockPositionOverlay(dockView)) {
+            TBDockDetach();
+            TBDockTripSafetyLatch(@"重复挂载时位置复核失败");
+        } else TBDockSampleGeometry(@"reattach");
         return;
     }
     if (gTBDockAttached) TBDockDetach();
 
     // 熔断：连续多次「开机就挂」时放弃这一次，保证桌面永远能起来。
-    // 只在本次进程的第一次挂载时判定一次 —— 用户之后手动开关不算「启动尝试」。
     if (!gTBDockGuardChecked) {
         gTBDockGuardChecked = YES;
         gTBDockGuardAllowed = TBDockGuardAllowAttach();
@@ -466,13 +782,7 @@ static void TBDockAttach(UIView *dockView) {
     if (!gTBDockGuardAllowed) return;
 
     @try {
-        TBFloatingDockView *view = [[TBFloatingDockView alloc] initWithFrame:dockView.frame];
-        // 家目录在主屏是竖屏锁定的，Dock 只会在容器尺寸变化时移动；
-        // 用 autoresizing 跟随父视图，而不是自己算一套位置。
-        view.autoresizingMask = UIViewAutoresizingFlexibleWidth |
-                                UIViewAutoresizingFlexibleHeight |
-                                UIViewAutoresizingFlexibleTopMargin;
-
+        TBFloatingDockView *view = [[TBFloatingDockView alloc] initWithFrame:CGRectZero];
         __weak typeof(view) weakView = view;
         view.tapHandler = ^(NSString *identifier) {
             @try {
@@ -484,47 +794,72 @@ static void TBDockAttach(UIView *dockView) {
                     strongView.recentIdentifiers = [[TBDockRecentStore sharedStore]
                         recentIdentifiersExcluding:[NSSet setWithArray:strongView.fixedIdentifiers ?: @[]]];
                     [strongView reloadContent];
+                    [strongView setNeedsLayout];
                 }
             } @catch (__unused NSException *e) {}
         };
 
+        // 保存状态，但此时绝不隐藏原生 Dock。
         gTBDockSystemDock = dockView;
         gTBDockSavedAlpha = dockView.alpha;
         gTBDockSavedInteractionEnabled = dockView.userInteractionEnabled;
-
-        // 先把引用就位，再灌数据 —— 否则 TBDockApplyContent 会因为拿不到 view 直接返回。
         gTBDockView = view;
-        gTBDockAttached = YES;
-        TBDockApplyContent(YES);       // 数据先准备好，挂上去就不是空白
+        gTBDockAttached = NO;
 
-        // ★ 最关键的 fail-closed：一个固定图标都没读到就绝不接管。
-        //   否则我们的胶囊里只剩最近应用，而系统 Dock 已经被藏起来 ——
-        //   用户会以为「Dock 被这个插件弄没了」。
+        // 先读真实固定图标。一个都读不到时绝不接管系统 Dock。
+        TBDockApplyContent(YES);
         if (view.fixedIdentifiers.count == 0) {
-            TBLog(@"dock", @"没读到固定 Dock 图标，本次不接管（系统 Dock 保持原样）。"
-                           @"这条日志出现就说明图标读取路径需要调整");
+            TBLog(@"dock", @"没读到固定 Dock 图标，拒绝挂载；原生 Dock 完全保持原样");
+            [view removeFromSuperview];
             gTBDockView = nil;
-            gTBDockAttached = NO;
             gTBDockSystemDock = nil;
+            TBDockTripSafetyLatch(@"固定 Dock 图标读取为空");
             return;
         }
 
-        [dockView.superview insertSubview:view aboveSubview:dockView];
+        CGRect targetFrame = CGRectZero;
+        if (!TBDockCalculateOverlayFrame(dockView, &targetFrame, NULL)) {
+            TBLog(@"dock", @"几何拒绝：无法计算唯一底部 Dock band，保留原生 Dock");
+            [view removeFromSuperview];
+            gTBDockView = nil;
+            gTBDockSystemDock = nil;
+            TBDockTripSafetyLatch(@"底部 Dock band 坐标校验失败");
+            return;
+        }
 
-        // 系统 Dock 只做视觉隐藏：alpha 归零 + 关闭交互。
-        // 不移动、不改变层级、不改 frame —— 撤除时原样恢复。
+        view.frame = targetFrame;
+        view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleTopMargin;
+        [dockView.superview insertSubview:view aboveSubview:dockView];
+        [view setNeedsLayout];
+        [view layoutIfNeeded];
+
+        // 先验证 overlay 自己的 window 坐标与按钮 hitTest，再允许隐藏原生 Dock。
+        if (!TBDockPositionOverlay(dockView) || ![view validateInteractiveGeometry]) {
+            TBLog(@"dock", @"挂载前验收失败：overlay 几何或按钮 hitTest 不通过，回退原生 Dock");
+            [view removeFromSuperview];
+            gTBDockView = nil;
+            gTBDockSystemDock = nil;
+            TBDockTripSafetyLatch(@"overlay frame 或按钮 hitTest 校验失败");
+            return;
+        }
+
+        // 最后一步才隐藏系统 Dock 的视觉与交互；不动 frame、transform、hidden、层级。
         dockView.alpha = 0.0;
         dockView.userInteractionEnabled = NO;
+        gTBDockAttached = YES;
 
-        TBFloatingDockView *strongView = view;
-        NSDictionary *snapshot = [strongView geometrySnapshot];
-        TBLog(@"dock", @"悬浮 Dock 已挂载：固定=%@ 最近=%@ pill=%@ 图标=%@ · %@",
-              snapshot[@"fixed"], snapshot[@"recent"], snapshot[@"pill"], snapshot[@"icons"],
+        NSDictionary *snapshot = [view geometrySnapshot];
+        TBLog(@"dock", @"悬浮 Dock 已挂载：固定=%@ 最近=%@ root=%@ win=%@ pill=%@ 图标=%@ · %@",
+              snapshot[@"fixed"], snapshot[@"recent"], snapshot[@"rootFrame"],
+              snapshot[@"windowFrame"], snapshot[@"pill"], snapshot[@"icons"],
               [[TBDockIconProvider sharedProvider] capabilitySummary]);
+        TBDockSampleGeometry(@"attached");
         TBDockScheduleStagedSample();
+        TBDockStoreCurrentApproval();
         TBDockGuardNoteStable();
     } @catch (__unused NSException *e) {
         TBDockDetach();
+        TBDockTripSafetyLatch(@"挂载路径发生 Objective-C 异常");
     }
 }
 
@@ -541,7 +876,9 @@ static void TBDockForegroundNotification(NSNotification *note) {
 
         [[TBDockRecentStore sharedStore] recordForegroundApp:identifier];
         TBDockRunOnMain(^{
-            if (gTBDockAttached) TBDockApplyContent(NO);
+            if (!gTBDockAttached) return;
+            TBDockApplyContent(NO);
+            TBDockValidateOrRecover(@"应用前后台切换后位置复核失败");
         });
     } @catch (__unused NSException *e) {}
 }
@@ -550,7 +887,10 @@ static void TBDockActiveNotification(NSNotification *note) {
     TBDockRunOnMain(^{
         if (!gTBDockAttached) return;
         TBDockApplyContent(NO);
-        TBDockScheduleStagedSample();
+        if (!gTBDockView) return;                 // ApplyContent 不会清它，这里只做防御
+        UIView *dock = gTBDockSystemDock;
+        if (dock) TBDockValidateOrRecover(@"SpringBoard 激活后位置复核失败");
+        if (gTBDockAttached) TBDockScheduleStagedSample();
     });
 }
 
@@ -602,53 +942,48 @@ void TBFloatingDockStart(void) {
     if (!TBDockProcessIsSpringBoard()) return;
 
     if (!TBDockSystemSupported()) {
-        TBLog(@"dock", @"系统版本不是 iOS 16.x，悬浮 Dock 不启用");
+        TBLog(@"dock", @"仅支持 iOS 16.6.1；当前系统不启用悬浮 Dock");
         return;
     }
 
     gTBDockPreflightOK = TBDockPreflight();
     if (!gTBDockPreflightOK) return;
 
-    // 开关变更：Darwin 通知（与工程其它功能同一条通道）
     @try {
         CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
-                                        NULL,
-                                        TBDockDarwinCallback,
-                                        (__bridge CFStringRef)TB_CHANGED,
-                                        NULL,
+                                        NULL, TBDockDarwinCallback,
+                                        (__bridge CFStringRef)TB_CHANGED, NULL,
                                         CFNotificationSuspensionBehaviorDeliverImmediately);
     } @catch (__unused NSException *e) {}
 
     TBDockInstallActiveObserver();
     TBDockInstallRecentsObservers();
 
-    // 启动时先清一次已卸载应用；这是一次 LaunchServices 查询，不扫目录。
-    @try {
-        [[TBDockRecentStore sharedStore] removeUninstalledApplications];
-    } @catch (__unused NSException *e) {}
+    @try { [[TBDockRecentStore sharedStore] removeUninstalledApplications]; }
+    @catch (__unused NSException *e) {}
 
     gTBDockLastEnabled = TBDockFeatureEnabled();
     gTBDockLastEnabledKnown = YES;
+    gTBDockSessionArmed = TBDockHasCurrentApproval();
 
-    if (gTBDockLastEnabled) {
+    if (gTBDockLastEnabled && gTBDockSessionArmed) {
         TBDockRunOnMain(^{
             UIView *dock = TBDockFindDockView();
-            if (dock) {
-                TBDockAttach(dock);
-            } else {
-                // 桌面还没建好：等系统 Dock 自己挂到窗口时再挂（见 didMoveToWindow）。
-                TBLog(@"dock", @"开关已开，但此刻还没找到系统 Dock，等它挂到窗口");
-            }
+            if (dock) TBDockAttach(dock);
+            else TBLog(@"dock", @"未找到唯一可见 Home Screen SBDockView；保留原生 Dock");
         });
+    } else if (gTBDockLastEnabled) {
+        // 关键升级保护：1.9.0 的旧开关值不能直接触发新的 overlay。
+        // 用户需先关闭再重新打开一次，完成新的几何/hitTest 验收后才记住批准状态。
+        TBLog(@"dock", @"检测到旧版悬浮 Dock 开关仍为开启，但缺少 1.9.1 安全批准标记；本次不挂载。请在设置中关闭后重新打开");
     } else {
         TBLog(@"dock", @"悬浮 Dock 开关为关，保持系统原生 Dock");
     }
 }
 
 void TBFloatingDockDockViewAttached(UIView *dockView) {
-    if (!gTBDockStarted || !gTBDockPreflightOK) return;
+    if (!gTBDockStarted || !gTBDockPreflightOK || !gTBDockSessionArmed) return;
     if (!dockView) return;
-
     TBDockRunOnMain(^{
         if (!TBDockFeatureEnabled()) return;
         TBDockAttach(dockView);
@@ -660,35 +995,41 @@ void TBFloatingDockPreferencesChanged(void) {
 
     TBDockRunOnMain(^{
         BOOL enabled = TBDockFeatureEnabled();
-
-        // 先更新「上一次看到的开关值」，再分派 —— 否则关掉再打开时判断不到 justEnabled，
-        // 熔断就永远清不掉了。
         BOOL justEnabled = enabled && (!gTBDockLastEnabledKnown || !gTBDockLastEnabled);
         gTBDockLastEnabled = enabled;
         gTBDockLastEnabledKnown = YES;
 
         if (!enabled) {
-            if (gTBDockAttached) TBDockDetach();
+            gTBDockSessionArmed = NO;
+            if (gTBDockAttached || gTBDockView) TBDockDetach();
             return;
         }
 
         if (gTBDockAttached) {
-            // 数量设置可能变了：只更新自有数组，不碰任何系统容量。
             TBDockApplyContent(YES);
-            [gTBDockView setNeedsLayout];
-            TBDockSampleGeometry(@"prefs");
+            UIView *dock = gTBDockSystemDock;
+            if (!dock) { TBDockDetach(); return; }
+            TBDockValidateOrRecover(@"偏好刷新时位置复核失败");
+            if (gTBDockAttached) TBDockSampleGeometry(@"prefs");
             return;
         }
 
-        // 只有「开关从关切到开」才算用户主动重试；其它开关变更顺带触发的这次调用
-        // 不允许清熔断标记（否则别的开关一动就绕过了熔断）。
-        if (!gTBDockGuardAllowed && justEnabled) TBDockGuardUserRetry();
+        // 只有用户明确从关切到开才给本次进程授权；其它偏好刷新不能绕过升级保护。
+        if (!justEnabled && !gTBDockSessionArmed) {
+            TBLog(@"dock", @"悬浮 Dock 尚未获得本版本人工批准；请关闭后重新打开");
+            return;
+        }
+        if (justEnabled) {
+            gTBDockSessionArmed = YES;
+            // ★ 无条件清熔断。原写法带 `gTBDockGuardChecked` 条件，而新进程第一次挂载前
+            //   它是 NO：于是「关→开」清不掉 blocked，紧接着 TBDockAttach 的首次判定
+            //   又读到 blocked=YES 直接 return —— 用户按提示做一次并不生效，要关开两次。
+            //   这条路径本来就是「用户主动重试」的唯一入口，无条件调用才符合语义。
+            TBDockGuardUserRetry();
+        }
 
         UIView *dock = TBDockFindDockView();
-        if (dock) {
-            TBDockAttach(dock);
-        } else {
-            TBLog(@"dock", @"开关已开，但还没找到系统 Dock");
-        }
+        if (dock) TBDockAttach(dock);
+        else TBLog(@"dock", @"开关已开，但没有找到唯一合法的系统 Dock 宿主；不接管");
     });
 }

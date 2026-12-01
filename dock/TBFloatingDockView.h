@@ -28,4 +28,7 @@
 // 只读几何快照，给诊断日志用（不改任何状态）
 - (NSDictionary<NSString *, id> *)geometrySnapshot;
 
+// 挂载前调用：确认底板、按钮和 hitTest 链均可用。必须在主线程。
+- (BOOL)validateInteractiveGeometry;
+
 @end

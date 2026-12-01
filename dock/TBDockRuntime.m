@@ -4,6 +4,8 @@
 
 #import "TBDockRuntime.h"
 #import "../Toolbox.h"
+#import <stdlib.h>
+#import <string.h>
 
 #pragma mark - 进程与系统
 
@@ -13,12 +15,10 @@ BOOL TBDockProcessIsSpringBoard(void) {
 }
 
 BOOL TBDockSystemSupported(void) {
-    // 任务书要求：只精确支持 iOS 16.6.1 这一代系统。
-    // 这里的判断故意写「大版本 == 16」而不是「== 16.6.1」：
-    // 同一代系统的 SpringBoard 运行时接口是一致的，而小数点版本差异
-    // 只影响系统自身行为，不影响我们用的这几个类。大版本一变就必须重新核实接口。
+    // 当前只对目标设备实测版本开放。其他 iOS 16 小版本也不自动放行，
+    // 避免把未经验证的 SpringBoard 私有运行时差异带入生产环境。
     NSOperatingSystemVersion v = [[NSProcessInfo processInfo] operatingSystemVersion];
-    return (v.majorVersion == 16);
+    return (v.majorVersion == 16 && v.minorVersion == 6 && v.patchVersion == 1);
 }
 
 BOOL TBDockFeatureEnabled(void) {
@@ -43,14 +43,36 @@ Class TBDockClass(const char *name) {
 
 static Method TBDockLookupMethod(Class cls, const char *sel, BOOL classMethod) {
     if (!cls || !sel) return NULL;
-    Class target = classMethod ? object_getClass((id)cls) : cls;
-    if (!target) return NULL;
     SEL s = sel_registerName(sel);
     if (!s) return NULL;
-    // 只查「这个类自己或继承链上真实存在」的方法。
-    // 用 class_getInstanceMethod 而不用 class_copyMethodList，避免碰到
-    // 尚未实现、只在协议里声明过的方法。
-    return class_getInstanceMethod(target, s);
+    // 类方法必须用 class_getClassMethod；实例方法用 class_getInstanceMethod。
+    // 不扫描全类方法表，也不使用未实现的协议声明。
+    return classMethod ? class_getClassMethod(cls, s)
+                       : class_getInstanceMethod(cls, s);
+}
+
+BOOL TBDockMethodArgumentOK(Class cls, const char *sel, BOOL classMethod,
+                            unsigned int index, const char *allowedTypes) {
+    @try {
+        Method method = TBDockLookupMethod(cls, sel, classMethod);
+        if (!method || !allowedTypes || !*allowedTypes) return NO;
+        if (index >= method_getNumberOfArguments(method)) return NO;
+
+        char *ownedType = method_copyArgumentType(method, index);
+        if (!ownedType) return NO;
+        const char *type = ownedType;
+        // 跳过 Objective-C type qualifier（如 const/in/out），只比较 ABI 类型码。
+        while (*type && strchr("rnNoORV", *type)) type++;
+        char actual = *type;
+        BOOL allowed = NO;
+        for (const char *p = allowedTypes; *p; p++) {
+            if (*p == actual) { allowed = YES; break; }
+        }
+        free(ownedType);
+        return allowed;
+    } @catch (__unused NSException *e) {
+        return NO;
+    }
 }
 
 NSString *TBDockTypeEncoding(Class cls, const char *sel, BOOL classMethod) {
@@ -120,18 +142,23 @@ BOOL TBDockPreflight(void) {
     Class wsClass = TBDockClass("LSApplicationWorkspace");
     BOOL wsOK = (wsClass &&
                  TBDockMethodOK(wsClass, "defaultWorkspace", YES, 2, "@") &&
-                 TBDockMethodOK(wsClass, "openApplicationWithBundleID:", NO, 3, "Bc"));
+                 TBDockMethodOK(wsClass, "openApplicationWithBundleID:", NO, 3, "Bcv") &&
+                 TBDockMethodArgumentOK(wsClass, "openApplicationWithBundleID:", NO, 2, "@"));
     if (!wsOK) {
-        TBLog(@"dock", @"预检：LSApplicationWorkspace 启动接口不可用（图标点击会失效）");
-        // 不阻断：Dock 仍可显示，只是点击不启动。这条会在诊断里明确写出来。
+        TBLog(@"dock", @"预检失败：LSApplicationWorkspace 启动接口或参数 ABI 不匹配；不接管原生 Dock");
+        ok = NO;
     }
 
     // 4) 图标：可选能力。存在就用系统图标，不存在退到 bundle 里的 PNG，
     //    再不行画占位方块。三种路径都不需要额外权限。
     Class imageClass = TBDockClass("UIImage");
-    BOOL iconClassMethod = TBDockMethodOK(imageClass, "_applicationIconImageForBundleIdentifier:format:scale:", YES, 5, "@");
-    BOOL iconInstanceMethod = TBDockMethodOK(imageClass, "_applicationIconImageForBundleIdentifier:format:scale:", NO, 5, "@");
-    if (!iconClassMethod && !iconInstanceMethod) {
+    BOOL iconClassMethod = TBDockMethodOK(imageClass, "_applicationIconImageForBundleIdentifier:format:scale:", YES, 5, "@") &&
+                          TBDockMethodArgumentOK(imageClass, "_applicationIconImageForBundleIdentifier:format:scale:", YES, 2, "@") &&
+                          TBDockMethodArgumentOK(imageClass, "_applicationIconImageForBundleIdentifier:format:scale:", YES, 3, "iq") &&
+                          TBDockMethodArgumentOK(imageClass, "_applicationIconImageForBundleIdentifier:format:scale:", YES, 4, "d");
+    // 本实现只调用已核验的类方法形态；实例方法形态即使存在也不使用。
+    BOOL iconInstanceMethod = NO;
+    if (!iconClassMethod) {
         TBLog(@"dock", @"预检：系统图标接口不可用，将退到 bundle PNG / 占位图标");
     }
 

@@ -17,7 +17,7 @@
 // SpringBoard 进程判定（不用进程名硬匹配扩展名，见实现说明）
 FOUNDATION_EXPORT BOOL TBDockProcessIsSpringBoard(void);
 
-// 目标系统：只允许 iOS 16.x。别的版本一律不启用（宁可没有功能，也不猜）。
+// 目标系统：只允许 iOS 16.6.1。其他版本一律不启用（宁可没有功能，也不猜）。
 FOUNDATION_EXPORT BOOL TBDockSystemSupported(void);
 
 // 总开关（刷新频率低，调用方自己缓存）
@@ -35,6 +35,11 @@ FOUNDATION_EXPORT Class TBDockClass(const char *name);
 // 返回 YES 才允许按对应的函数指针原型去调用。
 FOUNDATION_EXPORT BOOL TBDockMethodOK(Class cls, const char *sel, BOOL classMethod,
                                       NSInteger argc, const char *allowedReturns);
+
+// 校验显式参数的类型首字符（index 以 self=0、_cmd=1 计数）。
+// 例如 index=2 / allowedTypes="@" 表示第一个显式参数必须是对象。
+FOUNDATION_EXPORT BOOL TBDockMethodArgumentOK(Class cls, const char *sel, BOOL classMethod,
+                                              unsigned int index, const char *allowedTypes);
 
 // 取编码字符串，仅用于日志（失败返回 nil）。不参与任何逻辑判断。
 FOUNDATION_EXPORT NSString *TBDockTypeEncoding(Class cls, const char *sel, BOOL classMethod);

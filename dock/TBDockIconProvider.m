@@ -14,7 +14,8 @@ static id TBDockBundleURLForIdentifier(NSString *bundleIdentifier) {
     @try {
         Class proxyClass = TBDockClass("LSApplicationProxy");
         if (!proxyClass) return nil;
-        if (!TBDockMethodOK(proxyClass, "applicationProxyForIdentifier:", YES, 3, "@")) return nil;
+        if (!TBDockMethodOK(proxyClass, "applicationProxyForIdentifier:", YES, 3, "@") ||
+            !TBDockMethodArgumentOK(proxyClass, "applicationProxyForIdentifier:", YES, 2, "@")) return nil;
         SEL sel = sel_registerName("applicationProxyForIdentifier:");
         id proxy = ((id (*)(id, SEL, id))objc_msgSend)(proxyClass, sel, bundleIdentifier);
         if (!proxy) return nil;
@@ -29,7 +30,8 @@ static NSString *TBDockLocalizedNameForIdentifier(NSString *bundleIdentifier) {
     @try {
         Class proxyClass = TBDockClass("LSApplicationProxy");
         if (!proxyClass) return nil;
-        if (!TBDockMethodOK(proxyClass, "applicationProxyForIdentifier:", YES, 3, "@")) return nil;
+        if (!TBDockMethodOK(proxyClass, "applicationProxyForIdentifier:", YES, 3, "@") ||
+            !TBDockMethodArgumentOK(proxyClass, "applicationProxyForIdentifier:", YES, 2, "@")) return nil;
         id proxy = ((id (*)(id, SEL, id))objc_msgSend)(proxyClass,
                                                       sel_registerName("applicationProxyForIdentifier:"),
                                                       bundleIdentifier);
@@ -120,7 +122,10 @@ static NSString *TBDockLocalizedNameForIdentifier(NSString *bundleIdentifier) {
 
         // 只接受「类方法」形态：实例方法形态需要先造一个 UIImage 实例，
         // 对着空实例调图标的私有方法没有任何保证，宁可退到 PNG。
-        BOOL ok = TBDockMethodOK(imageClass, kTBIconSelector.UTF8String, YES, 5, "@");
+        BOOL ok = TBDockMethodOK(imageClass, kTBIconSelector.UTF8String, YES, 5, "@") &&
+                  TBDockMethodArgumentOK(imageClass, kTBIconSelector.UTF8String, YES, 2, "@") &&
+                  TBDockMethodArgumentOK(imageClass, kTBIconSelector.UTF8String, YES, 3, "iq") &&
+                  TBDockMethodArgumentOK(imageClass, kTBIconSelector.UTF8String, YES, 4, "d");
         if (!ok) {
             if (self.iconCapability < 0) {
                 self.iconCapability = 0;
@@ -135,8 +140,8 @@ static NSString *TBDockLocalizedNameForIdentifier(NSString *bundleIdentifier) {
         @try { scale = [UIScreen mainScreen].scale; } @catch (__unused NSException *e) {}
         if (scale < 1.0) scale = 3.0;
 
-        id result = ((id (*)(id, SEL, id, int, double))objc_msgSend)(imageClass, sel,
-                                                                   bundleIdentifier, 0, (double)scale);
+        id result = ((id (*)(id, SEL, id, NSInteger, CGFloat))objc_msgSend)(imageClass, sel,
+                                                                           bundleIdentifier, 0, scale);
         if (![result isKindOfClass:[UIImage class]]) return nil;
         UIImage *image = (UIImage *)result;
         if (image.size.width < 1.0 || image.size.height < 1.0) return nil;
@@ -291,7 +296,8 @@ static NSString *TBDockLocalizedNameForIdentifier(NSString *bundleIdentifier) {
         Class wsClass = TBDockClass("LSApplicationWorkspace");
         if (!wsClass) return NO;
         if (!TBDockMethodOK(wsClass, "defaultWorkspace", YES, 2, "@")) return NO;
-        if (!TBDockMethodOK(wsClass, "openApplicationWithBundleID:", NO, 3, "Bcv")) return NO;
+        if (!TBDockMethodOK(wsClass, "openApplicationWithBundleID:", NO, 3, "Bcv") ||
+            !TBDockMethodArgumentOK(wsClass, "openApplicationWithBundleID:", NO, 2, "@")) return NO;
 
         id workspace = ((id (*)(id, SEL))objc_msgSend)(wsClass, sel_registerName("defaultWorkspace"));
         if (!workspace) return NO;

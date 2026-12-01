@@ -886,7 +886,12 @@ static void TBAppend(NSMutableArray *array, id object) {
     // ---------- 悬浮 Dock（1.9.0）----------
     // 独立自绘的一套 Dock：底板 + 固定应用区 + 分隔线 + 最近应用区。
     // 不接管系统 Dock 的任何容量或布局，关掉立刻回到系统原生 Dock。
-    TBAppend(list, [self tb_group:@"悬浮 Dock" footer:nil]);
+    // ★ 1.9.1：footer 必须写「升级后要关掉再打开一次」。
+    //   新版加了挂载批准标记（dockapproval.plist）：只有「关→开 + 几何/hitTest 验收通过」
+    //   才写入批准，之后开机才自动挂载。升级上来的用户开关仍是「开」，但没有批准标记，
+    //   桌面不会有任何变化 —— 不写这一句用户会以为功能坏了。
+    TBAppend(list, [self tb_group:@"悬浮 Dock"
+                           footer:@"打开后会把系统 Dock 视觉隐藏，换成自绘的胶囊 Dock（读不到你现有的固定应用时不会接管）。\n升级到本版后若桌面没有变化，请把下面这个开关关掉再打开一次：新版需要手动确认一次挂载。\n胶囊区域不响应系统 Dock 的长按菜单与拖拽，要编辑 Dock 请先关掉本开关。"]);
     TBAppend(list, [self tb_switch:@"仿 iPad 悬浮 Dock" key:kFloatingDock]);
     TBAppend(list, [self tb_button:[NSString stringWithFormat:@"最近应用数量：%ld 个", (long)TBDockRecentsSetting()]
                             action:nil id:TBRowDockRecents]);

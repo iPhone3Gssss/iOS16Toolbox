@@ -89,12 +89,13 @@ com.zengyong.ios16toolbox.workdaymasks.plist
 com.zengyong.ios16toolbox.workdayalarms.plist
 com.zengyong.ios16toolbox.cfgver
 com.zengyong.ios16toolbox.dockrecents.plist
-com.zengyong.ios16toolbox.dockguard.plist'
+com.zengyong.ios16toolbox.dockguard.plist
+com.zengyong.ios16toolbox.dockapproval.plist'
 
 LEFT=''
 SEEN=''
 
-# clean_dir <目录>：把这个目录下的 13 个文件逐个删掉。
+# clean_dir <目录>：把这个目录下的 16 个文件逐个删掉。
 # 同一个目录只处理一次（符号链接指过去的同一处不会重复遍历）。
 clean_dir() {
     d="$1"
@@ -161,7 +162,7 @@ clean_all
 # ---------------------------------------------------------------- 4) 结论
 # 只写进 dpkg 的日志（不另建文件，否则又留下一个残留）。
 if [ -z "$LEFT" ]; then
-    echo "iOS16 工具箱：已清除全部残留配置（13 个配置/日志/标记文件 + 安装日志；含 jbroot 与 preboot 下的同路径）"
+    echo "iOS16 工具箱：已清除全部残留配置（16 个配置/日志/标记文件 + 安装日志；含 jbroot 与 preboot 下的同路径）"
     echo "iOS16 工具箱：卸载完成，请手动注销一次桌面（本版本不自动注销）"
 else
     echo "iOS16 工具箱：以下文件没能删除，仍占着位置：$LEFT"

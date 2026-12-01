@@ -5,6 +5,7 @@
 #import "TBFloatingDockView.h"
 #import "TBDockIconProvider.h"
 #import "../Toolbox.h"
+#import <string.h>
 
 #pragma mark - 图标按钮
 
@@ -189,8 +190,8 @@ static TBDockMetrics TBDockComputeMetrics(CGFloat boundsWidth, CGFloat boundsHei
     _separatorView.userInteractionEnabled = NO;
     [_scrollView addSubview:_separatorView];
 
-    // 空白处不拦截触摸：只有图标按钮自己是可交互的。
-    // 这样 Dock 边缘的空白不会挡住系统手势。
+    // 根视图只覆盖底部受限 Dock band；pointInside/hitTest 再将胶囊外触摸
+    // 完整穿透给 SpringBoard。胶囊内部由 scrollView / icon button 处理。
     self.userInteractionEnabled = YES;
 }
 
@@ -269,6 +270,26 @@ static TBDockMetrics TBDockComputeMetrics(CGFloat boundsWidth, CGFloat boundsHei
     } @catch (__unused NSException *e) {}
 }
 
+#pragma mark 触摸命中（胶囊外必须穿透）
+
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
+    if (self.hidden || self.alpha < 0.01 || !self.userInteractionEnabled) return NO;
+    if (!self.pillView || self.pillView.hidden || CGRectIsEmpty(self.pillView.frame)) return NO;
+    // 只接受可见胶囊内部的触摸。根视图自身即使处于透明区域，也不会吞掉桌面手势。
+    return CGRectContainsPoint(self.pillView.frame, point);
+}
+
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    if (![self pointInside:point withEvent:event]) return nil;
+
+    UIView *hit = [super hitTest:point withEvent:event];
+    if (!hit || hit == self || hit == self.pillView) {
+        // 胶囊内部空白交给自有滚动容器（仅在内容溢出时可横向滚动）。
+        return self.scrollView;
+    }
+    return hit;
+}
+
 #pragma mark 布局（纯计算）
 
 - (void)layoutSubviews {
@@ -326,6 +347,31 @@ static TBDockMetrics TBDockComputeMetrics(CGFloat boundsWidth, CGFloat boundsHei
 
 #pragma mark 诊断
 
+- (BOOL)validateInteractiveGeometry {
+    if (![NSThread isMainThread]) return NO;
+    if (!self.window || !self.superview || self.hidden || self.alpha < 0.01) return NO;
+    if (!self.pillView || self.pillView.hidden || CGRectIsEmpty(self.pillView.frame)) return NO;
+    if (self.iconButtons.count == 0 || !self.scrollView) return NO;
+    if (!CGRectEqualToRect(self.scrollView.frame, self.pillView.frame)) return NO;
+
+    // 只验证当前视口内至少一个按钮可命中；滚动内容区以外的按钮由 UIScrollView 后续呈现。
+    BOOL foundVisibleButton = NO;
+    for (TBDockIconButton *button in self.iconButtons) {
+        CGRect inScroll = [button convertRect:button.bounds toView:self.scrollView];
+        CGRect visible = CGRectIntersection(inScroll, self.scrollView.bounds);
+        if (CGRectIsNull(visible) || CGRectIsEmpty(visible)) continue;
+
+        CGPoint centerInButton = CGPointMake(CGRectGetMidX(button.bounds), CGRectGetMidY(button.bounds));
+        CGPoint centerInSelf = [button convertPoint:centerInButton toView:self];
+        UIView *hit = [self hitTest:centerInSelf withEvent:nil];
+        if (hit == button) {
+            foundVisibleButton = YES;
+            break;
+        }
+    }
+    return foundVisibleButton;
+}
+
 - (NSDictionary<NSString *, id> *)geometrySnapshot {
     NSMutableArray *frames = [NSMutableArray array];
     @try {
@@ -338,17 +384,29 @@ static TBDockMetrics TBDockComputeMetrics(CGFloat boundsWidth, CGFloat boundsHei
     UIEdgeInsets safe = UIEdgeInsetsZero;
     @try { safe = self.safeAreaInsets; } @catch (__unused NSException *e) {}
 
+    CGRect rootInWindow = CGRectZero;
+    if (self.window) {
+        @try { rootInWindow = [self convertRect:self.bounds toView:self.window]; }
+        @catch (__unused NSException *e) {}
+    }
+
+    CGRect parentBounds = self.superview ? self.superview.bounds : CGRectZero;
     return @{
-        @"fixed"  : @(self.effectiveFixedCount),
-        @"recent" : @(self.effectiveRecentCount),
-        @"pill"   : [NSString stringWithFormat:@"%.0f×%.0f@%.0f,%.0f",
-                     self.pillView.frame.size.width, self.pillView.frame.size.height,
-                     self.pillView.frame.origin.x, self.pillView.frame.origin.y],
-        @"icons"  : [frames componentsJoinedByString:@" | "],
-        @"safe"   : [NSString stringWithFormat:@"%.0f/%.0f/%.0f/%.0f",
-                     safe.top, safe.left, safe.bottom, safe.right],
-        @"scroll" : self.scrollView.scrollEnabled ? @"on" : @"off",
-        @"superW" : [NSString stringWithFormat:@"%.0f", self.superview ? self.superview.bounds.size.width : 0],
+        @"fixed"       : @(self.effectiveFixedCount),
+        @"recent"      : @(self.effectiveRecentCount),
+        @"rootFrame"   : NSStringFromCGRect(self.frame),
+        @"rootBounds"  : NSStringFromCGRect(self.bounds),
+        @"windowFrame" : NSStringFromCGRect(rootInWindow),
+        @"parentBounds": NSStringFromCGRect(parentBounds),
+        @"pill"        : [NSString stringWithFormat:@"%.0f×%.0f@%.0f,%.0f",
+                            self.pillView.frame.size.width, self.pillView.frame.size.height,
+                            self.pillView.frame.origin.x, self.pillView.frame.origin.y],
+        @"icons"       : [frames componentsJoinedByString:@" | "],
+        @"safe"        : [NSString stringWithFormat:@"%.0f/%.0f/%.0f/%.0f",
+                            safe.top, safe.left, safe.bottom, safe.right],
+        @"scroll"      : self.scrollView.scrollEnabled ? @"on" : @"off",
+        @"superW"      : [NSString stringWithFormat:@"%.0f", self.superview ? self.superview.bounds.size.width : 0],
+        @"superH"      : [NSString stringWithFormat:@"%.0f", self.superview ? self.superview.bounds.size.height : 0],
     };
 }
 
