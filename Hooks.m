@@ -137,10 +137,12 @@ static void tb_dockDidMoveToWindow(id self, SEL _cmd) {
 //   把系统排版链、模型容量、视图槽位、集合、动画、间距、几何全部试过一遍，
 //   结论是这条路在 iOS 16.6.1 上没有可控的收敛点。用户决定放弃该功能。
 //
-//   所以这里不再有：SBFloatingDockController / SBFloatingDockPlatterView /
-//   SBFloatingDockDefaults(recentsEnabled) / SBFloatingDockSuggestionsModel /
-//   SBFloatingDockSuggestionsViewController 的任何 hook，也没有数量快照、
-//   ivar 写入、几何采样。浮动 Dock 关掉后桌面恢复到系统原生布局。
+//   当时这里因此一条相关 hook 都不再保留，也没有数量快照、ivar 写入、几何采样。
+//
+//   ★ 1.9.6 起的更正：那次放弃的结论「iPhone 上没有这条链路」是错的。
+//     链路存在，只是被两个能力位关掉（见下面一段）。1.9.6 重新以「只翻能力位」
+//     的方式接回来，1.9.8 起数量改用视图的实时 getter，不再重建任何对象。
+//     与 1.2.x 的区别就在这一点：**不写 ivar、不 hook 排版链、不重建视图**。
 //
 //   仍然保留的是「透明 Dock」——它只作用于普通 Dock（SBDockView），
 //   见下面一段与 TBDockApplyStyle。
@@ -196,21 +198,32 @@ static BOOL tb_floatingDockGesturePossible(id self, SEL _cmd) {
     return tb_orig_floatingDockGesturePossible ? tb_orig_floatingDockGesturePossible(self, _cmd) : NO;
 }
 
-// ---- 1.9.7：最近使用（1 / 2 / 3 个） ----
+// ---- 1.9.7 / 1.9.8：最近使用（1 / 2 / 3 个） ----
 //
-// ★ 为什么 1.9.6 的「最近应用数量」不起作用：
+// ★ 1.9.6 的「最近应用数量」为什么不起作用：
 //   那一行只写偏好 FloatingDockRecents，而读它的只有自绘 Dock；
 //   系统 Dock 打开后自绘那套被互斥关掉，于是系统完全按自己的默认值走。
-//   要让 1 / 2 / 3 真的生效，必须接管系统这三处（照 FloatingDockXVI 的 iOS 16 写法）：
-//     SBFloatingDockDefaults                -recentsEnabled / -setRecentsEnabled:
-//     SBFloatingDockSuggestionsModel        -maxSuggestions
-//                                            -initWithMaximumNumberOfSuggestions:…（8 参）
-//     SBFloatingDockSuggestionsViewController -initWithNumberOfRecents:…（6 参）
 //
-// ★ 与 1.2.x 的区别（那两次安全模式不是白挨的）：
-//   · 不写任何 ivar、不调 _reloadRecentsAndSuggestions、不在 layoutSubviews 里改视图；
-//   · init 只改「传进去的第一个数字」，对象自己照常走系统实现；
-//   · 全部四条（含 getter / setter）都严格校验参数个数与返回类型，对不上就不装。
+// ★ 1.9.7 改了数量，但引入了新的不一致（1.9.8 修正的就是这条）：
+//   1.9.7 用「模型 getter 改数 + 视图 init 注入槽位」两条路。
+//   但 SpringBoard 的浮动 Dock 在 hook 装好之前就已经创建好了，
+//   init 永远不会为这个活着的实例再跑一次 —— 于是：
+//     模型只给 1 个条目，视图仍然按系统默认（3 个槽）排版；
+//   胶囊底板的宽度按 3 个槽算，右边留一大片空白；
+//   关 App 回桌面时那个图标要飞进的槽位框对不上，看着就是「错位一下」。
+//
+//   可靠依据（同为浮动 Dock 的开源实现 tomaszpoliszuk/DockController）：
+//   它在这一层 hook 的是 -[SBFloatingDockSuggestionsViewController maxNumberOfIcons]
+//   —— 一个无参 getter，让「已经存在的视图」当场换容量，而不是重建对象。
+//
+// ★ 1.9.8 的做法：
+//   · 视图侧改 hook 实时 getter maxNumberOfIcons（不再注入 init）；
+//   · 模型侧保留 maxSuggestions；
+//   · **两边都装成功才允许改数量**（gTBRecentsCountLive），
+//     任一没装上就一律返回系统原值 —— 从结构上保证「模型 N 个、视图 M 个槽」不再出现；
+//   · 两条都是无参 getter：不写 ivar、不调 reload、不碰排版链、不重建视图。
+//   · 原来那两个 init 注入已删除：它们对活着的实例无效，却会改掉
+//     与 App 切换器共用的同一个类的容量，是纯风险。
 
 // 数量与开关都读同一份偏好；缓存 0.5 秒，理由同上（这些会在布局时被连续查询）。
 static NSInteger TBSystemDockRecentsCount(void) {
@@ -240,31 +253,27 @@ static void tb_setRecentsEnabled(id self, SEL _cmd, BOOL value) {
     if (tb_orig_setRecentsEnabled) tb_orig_setRecentsEnabled(self, _cmd, value);
 }
 
+// 「视图容量 + 模型数量」两条都装成功，才允许改数量；任一失败就两边都走系统原值。
+// 这是 1.9.8 的硬不变量：只要有一条没装上，就绝不再出现
+// 「模型 1 个、视图 3 个槽」的不一致 —— 那正是关 App 回桌面时图标先落错位再跳回去的来源。
+static BOOL gTBRecentsCountLive = NO;
+
+// 「视图容量」的实时 getter。这是 1.9.8 的关键一条：
+// 浮动 Dock 的视图实例是常驻的，只有 getter 才能当场改变它的容量。
+static unsigned long long (*tb_orig_maxNumberOfIcons)(id, SEL);
+static unsigned long long tb_maxNumberOfIcons(id self, SEL _cmd) {
+    if (gTBRecentsCountLive && TBSystemFloatingDockOn()) {
+        return (unsigned long long)TBSystemDockRecentsCount();
+    }
+    return tb_orig_maxNumberOfIcons ? tb_orig_maxNumberOfIcons(self, _cmd) : 0;
+}
+
 static unsigned long long (*tb_orig_maxSuggestions)(id, SEL);
 static unsigned long long tb_maxSuggestions(id self, SEL _cmd) {
-    if (TBSystemFloatingDockOn()) return (unsigned long long)TBSystemDockRecentsCount();
+    if (gTBRecentsCountLive && TBSystemFloatingDockOn()) {
+        return (unsigned long long)TBSystemDockRecentsCount();
+    }
     return tb_orig_maxSuggestions ? tb_orig_maxSuggestions(self, _cmd) : 0;
-}
-
-// iOS 16 的 8 参版本：只替换第一个数字，其余原样透传。
-static id (*tb_orig_suggestionsModelInit)(id, SEL, NSUInteger, id, id, id, id, id, id, id);
-static id tb_suggestionsModelInit(id self, SEL _cmd, NSUInteger n,
-                                  id a2, id a3, id a4, id a5, id a6, id a7, id a8) {
-    NSUInteger use = TBSystemFloatingDockOn() ? (NSUInteger)TBSystemDockRecentsCount() : n;
-    return tb_orig_suggestionsModelInit
-        ? tb_orig_suggestionsModelInit(self, _cmd, use, a2, a3, a4, a5, a6, a7, a8)
-        : nil;
-}
-
-// 视图侧的 6 参版本：槽位数同样要在出生时就对上，否则「模型 1 个、视图 3 个槽」。
-static id (*tb_orig_suggestionsViewInit)(id, SEL, unsigned long long, id, id, id, id, id);
-static id tb_suggestionsViewInit(id self, SEL _cmd, unsigned long long n,
-                                 id a2, id a3, id a4, id a5, id a6) {
-    unsigned long long use = TBSystemFloatingDockOn()
-        ? (unsigned long long)TBSystemDockRecentsCount() : n;
-    return tb_orig_suggestionsViewInit
-        ? tb_orig_suggestionsViewInit(self, _cmd, use, a2, a3, a4, a5, a6)
-        : nil;
 }
 
 // 只装「无参 + 返回 BOOL」的 getter。返回 NO 时日志写清是哪一项没过，
@@ -397,23 +406,21 @@ static void TBInstallSystemFloatingDockHooks(NSInteger *attached, NSInteger *tot
                            (IMP *)&tb_orig_setRecentsEnabled, attached, total,
                            @"setRecentsEnabled:");
 
-    // ---- 最近使用：数量（getter + 模型/视图两处 init）----
-    TBInstallMethodGuarded("SBFloatingDockSuggestionsModel", "maxSuggestions", 2, NO, "Qq",
-                           (IMP)tb_maxSuggestions,
-                           (IMP *)&tb_orig_maxSuggestions, attached, total,
-                           @"maxSuggestions");
-    TBInstallMethodGuarded("SBFloatingDockSuggestionsModel",
-                           "initWithMaximumNumberOfSuggestions:iconController:recentsController:recentsDataStore:recentsDefaults:floatingDockDefaults:appSuggestionManager:applicationController:",
-                           10, NO, "@",
-                           (IMP)tb_suggestionsModelInit,
-                           (IMP *)&tb_orig_suggestionsModelInit, attached, total,
-                           @"建议模型 init（8 参）");
-    TBInstallMethodGuarded("SBFloatingDockSuggestionsViewController",
-                           "initWithNumberOfRecents:iconController:applicationController:layoutStateTransitionCoordinator:suggestionsModel:iconViewProvider:",
-                           8, NO, "@",
-                           (IMP)tb_suggestionsViewInit,
-                           (IMP *)&tb_orig_suggestionsViewInit, attached, total,
-                           @"建议视图 init（6 参）");
+    // ---- 最近使用：数量（两条实时 getter，两条都成功才生效）----
+    BOOL iconsLive = TBInstallMethodGuarded("SBFloatingDockSuggestionsViewController",
+                                            "maxNumberOfIcons", 2, NO, "Qq",
+                                            (IMP)tb_maxNumberOfIcons,
+                                            (IMP *)&tb_orig_maxNumberOfIcons, attached, total,
+                                            @"maxNumberOfIcons（视图容量）");
+    BOOL modelLive = TBInstallMethodGuarded("SBFloatingDockSuggestionsModel", "maxSuggestions", 2, NO, "Qq",
+                                            (IMP)tb_maxSuggestions,
+                                            (IMP *)&tb_orig_maxSuggestions, attached, total,
+                                            @"maxSuggestions（模型数量）");
+    gTBRecentsCountLive = (iconsLive && modelLive);
+    if (!gTBRecentsCountLive) {
+        TBLog(@"dock", @"系统浮动 Dock 最近使用：数量控制未启用（视图容量=%@ 模型数量=%@），两边都走系统默认",
+              iconsLive ? @"已装" : @"未装", modelLive ? @"已装" : @"未装");
+    }
 
     // 只读：把两个类的真实存在情况写一行，下一轮不用再猜。
     // 不调用任何方法、不装 hook，只问 objc_getClass 与 class_getInstanceMethod。
@@ -425,9 +432,10 @@ static void TBInstallSystemFloatingDockHooks(NSInteger *attached, NSInteger *tot
           fluid ? @"在" : @"无", fluidHas ? 1 : 0,
           mainSwitcher ? @"在" : @"无", mainHas ? 1 : 0,
           gestureHooked ? 1 : 0);
-    TBLog(@"dock", @"系统浮动 Dock 最近使用：开关=%@ 数量=%ld",
+    TBLog(@"dock", @"系统浮动 Dock 最近使用：开关=%@ 数量=%ld 视图容量=%@",
           tb_orig_recentsEnabled ? @"已接管" : @"未接管",
-          (long)TBSystemDockRecentsCount());
+          (long)TBSystemDockRecentsCount(),
+          gTBRecentsCountLive ? @"实时生效" : @"未接管（数量按系统默认）");
 }
 
 #pragma mark - 控制中心
