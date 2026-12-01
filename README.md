@@ -3,7 +3,7 @@
 面向 **iOS 16（Dopamine / rootless）** 的整合型越狱插件：一个设置入口，每个功能一个独立开关，
 装好默认全关（包括「启用日志」，要看诊断时先把它打开），随时可逆。
 
-- 包名 `com.zengyong.ios16toolbox` · 版本 **1.9.9**
+- 包名 `com.zengyong.ios16toolbox` · 版本 **1.9.10**
 - 架构 `iphoneos-arm64`（arm64 + arm64e 双切片）· rootless 路径 `/var/jb`
 - 无第三方运行时依赖（不链接 CydiaSubstrate / libhooker，只用系统库）
 - 实测环境：iPhone 13 Pro（iPhone14,2）· iOS 16.6.1 · Dopamine 3.0.13
@@ -89,6 +89,21 @@
   写进诊断日志；② 回到桌面后连采 5 帧系统 Dock 视图的几何（类名、窗口坐标 frame、
   alpha、hidden、界面方向），用来定位错位到底发生在哪个视图、哪一帧。
   两段都不装 hook、不改任何视图状态、不建常驻定时器。
+- **1.9.9 → 1.9.10：数量按真名接上 + 取证升级到「连图标一起量」。**
+  1.9.9 的取证日志给出了两个真实方法（真机原文）：
+  `SBFloatingDockSuggestionsViewController -numberOfRecents` 与
+  `SBFloatingDockSuggestionsModel -maxSuggestions`，都是无参、返回 `unsigned long long`。
+  也就是说视图侧的容量方法叫 `numberOfRecents`，不是 DockController 里的 `maxNumberOfIcons`。
+  1.9.10 把这两条都接管：**两条都装成功才改数量**，任一失败两边都走系统默认；
+  只读 getter，不写 ivar、不注入 init、不调 reload。数量在进程启动时定死
+  （运行中把槽位说小会留下孤儿图标，这是 1.2.13 的老坑），所以**改数量后要注销一次**。
+  「最近应用数量」现在是两条路都生效，默认值 3 等于系统默认，不选 1/2 的话行为与 1.9.9 完全一致。
+  同时把取证也改了：① 只量容器不够 —— 用户说的错位是**图标**错位，现在把一个 Dock 子树里
+  最多 3 个 `SBIconView` 也量进去；② 每条带 `Δdx,dy`（`layer.frame` 与 `presentationLayer.frame` 的差），
+  这是区分「布局算错」与「动画没走完」的唯一判据；③ 采样点从 5 帧加密到 8 帧（0/0.06/0.14/0.25/
+  0.40/0.60/0.90/1.35 秒）；④ 被节流跳过时也写一行，避免下次又拿到「一轮都没有」的日志；
+  ⑤ 除 `UIApplicationDidBecomeActive` 外再观察 `UISceneDidActivate`，两条任一到就采。
+  仍然是零新增 hook、零视图状态修改、无常驻定时器。
 - **工作日闹钟永远是开着的。** 只是节假日不响；标记写在闹钟自身的重复位里，
   删掉闹钟即自然失效，插件不依赖任何闹钟 ID 名单。
 
