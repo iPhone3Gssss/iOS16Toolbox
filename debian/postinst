@@ -30,6 +30,35 @@ fi
 
 echo "=== iOS16 Toolbox postinst $(date) ==="
 echo "JB=$JB"
+# $1 = configure；$2 = dpkg 记着的「上一次配置过的版本号」，可能为空。
+# 注意：$2 只用来写日志，复位判断不看它（原因见 3.5 节）。
+echo "参数：$1 / $2"
+
+# ---------------------------------------------------------------- 0) 工具
+# dpkg 执行维护脚本时的 PATH 里没有 /var/jb/usr/bin（rootless 的工具都在那），
+# 裸写 killall 会「command not found」而静默失败 —— 1.8.1 卸载没清干净就是这个
+# 原因。这里按绝对路径找，找不到就跳过，不报错。
+KILLALL=''
+for k in /var/jb/usr/bin/killall /usr/bin/killall /bin/killall /var/jb/bin/killall; do
+    if [ -x "$k" ]; then KILLALL="$k"; break; fi
+done
+PKILL=''
+for k in /var/jb/usr/bin/pkill /usr/bin/pkill /bin/pkill; do
+    if [ -x "$k" ]; then PKILL="$k"; break; fi
+done
+
+kill9() {
+    [ -n "$1" ] || return 0
+    [ -n "$KILLALL" ] && "$KILLALL" -9 "$1" >/dev/null 2>&1
+    [ -n "$PKILL" ]   && "$PKILL" -9 -x "$1" >/dev/null 2>&1
+    return 0
+}
+
+# chown 同理：rootless 下它在 /var/jb/usr/bin 里，裸命令名可能找不到。
+CHOWN=''
+for c in /var/jb/usr/bin/chown /usr/bin/chown /usr/sbin/chown /bin/chown; do
+    if [ -x "$c" ]; then CHOWN="$c"; break; fi
+done
 
 # ---------------------------------------------------------------- 1) 权限
 for d in \
@@ -175,12 +204,114 @@ if command -v xattr >/dev/null 2>&1; then
     [ -f "$DL/iOS16Toolbox.dylib" ] && xattr -c "$DL/iOS16Toolbox.dylib" 2>/dev/null
 fi
 
+# ---------------------------------------------------------------- 3.5) 复位到默认值
+# ★ 1.8.2 新增。用户要求「重装后回到默认（全部关闭）」。
+#
+# 为什么不能只靠卸载脚本删文件：
+#   卸载脚本万一没跑成（1.8.1 及更早版本没有清理逻辑、cfprefsd 把旧值写回、
+#   dpkg 被中断），旧配置就会留到下一次安装。所以在安装这一刻再兜一次底。
+#
+# 为什么用「配置版本标记」这个独立小文件判断，而不是 dpkg 传进来的 $2：
+#   $2 只在「这台机器从没配置过这个包」时为空。而「卸载后重装」时 dpkg 的
+#   状态文件里还留着 Config-Version，$2 往往不是空 —— 拿它判断会恰好漏掉
+#   正需要复位的那个场景。
+#
+# 规则（两条任一成立就复位）：
+#   · 没有配置文件                    → 全新安装（卸载脚本已经删干净了）
+#   · 没有标记文件 / 标记不是当前版本  → 1.8.1 及更早留下的旧配置，复位一次
+#   · 两者都在且版本号一致             → 正常升级 → 一个字节都不动
+# 以后若再需要强制复位一次，把 CFG_VER 加 1 即可（老标记对不上就复位）。
+CFG_VER=2
+PREF_DIR=/var/mobile/Library/Preferences
+PREF_FILE="$PREF_DIR/com.zengyong.ios16toolbox.plist"
+CFG_FILE="$PREF_DIR/com.zengyong.ios16toolbox.cfgver"
+
+NEED_RESET=0
+[ -s "$PREF_FILE" ] || NEED_RESET=1
+[ "$(cat "$CFG_FILE" 2>/dev/null)" = "$CFG_VER" ] || NEED_RESET=1
+
+if [ "$NEED_RESET" = "1" ]; then
+    # 先把上一次的残留清掉（包括设置沙盒容器里的副本）
+    rm -f "$PREF_FILE" 2>/dev/null
+    for d in /var/mobile/Containers/Data/Application/*/Library/Preferences; do
+        [ -d "$d" ] && rm -f "$d/com.zengyong.ios16toolbox.plist" 2>/dev/null
+    done
+
+    # 十个开关全部写成 false。键名必须与 Toolbox.h / TBRootListController.m 逐字一致：
+    #   桌面 3 项 / 控制中心 2 项 / Safari 1 项 / 工作日 1 项 / 电池 1 项 / 性能 1 项
+    #   / 诊断 1 项（「启用日志」也是关的 —— 用户要求全部关闭，
+    #   需要看诊断时自己去打开它）。
+    TMP="$PREF_FILE.new"
+    cat > "$TMP" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>DisableAppLibrary</key>
+	<false/>
+	<key>HideHomeBar</key>
+	<false/>
+	<key>TransparentDock</key>
+	<false/>
+	<key>RealWiFiToggle</key>
+	<false/>
+	<key>RealBluetoothToggle</key>
+	<false/>
+	<key>DisableSafariAutoFill</key>
+	<false/>
+	<key>WorkdayAlarm</key>
+	<false/>
+	<key>HideUnknownPart</key>
+	<false/>
+	<key>AntiThermalDim</key>
+	<false/>
+	<key>EnableLogging</key>
+	<false/>
+</dict>
+</plist>
+PLIST
+
+    if [ -s "$TMP" ]; then
+        # 先落到最终位置，再把属主改成 mobile。
+        # 属主必须是 mobile（UID 501）：设置进程以 mobile 身份运行，
+        # 属主是 root 的文件它写不进去 —— 那样开关就会「点了没反应」。
+        # 所以改属主失败就干脆删掉，回到「没有配置文件」，
+        # 让代码默认值（功能全关、日志开）生效，绝不留下一个写不进去的文件。
+        mv -f "$TMP" "$PREF_FILE" 2>/dev/null
+        OK=0
+        if [ -n "$CHOWN" ] && "$CHOWN" mobile:mobile "$PREF_FILE" 2>/dev/null; then
+            chmod 644 "$PREF_FILE" 2>/dev/null
+            OK=1
+        fi
+        if [ "$OK" = "1" ]; then
+            # 记下配置版本，下一次升级就不会再复位
+            printf '%s' "$CFG_VER" > "$CFG_FILE" 2>/dev/null
+            [ -n "$CHOWN" ] && "$CHOWN" mobile:mobile "$CFG_FILE" 2>/dev/null
+            chmod 644 "$CFG_FILE" 2>/dev/null
+            echo "已复位到默认值（十个开关全部关闭），配置版本 $CFG_VER"
+        else
+            rm -f "$PREF_FILE" 2>/dev/null
+            echo "写默认值失败（改不回 mobile 属主），已删除，改用代码默认值"
+        fi
+    else
+        rm -f "$TMP" 2>/dev/null
+        echo "写默认值失败，改用代码默认值"
+    fi
+
+    # 丢掉 cfprefsd 的内存缓存：它若还记着上一次的域，会在下次读写时
+    # 把旧值整份写回磁盘，刚写的默认值就白写了。
+    kill9 cfprefsd
+else
+    echo "升级安装：配置版本 $CFG_VER 一致，保留原有设置"
+fi
+
 # ---------------------------------------------------------------- 4) 重载
-killall -9 Preferences 2>/dev/null
+# 让设置重新加载界面（否则「设置」里还是上一版的页面和旧开关值）
+kill9 Preferences
 
 # 1.7.0：温控抑制的 dylib 只注入温控服务，装/升级后让它重新加载一次
 # （开关关着时新 dylib 自己什么都不装，所以这一步对关着的用户也安全）。
-killall -9 thermalmonitord 2>/dev/null
+kill9 thermalmonitord
 
 echo "=== 目录权限 ==="
 ls -ld "$LIB" "$PL" "$PB" 2>&1
@@ -215,7 +346,7 @@ echo "=== 注入痕迹（存在说明 SpringBoard 已加载过插件） ==="
 ls -l /var/mobile/Library/Preferences/com.zengyong.ios16toolbox.status.plist 2>&1
 
 echo "=== respring ==="
-killall -9 SpringBoard 2>/dev/null
+kill9 SpringBoard
 
 echo "=== done ==="
 exit 0

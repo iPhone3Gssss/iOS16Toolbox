@@ -1,37 +1,67 @@
 #!/bin/sh
 # 卸载后脚本。
 #
-# 做两件事：
-#   1) 温控抑制是「把 dylib 注入温控服务」实现的：dylib 文件删掉之后，
-#      已经跑着的 thermalmonitord 内存里还留着那些 hook，让它重起一次
-#      就回到系统原样了 —— 不用重启设备。
-#   2) ★ 1.8.1：清掉本插件写在 /var/mobile 下的全部配置文件。
+# 只在「真正卸载」（remove / purge）时干活，做三件事：
+#   1) 停掉所有还在写这份配置的进程；
+#   2) 删掉本插件写在 /var/mobile 下的全部配置 / 日志 / 状态文件
+#      （dpkg 只删「包里的文件」，这些不属于任何包）；
+#   3) 清掉 cfprefsd 的内存缓存，再注销一次桌面。
 #
-# 为什么必须自己删：
-#   dpkg 只会删「包里的文件」。偏好、日志、状态、节假日缓存这些都写在
-#   /var/mobile/Library/Preferences 下，不属于任何包 —— 不主动删就会一直
-#   留到下次安装，表现就是「卸了重装，上次的开关还在」。
+# ★ 1.8.2 修的两个问题（1.8.1 删了文件，可重装还是上次的开关）：
 #
-# ★ 升级时绝不能删：
-#   dpkg 升级时会用 `upgrade` 参数调用旧包的 postrm。如果那时也清理，
-#   用户每升一次版本就丢一次设置。所以只认 remove / purge 两个参数。
+#   · **裸写 `killall` 在 dpkg 里根本跑不起来。** dpkg 执行维护脚本时用的
+#     PATH 只保证 /usr/bin:/bin 这类路径，而 rootless 的工具在 /var/jb/usr/bin
+#     下 —— `killall` 直接「command not found」，于是杀 cfprefsd、杀桌面
+#     两步全部静默失败。cfprefsd 内存里那份旧值随后又被写回磁盘，
+#     表现就是「明明删了，重装还是老样子」。现在按绝对路径找 killall / pkill。
+#
+#   · **顺序错了。** 1.8.1 是「先删文件、再杀进程」，中间那段时间里
+#     桌面进程里的插件、cfprefsd 都还活着，有机会把旧值整份写回来。
+#     现在改成「先停写方 → 再删 → 最后踢 cfprefsd」，删完没有任何人能回写。
 #
 # 全程 set +e：任何一步失败都不阻塞卸载，最坏情况只是残留。
 
 set +e
 
-# ---------------------------------------------------------------- 1) 温控
-# dylib 已经不在磁盘上了，让温控服务重新起一次，把内存里的 hook 丢掉。
-killall -9 thermalmonitord 2>/dev/null
-
-# ---------------------------------------------------------------- 2) 清理
-# 只处理真正的卸载。abort-install / abort-upgrade / upgrade / disappear
-# 都不能删 —— 前两个是安装失败回滚，后两个是升级 / 被别的包取代。
+# ---------------------------------------------------------------- 0) 只在卸载时
+# abort-install / abort-upgrade / upgrade / disappear 一律直接退出：
+# 前两个是安装失败回滚，后两个是升级 / 被别的包取代 ——
+# 升级时如果也清配置，用户每升一次版本就丢一次设置。
 case "$1" in
     remove|purge) ;;
     *) exit 0 ;;
 esac
 
+# ---------------------------------------------------------------- 工具
+# 绝对路径优先（原因见文件头）。找不到任何一个就跳过对应步骤，不报错。
+KILLALL=''
+for k in /var/jb/usr/bin/killall /usr/bin/killall /bin/killall /var/jb/bin/killall; do
+    if [ -x "$k" ]; then KILLALL="$k"; break; fi
+done
+PKILL=''
+for k in /var/jb/usr/bin/pkill /usr/bin/pkill /bin/pkill; do
+    if [ -x "$k" ]; then PKILL="$k"; break; fi
+done
+
+# kill9 <进程名>：两个工具都试一遍，失败也不返回非 0。
+kill9() {
+    [ -n "$1" ] || return 0
+    [ -n "$KILLALL" ] && "$KILLALL" -9 "$1" >/dev/null 2>&1
+    [ -n "$PKILL" ]   && "$PKILL" -9 -x "$1" >/dev/null 2>&1
+    return 0
+}
+
+# ---------------------------------------------------------------- 1) 停写方
+# 后台服务（prerm 里已经 bootout 过，这里防止它还在跑）
+kill9 tbnetd
+
+# 温控服务的 dylib 已经不在磁盘上，重起一次就丢掉内存里的 hook，回到系统原样
+kill9 thermalmonitord
+
+# 设置进程：它可能正拿着这份偏好的内存缓存，先让它走
+kill9 Preferences
+
+# ---------------------------------------------------------------- 2) 删除
 P=/var/mobile/Library/Preferences
 INSTALL_LOG=/var/mobile/ios16toolbox-install.log
 
@@ -48,7 +78,8 @@ com.zengyong.ios16toolbox.holidays.plist
 com.zengyong.ios16toolbox.workday.plist
 com.zengyong.ios16toolbox.workdayids.plist
 com.zengyong.ios16toolbox.workdaymasks.plist
-com.zengyong.ios16toolbox.workdayalarms.plist'
+com.zengyong.ios16toolbox.workdayalarms.plist
+com.zengyong.ios16toolbox.cfgver'
 
 LEFT=''
 for f in $FILES; do
@@ -56,29 +87,33 @@ for f in $FILES; do
     [ -e "$P/$f" ] && LEFT="$LEFT $f"
 done
 
+# 「设置」如果被沙盒限在自己的容器里，它写的副本会在这儿。
+# 只删我们自己这一个文件名，别的插件的配置一律不碰。
+for d in /var/mobile/Containers/Data/Application/*/Library/Preferences; do
+    [ -d "$d" ] && rm -f "$d/com.zengyong.ios16toolbox.plist" 2>/dev/null
+done
+
 rm -f "$INSTALL_LOG" 2>/dev/null
 [ -e "$INSTALL_LOG" ] && LEFT="$LEFT ios16toolbox-install.log"
 
-# 先把结论写进 dpkg 的安装日志（不另建文件，否则又留下一个残留）。
-# 放在注销之前，保证这句话一定被记下来。
+# ---------------------------------------------------------------- 3) 清缓存 + 注销
+# 删完之后才踢 cfprefsd：它把每个域缓存在内存里，只删文件的话，
+# 下一次有进程读这个域、再顺手写一次，就会把缓存里的旧值整份写回磁盘。
+# 这时设置进程和后台服务都已经停了，它重启后只能读盘 —— 盘上已经空了。
+kill9 cfprefsd
+
+# 最后才注销桌面，理由有两个：
+#   · 卸载这一刻插件还活在桌面进程里（工作日判定每 30 分钟会写一次文件），
+#     不把它踢掉，已经加载的代码还会继续跑；
+#   · 放在最后，cfprefsd 已经换过一轮，重开的桌面不会撞上一个正在启动的缓存服务。
+# 只踢一次 —— 文件已经不在磁盘上，重开的桌面不会再加载插件，不会循环。
+kill9 SpringBoard
+
+# 结论只写进 dpkg 的日志（不另建文件，否则又留下一个残留）。
 if [ -z "$LEFT" ]; then
-    echo "iOS16 工具箱：已清除全部残留配置（12 个配置/日志文件 + 安装日志）"
+    echo "iOS16 工具箱：已清除全部残留配置（13 个配置/日志/标记文件 + 安装日志）"
 else
     echo "iOS16 工具箱：以下文件没能删除，仍占着位置：$LEFT"
 fi
-
-# 让 cfprefsd 丢掉内存里的缓存。
-# 它把每个域的内容缓存在内存里，只删文件的话，下一次有进程读这个域、
-# 再顺手写一次，就会把缓存里的旧值整份写回磁盘 —— 那就是
-# 「明明删了，重装又回来了」。放在删除之后踢，它重新读盘只能读到空。
-killall -9 cfprefsd 2>/dev/null
-
-# 让桌面重新加载。
-# 卸载这一刻插件**还活在桌面进程里**：dylib 文件删了，但已经加载的代码还在跑
-# （工作日判定每 30 分钟会写一次文件、Safari 探针会写状态文件）。不把它踢掉，
-# 刚清干净的文件过一会儿又会被写回来 —— 这就是光删文件不够的原因。
-# 只踢一次：文件已经不在磁盘上，重开的桌面不会再加载插件，
-# 也就不存在反复注销的可能。
-killall -9 SpringBoard 2>/dev/null
 
 exit 0
