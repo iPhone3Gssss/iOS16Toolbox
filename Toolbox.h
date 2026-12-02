@@ -21,7 +21,7 @@
 // 不带 CFBundleShortVersionString，读不到就退到 1.1.0 —— 之前诊断页显示
 // 「插件版本 1.1.0」就是这么来的。改成一个唯一的编译期常量，主程序 / 设置页
 // / 诊断页都读它，不会再对不上。
-#define TB_VERSION_STRING @"1.9.18"
+#define TB_VERSION_STRING @"1.9.19"
 
 // 设置页要主动发出的一条 Darwin 通知：让桌面立刻重算一次「今天要不要响」。
 #define TB_NOTIFY_WORKDAY_SYNC    @"com.zengyong.ios16toolbox/workdaysync"
@@ -49,6 +49,12 @@
 //   Safari 的探针计数也不再往桌面报（那是每次开 Safari 几十条通知 + 几十次写盘的开销）。
 //   「插件状态」不受影响：它来自 TBWriteHookStatus，只在进程启动时写一次。
 #define kEnableLogging      @"EnableLogging"
+// 1.9.19 新增：低电量模式
+//   kAutoLowPowerMode    锁屏后自动打开低电量模式，解锁后关掉它
+//                        （只关「它自己打开的那一次」，用户自己开的不动）
+//   kSilenceLowPowerAlert 关掉 20% / 10% 的「低电量」弹窗
+#define kAutoLowPowerMode   @"AutoLowPowerMode"
+#define kSilenceLowPowerAlert @"SilenceLowPowerAlert"
 // ★ 1.4.0：kFloatingDock / kRecentCount 已删除（浮动 Dock 与最近使用图标功能移除）。
 //   偏好 plist 里可能还留着旧值，但已经没有任何代码读它们，也不会影响系统。
 

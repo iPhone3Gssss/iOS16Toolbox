@@ -15,6 +15,10 @@
 #import <IOKit/IOKitLib.h>
 #include <math.h>
 #include <string.h>
+// 1.9.19：锁屏状态（notify_get_state）、私有框架兜底（dlopen）、后台队列里的短等待（usleep）。
+#include <notify.h>
+#include <dlfcn.h>
+#include <unistd.h>
 
 #pragma mark - 通用安装器
 
@@ -772,12 +776,18 @@ static void TBRefreshSpringBoardVisuals(void) {
     } @catch (__unused NSException *e) {}
 }
 
+// 1.9.19：低电量模式的开关变更也要立刻生效（实现见下面「低电量模式」那一节）。
+static void TBLowPowerHandleLockEvent(NSString *why);
+
 static void TBSpringBoardPreferencesChanged(CFNotificationCenterRef center,
                                             void *observer,
                                             CFStringRef name,
                                             const void *object,
                                             CFDictionaryRef userInfo) {
     TBPreferencesInvalidate();
+    // ★ 1.9.19：开关关掉时立刻把「我们自动打开的低电量模式」关回去。
+    //   开关没开时这里只是一次 TBool 读取，随即返回，不做任何别的事。
+    TBLowPowerHandleLockEvent(@"开关变更");
     if (!TBDockVisualsNeedRefresh()) return;      // 与桌面视图无关的开关：一次遍历都不做
     dispatch_async(dispatch_get_main_queue(), ^{
         TBRefreshSpringBoardVisuals();
@@ -837,6 +847,367 @@ void TBIInstallThermalHooks(void) {
     TBWriteHookStatus(@"Thermal", attached, 1);
 }
 
+#pragma mark - 低电量模式（锁屏自动开 / 解锁关）与低电量提醒
+
+// ★ 1.9.19 新增。两件事，两个独立开关：
+//   ① kAutoLowPowerMode    锁屏后打开低电量模式，解锁后关掉它；
+//   ② kSilenceLowPowerAlert 关掉 20% / 10% 的「低电量」弹窗。
+//
+// ---- 锁屏状态怎么读（只读，不改任何东西）----
+//   ① 桌面进程内的 SBLockScreenManager：+sharedInstance 取单例，-isUILocked 读布尔。
+//      这是同一进程里的对象，最直接（这个类与方法组合在公开的 runtime header 里可查）。
+//   ② Darwin 通知 com.apple.springboard.lockstate 的 state：notify_get_state 拿到
+//      64 位值，1 = 已锁、0 = 未锁。这是系统自己发布的锁屏状态位。
+//   两条都读不到时返回 -1（「不知道」），调用方什么都不做 —— 宁可不动，也不猜。
+//
+// ---- 低电量模式怎么写（每一层都必须「调用后回读状态确认」）----
+//   ① _PMLowPowerMode：iOS 16 起系统自己用的接口（+sharedInstance /
+//      -setPowerMode:fromSource:）。iOS 16 上 _CDBatterySaver 已经不存在了。
+//   ② NSProcessInfo 的私有 setter（_setLowPowerModeEnabled: / setLowPowerModeEnabled:）。
+//   ③ _CDBatterySaver（iOS 15 及以前的老接口，16 上不存在，留着只为兼容）。
+//   三条都试过还没变成目标状态，就如实写一行「开启失败」，绝不假装成功。
+//
+// ---- 为什么写入放在后台队列 ----
+//   _PMLowPowerMode 走的是同步 XPC（Apple 自己的实现里超时 15 秒）。
+//   万一 powerd 不响应，放在主线程就会把桌面卡住。所以「写」永远在
+//   com.zengyong.ios16toolbox.lpm 这条串行队列上做，主线程只读状态、记账。
+//
+// ---- 只关它自己打开的那一次 ----
+//   gTBLPMAutoEngaged 记录「当前的低电量模式是不是我们开的」：
+//   · 锁屏时用户已经自己开着低电量模式 → 不接管，解锁时也不关；
+//   · 我们开的 → 解锁时关掉；
+//   · 同一个锁屏周期内只处理一次（gTBLockCycleHandled），
+//     所以锁屏期间用户手动关掉，不会被我们反复打开。
+
+static BOOL gTBObservingLowPower = NO;
+static BOOL gTBLockCycleHandled = NO;      // 本次锁屏是否已处理过（解锁时复位）
+static BOOL gTBLPMAutoEngaged = NO;        // 低电量模式是「我们打开的」
+static int  gTBLockToken = 0;              // com.apple.springboard.lockstate 的 notify token
+static BOOL gTBLockTokenReady = NO;
+static NSInteger gTBAlertItemLogs = 0;     // 「已拦截」日志额度
+static dispatch_queue_t gTBLPMQueue = NULL;
+
+static dispatch_queue_t TBLPMQueue(void) {
+    if (!gTBLPMQueue) {
+        gTBLPMQueue = dispatch_queue_create("com.zengyong.ios16toolbox.lpm",
+                                            DISPATCH_QUEUE_SERIAL);
+    }
+    return gTBLPMQueue;
+}
+
+// com.apple.springboard.lockstate 的 notify token。注册一次，之后反复读。
+static int TBLockTokenGet(void) {
+    if (!gTBLockTokenReady) {
+        gTBLockTokenReady = YES;
+        if (notify_register_check("com.apple.springboard.lockstate", &gTBLockToken) != NOTIFY_STATUS_OK) {
+            gTBLockToken = 0;
+        }
+    }
+    return gTBLockToken;
+}
+
+// 1 = 已锁 · 0 = 未锁 · -1 = 读不到（调用方应当什么都不做）
+static int TBLockStateNow(void) {
+    @try {
+        Class cls = objc_getClass("SBLockScreenManager");
+        // 优先用 sharedInstanceIfExists：不主动创建对象。
+        // 万一这个版本没有它，再退回 sharedInstance（桌面进程里本来就有这个单例）。
+        SEL shared = NSSelectorFromString(@"sharedInstanceIfExists");
+        if (!(cls && [cls respondsToSelector:shared])) {
+            shared = NSSelectorFromString(@"sharedInstance");
+        }
+        SEL lockedSel = NSSelectorFromString(@"isUILocked");
+        if (cls && [cls respondsToSelector:shared]) {
+            id manager = ((id (*)(id, SEL))objc_msgSend)(cls, shared);
+            if (manager && [manager respondsToSelector:lockedSel]) {
+                return ((BOOL (*)(id, SEL))objc_msgSend)(manager, lockedSel) ? 1 : 0;
+            }
+        }
+    } @catch (__unused NSException *e) {}
+
+    int token = TBLockTokenGet();
+    if (token > 0) {
+        uint64_t state = UINT64_MAX;
+        if (notify_get_state(token, &state) == NOTIFY_STATUS_OK && state != UINT64_MAX) {
+            return state ? 1 : 0;
+        }
+    }
+    return -1;
+}
+
+// 当前低电量模式状态。isLowPowerModeEnabled 是公开 API，任何进程都能读。
+static BOOL TBLowPowerModeIsOn(void) {
+    @try {
+        return [NSProcessInfo processInfo].isLowPowerModeEnabled;
+    } @catch (__unused NSException *e) {
+        return NO;
+    }
+}
+
+// _PMLowPowerMode 所在的类。桌面进程一般已经加载了它（系统的低电量弹窗就靠它），
+// 万一是干净的进程，按系统约定路径 dlopen 一次；路径不对只会返回 NULL，无副作用。
+static Class TBPMLowPowerModeClass(void) {
+    static Class cached = Nil;
+    static BOOL tried = NO;
+    if (tried) return cached;
+    tried = YES;
+
+    cached = objc_getClass("_PMLowPowerMode");
+    if (cached) return cached;
+
+    static const char *paths[] = {
+        "/System/Library/PrivateFrameworks/PowerManagement.framework/PowerManagement",
+        "/usr/lib/libPowerManagement.dylib",
+    };
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+        if (!dlopen(paths[i], RTLD_NOW)) continue;
+        cached = objc_getClass("_PMLowPowerMode");
+        if (cached) break;
+    }
+    return cached;
+}
+
+// 把低电量模式设成 on。**只能在 TBLPMQueue() 上调用**（同步 XPC，可能慢）。
+// usedOut 回传「最后调用成功的那个接口名」，仅用于日志。
+static BOOL TBLowPowerModeApply(BOOL on, NSString **usedOut) {
+    if (TBLowPowerModeIsOn() == on) return YES;
+
+    NSString *used = nil;
+
+    // ① iOS 16 起的正路：_PMLowPowerMode
+    @try {
+        Class cls = TBPMLowPowerModeClass();
+        SEL shared = NSSelectorFromString(@"sharedInstance");
+        SEL setter = NSSelectorFromString(@"setPowerMode:fromSource:");
+        if (cls && [cls respondsToSelector:shared]) {
+            id client = ((id (*)(id, SEL))objc_msgSend)(cls, shared);
+            if (client && [client respondsToSelector:setter]) {
+                ((void (*)(id, SEL, NSInteger, id))objc_msgSend)(client, setter,
+                                                                on ? 1 : 0,
+                                                                @"iOS16Toolbox");
+                used = @"_PMLowPowerMode";
+            }
+        }
+    } @catch (__unused NSException *e) {}
+
+    // ② NSProcessInfo 的私有 setter
+    if (TBLowPowerModeIsOn() != on) {
+        NSProcessInfo *info = [NSProcessInfo processInfo];
+        for (NSString *name in @[@"_setLowPowerModeEnabled:", @"setLowPowerModeEnabled:"]) {
+            SEL sel = NSSelectorFromString(name);
+            if (![info respondsToSelector:sel]) continue;
+            @try {
+                ((void (*)(id, SEL, BOOL))objc_msgSend)(info, sel, on);
+                used = name;
+            } @catch (__unused NSException *e) {}
+            if (TBLowPowerModeIsOn() == on) break;
+        }
+    }
+
+    // ③ 老接口（iOS 15 及以前；16 上不存在，走到这里一般直接跳过）
+    if (TBLowPowerModeIsOn() != on) {
+        @try {
+            Class saver = objc_getClass("_CDBatterySaver");
+            SEL factory = NSSelectorFromString(@"batterySaver");
+            SEL setMode = NSSelectorFromString(@"setMode:");
+            if (saver && [saver respondsToSelector:factory]) {
+                id client = ((id (*)(id, SEL))objc_msgSend)(saver, factory);
+                if (client && [client respondsToSelector:setMode]) {
+                    ((BOOL (*)(id, SEL, int))objc_msgSend)(client, setMode, on ? 1 : 0);
+                    used = @"_CDBatterySaver";
+                }
+            }
+        } @catch (__unused NSException *e) {}
+    }
+
+    // 状态是异步传播的（powerd → notify → NSProcessInfo 的缓存），
+    // 给它最多 0.3 秒。这里睡的是后台队列，不是桌面主线程。
+    for (int i = 0; i < 10; i++) {
+        if (TBLowPowerModeIsOn() == on) break;
+        usleep(30 * 1000);
+    }
+
+    if (usedOut) *usedOut = used;
+    return (TBLowPowerModeIsOn() == on);
+}
+
+// 收到锁屏状态变化 / 启动自检时调用。主线程上判断，写入丢给后台队列。
+static void TBLowPowerHandleLockEvent(NSString *why) {
+    if (![NSThread isMainThread]) {
+        NSString *note = [why copy];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            TBLowPowerHandleLockEvent(note);
+        });
+        return;
+    }
+
+    // 开关关着：如果当前这个低电量模式是我们开的，顺手还回去（关了开关就立刻生效）。
+    if (!TBool(kAutoLowPowerMode)) {
+        BOOL needRestore = gTBLPMAutoEngaged;
+        gTBLPMAutoEngaged = NO;
+        gTBLockCycleHandled = NO;
+        if (needRestore && TBLowPowerModeIsOn()) {
+            dispatch_async(TBLPMQueue(), ^{
+                NSString *used = nil;
+                BOOL ok = TBLowPowerModeApply(NO, &used);
+                TBLog(@"power", @"低电量：开关已关闭，把自动打开的模式关回去 → %@",
+                      ok ? @"成功" : @"失败");
+            });
+        }
+        return;
+    }
+
+    int state = TBLockStateNow();
+    if (state < 0) {
+        TBLog(@"power", @"低电量：读不到锁屏状态（%@），本次不动", why ?: @"?");
+        return;
+    }
+
+    if (state == 1) {
+        // ---- 锁屏 ----
+        if (gTBLockCycleHandled) return;      // 本次锁屏已经处理过，不重复
+        gTBLockCycleHandled = YES;
+
+        if (TBLowPowerModeIsOn()) {
+            // 用户自己在锁屏前就开着：那不是我们开的，解锁时不能关。
+            gTBLPMAutoEngaged = NO;
+            TBLog(@"power", @"低电量：锁屏时已经是低电量模式（用户自己开的），解锁时不会关它");
+            return;
+        }
+
+        // 先记上「这个模式归我们管」，万一 0.3 秒内就解锁了，也能还回去。
+        gTBLPMAutoEngaged = YES;
+        dispatch_async(TBLPMQueue(), ^{
+            NSString *used = nil;
+            BOOL ok = TBLowPowerModeApply(YES, &used);
+            if (ok) {
+                TBLog(@"power", @"低电量：锁屏 → 已开启低电量模式（接口 %@）", used ?: @"?");
+            } else {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    gTBLPMAutoEngaged = NO;
+                });
+                TBLog(@"power", @"低电量：锁屏 → 开启失败（试过 _PMLowPowerMode / "
+                                "NSProcessInfo / _CDBatterySaver，状态没有变化）");
+            }
+        });
+        return;
+    }
+
+    // ---- 解锁 ----
+    gTBLockCycleHandled = NO;
+    if (!gTBLPMAutoEngaged) return;           // 不是我们开的，不动
+    if (!TBLowPowerModeIsOn()) {
+        gTBLPMAutoEngaged = NO;               // 已经不在了（用户手动关了），无需动作
+        return;
+    }
+    gTBLPMAutoEngaged = NO;
+    dispatch_async(TBLPMQueue(), ^{
+        NSString *used = nil;
+        BOOL ok = TBLowPowerModeApply(NO, &used);
+        TBLog(@"power", @"低电量：解锁 → %@", ok ? @"已关闭低电量模式" : @"关闭失败");
+    });
+}
+
+static void TBLockStateChangedCallback(CFNotificationCenterRef center,
+                                       void *observer,
+                                       CFStringRef name,
+                                       const void *object,
+                                       CFDictionaryRef userInfo) {
+    NSString *why = name ? (__bridge NSString *)name : @"锁屏状态变化";
+    NSString *note = [why copy];
+    // Darwin 通知的投递线程不保证是主线程；统一回主线程再判断。
+    dispatch_async(dispatch_get_main_queue(), ^{
+        TBLowPowerHandleLockEvent(note);
+    });
+}
+
+// 两个锁屏通知都听（lockstate 是状态位，lockcomplete 是「已锁完」），
+// 同一个事件被处理两次也不会重复动作（gTBLockCycleHandled 挡着）。
+static void TBStartLowPowerObservers(void) {
+    if (gTBObservingLowPower) return;
+    gTBObservingLowPower = YES;
+    @try {
+        CFNotificationCenterRef center = CFNotificationCenterGetDarwinNotifyCenter();
+        CFNotificationCenterAddObserver(center, NULL, TBLockStateChangedCallback,
+                                        CFSTR("com.apple.springboard.lockstate"),
+                                        NULL,
+                                        CFNotificationSuspensionBehaviorDeliverImmediately);
+        CFNotificationCenterAddObserver(center, NULL, TBLockStateChangedCallback,
+                                        CFSTR("com.apple.springboard.lockcomplete"),
+                                        NULL,
+                                        CFNotificationSuspensionBehaviorDeliverImmediately);
+    } @catch (__unused NSException *e) {}
+}
+
+// 装完 5 秒写一次自检：三个关键能力在不在、当前是什么状态。
+// 一旦功能没反应，先看这一行，不用猜。
+static void TBLowPowerSelfCheck(void) {
+    @try {
+        Class pmClass = TBPMLowPowerModeClass();
+        Class alertClass = objc_getClass("SBAlertItemsController");
+        BOOL hasAnimated = (alertClass &&
+                            class_getInstanceMethod(alertClass,
+                                                    NSSelectorFromString(@"activateAlertItem:animated:")) != NULL);
+        BOOL hasPlain = (alertClass &&
+                         class_getInstanceMethod(alertClass,
+                                                 NSSelectorFromString(@"activateAlertItem:")) != NULL);
+        Class lockClass = objc_getClass("SBLockScreenManager");
+        BOOL hasLockGetter = (lockClass &&
+                              ([lockClass respondsToSelector:NSSelectorFromString(@"sharedInstanceIfExists")] ||
+                               [lockClass respondsToSelector:NSSelectorFromString(@"sharedInstance")]));
+        TBLog(@"power", @"低电量自检：开关(锁屏自动=%@ 静音提醒=%@) 写入接口=%@ 弹窗拦截=%@ "
+                        @"锁屏来源=%@ 当前=%@",
+              TBool(kAutoLowPowerMode) ? @"开" : @"关",
+              TBool(kSilenceLowPowerAlert) ? @"开" : @"关",
+              pmClass ? @"_PMLowPowerMode" : @"没找到",
+              hasAnimated ? @"animated:" : (hasPlain ? @"单参数" : @"没找到"),
+              hasLockGetter ? @"SBLockScreenManager" : @"notify",
+              TBLowPowerModeIsOn() ? @"低电量中" : @"正常");
+    } @catch (__unused NSException *e) {}
+}
+
+// 低电量弹窗：只在「激活弹窗」这一步拦，只拦类名里带 LowPower / LowBatt 的那几个，
+// 其余弹窗原样放行。
+//
+// ★ 拦截点是有据可查的：iOS 16 上真正被调用的是
+//   -[SBAlertItemsController activateAlertItem:animated:]（两个参数），
+//   而不是单参数的 activateAlertItem:。开源插件 LPMNotification（声明支持
+//   iOS 16 / Dopamine rootless，源码里就是这么写的）正是 hook 这个方法、
+//   判断 [item class] 的类名是不是 SBLowPowerAlertItem，然后直接 return 不放行。
+//   这里两个签名都装（哪个存在装哪个），过滤条件一致，稳一点。
+//
+// 类名不写死，按特征匹配（LowPower / LowBatt）—— 系统换名字也还能拦住；
+// 拦下来时把真实类名写进日志，万一这一版没拦住，日志里也能看到它到底叫什么。
+static BOOL (*tb_orig_activateAlertItem)(id, SEL, id);
+static void (*tb_orig_activateAlertItemAnimated)(id, SEL, id, BOOL);
+
+static BOOL TBLowPowerAlertItemShouldBlock(id item) {
+    if (!item) return NO;
+    if (!TBool(kSilenceLowPowerAlert)) return NO;
+    NSString *name = NSStringFromClass(object_getClass(item));
+    NSString *lower = name.lowercaseString ?: @"";
+    if (!([lower containsString:@"lowpower"] || [lower containsString:@"lowbatt"])) return NO;
+    if (gTBAlertItemLogs < 8) {
+        gTBAlertItemLogs++;
+        TBLog(@"power", @"低电量提醒：已拦截 %@", name);
+    }
+    return YES;
+}
+
+static void tb_activateAlertItem(id self, SEL _cmd, id item) {
+    BOOL block = NO;
+    @try { block = TBLowPowerAlertItemShouldBlock(item); } @catch (__unused NSException *e) {}
+    if (block) return;                     // 不放行 → 弹窗不出现
+    if (tb_orig_activateAlertItem) tb_orig_activateAlertItem(self, _cmd, item);
+}
+
+static void tb_activateAlertItemAnimated(id self, SEL _cmd, id item, BOOL animated) {
+    BOOL block = NO;
+    @try { block = TBLowPowerAlertItemShouldBlock(item); } @catch (__unused NSException *e) {}
+    if (block) return;
+    if (tb_orig_activateAlertItemAnimated) tb_orig_activateAlertItemAnimated(self, _cmd, item, animated);
+}
+
 #pragma mark - 安装入口
 
 #define TB_TRY_HOOK(clsVar, clsName, selName, args, repl, origPtr, isClass) \
@@ -884,6 +1255,15 @@ void TBIInstallSpringBoardHooks(void) {
     TB_TRY_HOOK(cls, "CCUILabeledRoundButton", "buttonTapped:", 3, tb_buttonTapped, &tb_orig_buttonTapped, NO);
     TB_TRY_HOOK(cls, "CCUIConnectivityButtonViewController", "buttonTapped:", 3, tb_ccButtonTapped, &tb_orig_ccButtonTapped, NO);
 
+    // ★ 1.9.19：低电量弹窗（20% / 10%）。
+    //   hook 一直装着，是否真的拦下来由开关实时决定 —— 关着时就是一次原样放行。
+    //   iOS 16 上系统走的是 activateAlertItem:animated:（两个参数），
+    //   单参数的那个老签名在部分版本上也有，两个都装、过滤条件一致。
+    TB_TRY_HOOK(cls, "SBAlertItemsController", "activateAlertItem:animated:", 4,
+                tb_activateAlertItemAnimated, &tb_orig_activateAlertItemAnimated, NO);
+    TB_TRY_HOOK(cls, "SBAlertItemsController", "activateAlertItem:", 3,
+                tb_activateAlertItem, &tb_orig_activateAlertItem, NO);
+
     // ★ 1.4.0：「iPad 风格浮动 Dock」与「最近使用图标」功能已移除。
     //   原来这里会按开关装上 6~7 条针对 SBFloatingDock* / SBFloatingDockSuggestions* 的
     //   hook（isFloatingDockSupported / setBackgroundView: / recentsEnabled /
@@ -896,6 +1276,20 @@ void TBIInstallSpringBoardHooks(void) {
 
     // 监听开关变更：透明 Dock / 手势横条改动后立即重画，不需要注销。
     TBStartVisualRefreshObserver();
+
+    // ★ 1.9.19：锁屏 / 解锁事件（普通 Darwin 通知观察，不新增 hook）。
+    //   开关关着也要注册 —— 否则「启动之后才打开开关」要等注销才生效。
+    //   回调里实时读开关，关着就什么都不做。
+    TBStartLowPowerObservers();
+
+    // 装完 5 秒写一次「低电量自检」，并顺带走一次判断：
+    // 注销（SpringBoard 重启）时如果本来就是锁屏状态，也能补上这一次。
+    // 一次性 dispatch_after，不是常驻定时器。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        TBLowPowerSelfCheck();
+        TBLowPowerHandleLockEvent(@"启动自检");
+    });
 
     TBWriteHookStatus(@"SpringBoard", attached, total);
     TBLog(@"sb", @"桌面 hook 安装完成：%ld 项", (long)attached);

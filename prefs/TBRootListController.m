@@ -883,6 +883,17 @@ static void TBAppend(NSMutableArray *array, id object) {
     // 含那几个词，开关打开时自己这行标题也会被清空 —— 这个坑必须避开。
     TBAppend(list, [self tb_switch:@"隐藏未验证部件与电池提示" key:kHideUnknownPart]);
 
+    // ---------- 低电量模式（1.9.19） ----------
+    // 两个开关互相独立：可以只自动开关、不静音提醒，反之亦然。
+    TBAppend(list, [self tb_group:@"低电量模式"
+                           footer:@"锁屏后自动打开低电量模式，解锁后关掉它。\n"
+                                  @"只关「它自己打开的那一次」：锁屏前你自己就开着的，"
+                                  @"解锁时不会被动。\n"
+                                  @"关掉「低电量提醒」后，20% 和 10% 的那个弹窗不再出现。\n"
+                                  @"两个开关都立即生效，不用注销；日志里搜「低电量」可以确认。"]);
+    TBAppend(list, [self tb_switch:@"锁屏自动开启、解锁自动关闭" key:kAutoLowPowerMode]);
+    TBAppend(list, [self tb_switch:@"关闭低电量提醒（20% / 10%）" key:kSilenceLowPowerAlert]);
+
     // ---------- 性能 ----------
     TBAppend(list, [self tb_group:@"性能" footer:nil]);
     TBAppend(list, [self tb_switch:@"禁止发热降亮度与降频" key:kAntiThermal]);

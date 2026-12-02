@@ -302,9 +302,9 @@ if [ "$NEED_RESET" = "1" ]; then
         [ -d "$d" ] && rm -f "$d/com.zengyong.ios16toolbox.plist" 2>/dev/null
     done
 
-    # 十个开关全部写成 false。键名必须与 Toolbox.h / TBRootListController.m 逐字一致：
-    #   桌面 3 项 / 控制中心 2 项 / Safari 1 项 / 工作日 1 项 / 电池 1 项 / 性能 1 项
-    #   / 诊断 1 项（「启用日志」也是关的 —— 用户要求全部关闭，
+    # 十二个开关全部写成 false。键名必须与 Toolbox.h / TBRootListController.m 逐字一致：
+    #   桌面 3 项 / 控制中心 2 项 / Safari 1 项 / 工作日 1 项 / 电池 1 项 /
+    #   低电量 2 项 / 性能 1 项 / 诊断 1 项（「启用日志」也是关的 —— 用户要求全部关闭，
     #   需要看诊断时自己去打开它）。
     TMP="$PREF_FILE.new"
     cat > "$TMP" <<'PLIST'
@@ -327,6 +327,10 @@ if [ "$NEED_RESET" = "1" ]; then
 	<key>WorkdayAlarm</key>
 	<false/>
 	<key>HideUnknownPart</key>
+	<false/>
+	<key>AutoLowPowerMode</key>
+	<false/>
+	<key>SilenceLowPowerAlert</key>
 	<false/>
 	<key>AntiThermalDim</key>
 	<false/>
@@ -353,7 +357,7 @@ PLIST
             printf '%s' "$CFG_VER" > "$CFG_FILE" 2>/dev/null
             [ -n "$CHOWN" ] && "$CHOWN" mobile:mobile "$CFG_FILE" 2>/dev/null
             chmod 644 "$CFG_FILE" 2>/dev/null
-            echo "已复位到默认值（十个开关全部关闭），配置版本 $CFG_VER"
+            echo "已复位到默认值（十二个开关全部关闭），配置版本 $CFG_VER"
         else
             rm -f "$PREF_FILE" 2>/dev/null
             echo "写默认值失败（改不回 mobile 属主），已删除，改用代码默认值"
