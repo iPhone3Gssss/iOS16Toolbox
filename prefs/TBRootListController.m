@@ -744,9 +744,10 @@ static void TBSetSpecifierIcon(PSSpecifier *specifier, NSString *name) {
 - (NSString *)tb_workdaySummary {
     // 1.6.1：这一段只讲「怎么用」和「现在到底会不会响」，不超过 8 行。
     // 数据的取用、换源、7 天对照都挪到了「节假日数据」子页，主页保持干净。
+    // 1.9.22：口语化的「即可」「闹钟本身始终是开着的」去掉，两句话说清。
     NSMutableString *out = [NSMutableString stringWithString:
-        @"在「时钟」→ 闹钟 →「重复」里勾选「工作日（含调休）」即可。\n"
-        @"法定节假日与周末不响，调休上班日照响；闹钟本身始终是「开着」的。"];
+        @"在「时钟」→ 闹钟 →「重复」中选择「工作日（含调休）」。\n"
+        @"法定节假日与周末不响，调休上班日照常响。"];
 
     // 按同一份数据算出「今天 / 明天」，和桌面用的规则完全一致
     @try {
@@ -764,8 +765,7 @@ static void TBSetSpecifierIcon(PSSpecifier *specifier, NSString *name) {
     // 节假日数据一行：有没有数据、覆盖到哪年、什么时候更新的
     @try {
         if (TBHolidayDayMap().count == 0) {
-            [out appendString:@"\n\n节假日数据：还没有"
-                              @"\n没有数据时只能按「周一到周五」判断，点下面的按钮取一次。"];
+            [out appendString:@"\n\n节假日数据：暂无，按周一至周五判断。"];
         } else {
             NSString *line = TBHolidayDataLine();
             if (line.length) [out appendFormat:@"\n\n节假日数据：%@", line];
@@ -779,10 +779,10 @@ static void TBSetSpecifierIcon(PSSpecifier *specifier, NSString *name) {
             NSInteger matched = [status[@"matched"] integerValue];
             NSString *note = [status[@"note"] isKindOfClass:[NSString class]] ? status[@"note"] : nil;
 
+            // 1.9.22：只在识别到闹钟时报数量。没识别到时由下面的 note 说明原因，
+            //   避免「未启用」和 note 里同类句子重复出现两遍。
             if (matched > 0) {
-                [out appendFormat:@"\n已有 %ld 个闹钟在用「工作日（含调休）」", (long)matched];
-            } else {
-                [out appendString:@"\n还没有闹钟选「工作日（含调休）」"];
+                [out appendFormat:@"\n已启用 %ld 个工作日闹钟", (long)matched];
             }
             if (note.length) [out appendFormat:@"\n%@", note];
         }

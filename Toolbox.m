@@ -1660,7 +1660,7 @@ void TBWorkdayApplyNow(BOOL force) {
         }
         if (!haveAlarms) {
             TBWorkdayRecordStatus(todayKey, todayWorkday, nil, NO, NO, 0, 0,
-                                  @"还没读到闹钟列表（会自动重试）");
+                                  @"正在读取闹钟数据");
             return;
         }
 
@@ -1689,7 +1689,7 @@ void TBWorkdayApplyNow(BOOL force) {
             }
             TBWorkdaySetMutedIDs(muted);
             TBWorkdayRecordStatus(todayKey, todayWorkday, nil, NO, NO, targets.count, 0,
-                                  @"开关已关闭，闹钟按周一至周五");
+                                  @"自动开关已关闭，按周一至周五");
             return;
         }
 
@@ -1722,8 +1722,8 @@ void TBWorkdayApplyNow(BOOL force) {
             BOOL justAnnounced = (gTBWorkdayMarkAnnouncedAt > 0 &&
                                   (CFAbsoluteTimeGetCurrent() - gTBWorkdayMarkAnnouncedAt) < 600.0);
             NSString *note = justAnnounced
-                ? @"时钟报过勾选，但闹钟上没有标记位（这次保存没带上）"
-                : @"还没有闹钟选择「工作日（含调休）」";
+                ? @"勾选未保存，请在时钟里重选一次"
+                : @"尚未选择工作日重复";
             TBWorkdayRecordStatus(todayKey, todayWorkday, nil, NO, NO, 0, 0, note);
             return;
         }
@@ -1793,13 +1793,13 @@ void TBWorkdayApplyNow(BOOL force) {
 
         NSString *note;
         if (allOff) {
-            note = @"假期中：未来 7 天都不响，已临时静音";
+            note = @"假期中，未来 7 天不响，已临时静音";
         } else if (!anyEnabled) {
-            note = @"勾了「工作日（含调休）」，但闹钟开关是关的（不会响）";
+            note = @"已选工作日重复，但闹钟处于关闭状态";
         } else if (changed > 0) {
             note = [NSString stringWithFormat:@"已按节假日调整 %ld 个闹钟", (long)changed];
         } else {
-            note = @"状态已是最新";
+            note = @"已同步";
         }
 
         TBWorkdayRecordStatus(todayKey, todayWorkday, nextKey, nextWorkday,

@@ -618,7 +618,7 @@ static NSArray<NSString *> *TBHolidayWeekLines(void) {
             NSString *date = (key.length >= 10) ? [key substringFromIndex:5] : @"--";
             NSString *head = prefix.length ? [NSString stringWithFormat:@"%@ %@", prefix, date] : date;
             [lines addObject:[NSString stringWithFormat:@"%@ %@ · %@ · %@",
-                              head, weekday, state, work ? @"会响" : @"不响"]];
+                              head, weekday, state, work ? @"响铃" : @"不响铃"]];
         }
     }
     return lines;
