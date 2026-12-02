@@ -254,6 +254,8 @@ static NSString *TBBatterySummary(void) {
 static NSString *gTBBatteryText = nil;
 static CFAbsoluteTime gTBBatteryStamp = 0;
 
+// 1.9.22 起不再显示在设置页（用户另有工具看电池），函数保留以便随时恢复。
+__attribute__((unused))
 static NSString *TBBatterySummaryCached(BOOL force) {
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     if (!force && gTBBatteryText && (now - gTBBatteryStamp) < 3.0) {
@@ -817,29 +819,15 @@ static void TBSetSpecifierIcon(PSSpecifier *specifier, NSString *name) {
     TBAppend(list, [self tb_group:@"Safari" footer:nil]);
     TBAppend(list, [self tb_switch:@"禁用网址自动补全" key:kDisableAutoFill icon:@"tbicon_url"]);
 
-    // ---------- 工作日（含调休）闹钟 ----------
-    // 1.6.0：改成仿 iOS 27 的形态 —— 选项放在时钟 App 的「重复」里，
-    // 这里只负责总开关与状态显示。1.5.x 的「名称里写工作日」已经废弃。
-    // 1.6.1：加一行「节假日数据与数据源」，并把「立即检查一次」换成真的联网获取 ——
-    // 原来那一行只让桌面重算，根本不联网，所以看起来永远是「没有数据」。
-    //
-    // ★ 这一组的 footer 保留：它不是介绍，是**当前状态**（今天上不上班、
-    //   有几个闹钟在用、数据到哪一年）。删掉用户就没法确认功能有没有在跑。
-    TBAppend(list, [self tb_group:@"工作日（含调休）闹钟" footer:[self tb_workdaySummary]]);
-    TBAppend(list, [self tb_switch:@"按法定节假日自动开关" key:kWorkdayAlarm icon:@"tbicon_cal"]);
-    TBAppend(list, [self tb_button:(gTBRootFetching ? @"正在获取节假日数据…" : @"立即获取节假日数据")
-                            action:nil id:TBRowHolidayFetch icon:@"tbicon_dl"]);
-    TBAppend(list, [self tb_button:@"节假日数据与数据源  ›" action:nil id:TBRowHolidayData icon:@"tbicon_db"]);
-
     // ---------- App 联网控制（国行「无线数据」） ----------
     TBAppend(list, [self tb_group:@"App 联网控制" footer:nil]);
     TBAppend(list, [self tb_button:@"选择要断网的 App" action:nil id:TBRowNetworkApps icon:@"tbicon_globe"]);
 
     // ---------- 电池 ----------
-    // ★ 同样的理由：这一组的 footer 是电池健康状态（循环次数 / 最大容量），
-    //   不是介绍。1.8.0 按用户要求去掉了「刷新电池数据」按钮，这块摘要
-    //   就是电池信息的唯一出口，必须留着。
-    TBAppend(list, [self tb_group:@"电池" footer:TBBatterySummaryCached(NO)]);
+    // 1.8.0：按用户要求去掉了「刷新电池数据」按钮。
+    // 1.9.22：连健康摘要（循环次数 / 最大容量）也去掉 —— 他另有工具查看电池信息，
+    //   这里只留开关，与上面几组一样只有「标题 + 开关」。
+    TBAppend(list, [self tb_group:@"电池" footer:nil]);
     // 注意：标题里刻意不写「未知部件 / 重要电池信息」这几个字面量。
     // 设置进程里挂着 UILabel 的兜底过滤（见 Hooks.m），如果本页标题恰好
     // 含那几个词，开关打开时自己这行标题也会被清空 —— 这个坑必须避开。
@@ -847,18 +835,32 @@ static void TBSetSpecifierIcon(PSSpecifier *specifier, NSString *name) {
 
     // ---------- 低电量模式（1.9.19） ----------
     // 两个开关互相独立：可以只自动开关、不静音提醒，反之亦然。
-    TBAppend(list, [self tb_group:@"低电量模式"
-                           footer:@"锁屏后自动打开低电量模式，解锁后关掉它。\n"
-                                  @"只关「它自己打开的那一次」：锁屏前你自己就开着的，"
-                                  @"解锁时不会被动。\n"
-                                  @"关掉「低电量提醒」后，20% 和 10% 的那个弹窗不再出现。\n"
-                                  @"两个开关都立即生效，不用注销。"]);
-    TBAppend(list, [self tb_switch:@"锁屏自动开启、解锁自动关闭" key:kAutoLowPowerMode icon:@"tbicon_lpm"]);
-    TBAppend(list, [self tb_switch:@"关闭低电量提醒（20% / 10%）" key:kSilenceLowPowerAlert icon:@"tbicon_bell"]);
+    // 1.9.22：按用户要求删掉整段说明；两个标题同时缩短 ——
+    //   原来的「锁屏自动开启、解锁自动关闭」和「关闭低电量提醒（20% / 10%）」
+    //   在 4.7 寸屏上会被截成省略号，正是他要改掉的地方。
+    TBAppend(list, [self tb_group:@"低电量模式" footer:nil]);
+    TBAppend(list, [self tb_switch:@"锁屏自动开启低电量模式" key:kAutoLowPowerMode icon:@"tbicon_lpm"]);
+    TBAppend(list, [self tb_switch:@"关闭低电量提醒" key:kSilenceLowPowerAlert icon:@"tbicon_bell"]);
 
     // ---------- 性能 ----------
     TBAppend(list, [self tb_group:@"性能" footer:nil]);
     TBAppend(list, [self tb_switch:@"禁止发热降亮度与降频" key:kAntiThermal icon:@"tbicon_therm"]);
+
+    // ---------- 工作日（含调休）闹钟 ----------
+    // 1.6.0：改成仿 iOS 27 的形态 —— 选项放在时钟 App 的「重复」里，
+    // 这里只负责总开关与状态显示。1.5.x 的「名称里写工作日」已经废弃。
+    // 1.6.1：加一行「节假日数据与数据源」，并把「立即检查一次」换成真的联网获取 ——
+    // 原来那一行只让桌面重算，根本不联网，所以看起来永远是「没有数据」。
+    //
+    // ★ 1.9.22：按用户要求移到这里 —— 它是唯一还带说明的分组，放到最下面，
+    //   上面 7 组就都是「只有标题 + 开关」的形态，视觉上整齐。
+    //   footer 保留：它不是介绍，是**当前状态**（今天上不上班、有几个闹钟在用、
+    //   数据到哪一年）。删掉用户就没法确认功能有没有在跑。
+    TBAppend(list, [self tb_group:@"工作日（含调休）闹钟" footer:[self tb_workdaySummary]]);
+    TBAppend(list, [self tb_switch:@"按法定节假日自动开关" key:kWorkdayAlarm icon:@"tbicon_cal"]);
+    TBAppend(list, [self tb_button:(gTBRootFetching ? @"正在获取节假日数据…" : @"立即获取节假日数据")
+                            action:nil id:TBRowHolidayFetch icon:@"tbicon_dl"]);
+    TBAppend(list, [self tb_button:@"节假日数据与数据源  ›" action:nil id:TBRowHolidayData icon:@"tbicon_db"]);
 
     // ---------- 页脚 ----------
     // ★ 1.9.20：日志与探针已整体删除，这一组只保留版本 / 免责说明。
