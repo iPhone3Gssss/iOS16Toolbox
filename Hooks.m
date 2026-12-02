@@ -223,10 +223,14 @@ static BOOL tb_systemFloatingDockSupported(id self, SEL _cmd) {
 //   这里只多一次函数调用（内部自带 1.5 秒节流 + 轮数上限），不改返回值以外的任何东西。
 static BOOL (*tb_orig_floatingDockGesturePossible)(id, SEL);
 static BOOL tb_floatingDockGesturePossible(id self, SEL _cmd) {
+    // ★ 1.9.15：这条调用挪到开关判断**外面**。
+    //   1.9.14 把它放在 if 里面，于是「开关关着」时它连一行都不会写 ——
+    //   而 1.9.14 回传的日志恰恰一行 dock 记录都没有，无法判断是
+    //   ① getter 根本没被调用，还是 ② 开关没开所以什么都没做。
+    //   TBDockSideGateArm 内部自己判开关（关着时只留一条 60 秒一次的低频到达记录），
+    //   所以这一步只多一次时间比较，不改返回值、不改任何状态。
+    TBDockSideGateArm(@"上滑判定");
     if (TBSystemFloatingDockOn()) {
-        // ★ 1.9.14：先决定要不要把「左侧竖排」的那 0.2 秒藏起来（开关关着时立刻返回），
-        //   再做取证。这两步都在这条 getter 里，不新增任何 hook、不改返回值。
-        TBDockSideGateArm(@"上滑判定");
         TBDockProbeArm(@"上滑判定");
         return YES;
     }
@@ -392,6 +396,7 @@ static BOOL gTBDockSideGateActive = NO;
 static CFAbsoluteTime gTBDockSideGateLastAt = 0;
 static NSInteger gTBDockSideGateLogs = 0;
 static CFAbsoluteTime gTBDockSideGateNoteAt = 0;   // 「本次不动」这类说明自身的节流（5 秒）
+static CFAbsoluteTime gTBDockSideGateHitAt = 0;    // 「到达」证据的节流（1.9.15，60 秒）
 
 // 开关：系统版 + 这条修法都开着才动手（0.5 秒缓存 —— 这个判断在手势热路径上）。
 static BOOL TBDockSideGateWanted(void) {
@@ -479,9 +484,28 @@ static void TBDockSideGateRelease(UIWindow *window, NSUInteger gen, NSInteger at
 
 // 手势判定里调用。没有 Dock 窗口、或 Dock 此刻不是竖排形态 —— 一律不动。
 static void TBDockSideGateArm(NSString *why) {
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+
+    // ★ 1.9.15：到达证据。60 秒最多一行，无论开关开还是关都记。
+    //   这条是这个修法里唯一「不依赖任何前置条件」的输出：
+    //   只要 -isFloatingDockGesturePossible 被调用过，日志里就一定会有它，
+    //   并且直接带上「系统版开关 / 修法开关」当时的真实值。
+    //   这样「没触发」和「触发了但开关没开」终于能分开。
+    if (now - gTBDockSideGateHitAt > 60.0) {
+        gTBDockSideGateHitAt = now;
+        TBLog(@"dock", @"侧边修法：上滑判定到达（系统版=%@ 修法=%@）",
+              TBSystemFloatingDockOn() ? @"开" : @"关",
+              TBool(kFixDockDeferShow) ? @"开" : @"关");
+    }
+
+    // 窗口列表只能在主线程碰。这条 getter 平时由 SpringBoard 在主线程调用；
+    // 1.9.15 把它挪到了开关判断外面（为了留到达证据），执行次数变多，
+    // 所以这里显式挡一下非主线程：不是主线程就直接放弃这次窗口操作，
+    // 不排队、不阻塞 —— 下一次主线程调用会照常处理。
+    if (![NSThread isMainThread]) return;
+
     if (!TBDockSideGateWanted()) return;
     if (gTBDockSideGateActive) return;
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     if (gTBDockSideGateLastAt > 0 && (now - gTBDockSideGateLastAt) < 0.8) return;
 
     @try {
@@ -527,9 +551,11 @@ static void TBDockSideGateArm(NSString *why) {
                   side.frame.size.width, side.frame.size.height);
         }
 
-        // 立刻藏 + 头 0.28 秒补四次（系统若在这期间又把窗口显示出来，这里再压回去）。
+        // 立刻藏 + 头 0.36 秒补五次（系统若在这期间又把窗口显示出来，这里再压回去）。
+        // 1.9.15 在 0.28 之后补了 0.36 —— 0.28 到 0.46 之间原本是空的，
+        // 真机上「竖排形态一直持续到 0.45 秒」的记录正好落在这个空档里。
         // 全是一次性 dispatch_after，没有常驻定时器。
-        NSArray<NSNumber *> *hides = @[@0.0, @0.04, @0.10, @0.18, @0.28];
+        NSArray<NSNumber *> *hides = @[@0.0, @0.04, @0.10, @0.18, @0.28, @0.36];
         for (NSNumber *number in hides) {
             double sec = number.doubleValue;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(sec * NSEC_PER_SEC)),
@@ -1056,6 +1082,39 @@ static void TBInstallSystemFloatingDockHooks(NSInteger *attached, NSInteger *tot
     if (TBool(kSystemFloatingDock)) {
         TBDockStartProbeObserver();
     }
+
+    // ★ 1.9.15：启动后 4 秒写一次 Dock 实况（一次性 dispatch_after，不是常驻定时器）。
+    //   1.9.14 回传的日志里一行 dock 记录都没有，连「已接管」那几行都不在，
+    //   于是「开关没开 / 窗口没找到 / 太早导出」三种情况完全混在一起。
+    //   这一行让「装完什么都不做、直接导出诊断」也能看到真实状态。@try 包住，
+    //   最坏结果只是少一行日志，不会影响任何功能。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        @try {
+            UIWindow *dock = nil;
+            for (UIWindow *w in TBDockAllWindows()) {
+                if ([NSStringFromClass(object_getClass(w)) hasPrefix:@"SBFloatingDockWindow"]) {
+                    dock = w;
+                    break;
+                }
+            }
+            NSString *shape = @"窗口=(没找到：可能太早，或类名不是 SBFloatingDockWindow)";
+            if (dock) {
+                NSInteger budget = 400;
+                UIView *side = TBDockFindSideShaped(dock, 0, &budget);
+                CGRect f = dock.frame;
+                shape = [NSString stringWithFormat:@"窗口=%@ {%.0f,%.0f,%.0f,%.0f} 隐藏=%d 竖排=%@ 方向=%ld",
+                         NSStringFromClass(object_getClass(dock)),
+                         f.origin.x, f.origin.y, f.size.width, f.size.height,
+                         dock.hidden ? 1 : 0, side ? @"有" : @"无",
+                         (long)dock.windowScene.interfaceOrientation];
+            }
+            TBLog(@"dock", @"系统浮动 Dock 自检：系统版=%@ 修法=%@ %@",
+                  TBSystemFloatingDockOn() ? @"开" : @"关",
+                  TBool(kFixDockDeferShow) ? @"开" : @"关",
+                  shape);
+        } @catch (__unused NSException *e) {}
+    });
 }
 
 #pragma mark - 控制中心

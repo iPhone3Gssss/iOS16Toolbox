@@ -21,7 +21,7 @@
 // 不带 CFBundleShortVersionString，读不到就退到 1.1.0 —— 之前诊断页显示
 // 「插件版本 1.1.0」就是这么来的。改成一个唯一的编译期常量，主程序 / 设置页
 // / 诊断页都读它，不会再对不上。
-#define TB_VERSION_STRING @"1.9.14"
+#define TB_VERSION_STRING @"1.9.15"
 
 // 设置页要主动发出的一条 Darwin 通知：让桌面立刻重算一次「今天要不要响」。
 #define TB_NOTIFY_WORKDAY_SYNC    @"com.zengyong.ios16toolbox/workdaysync"
@@ -65,6 +65,10 @@
 //                     等系统把它摆成底部横条再显示。竖屏回桌面不受影响。
 //   1.9.13 的两个开关（FixDockSnap 改几何 / FixDockDeferShow 压 setHidden:）已作废：
 //   两份真机日志证明那两个 hook 从未被调用过，画面与 1.9.12 完全一致。
+// ★ 1.9.15：修法本身没换，只补取证 —— 1.9.14 回传的日志里 dock 一行都没有，
+//   分不清「开关没开」和「闸门没被调用」。现在手势 getter 里会无条件留一条
+//   60 秒一次的「上滑判定到达（系统版=? 修法=?）」，启动 4 秒后还会写一次
+//   「系统浮动 Dock 自检」；诊断报告也新增了「悬浮 Dock」一节直接列出三个开关值。
 #define kFixDockDeferShow    @"FixDockDeferShow"
 //   偏好 plist 里可能还留着 FixDockSnap 的旧值，但已经没有任何代码读它。
 // ★ 1.4.0：kFloatingDock / kRecentCount 已删除（浮动 Dock 与最近使用图标功能移除）。

@@ -72,7 +72,7 @@ static NSArray<NSString *> *TBDockForegroundNotificationNames(void) {
 // 启动熔断记录（卸载脚本会一起删掉）
 #define TB_DOCK_GUARD_PATH @"/var/mobile/Library/Preferences/com.zengyong.ios16toolbox.dockguard.plist"
 #define TB_DOCK_APPROVAL_PATH @"/var/mobile/Library/Preferences/com.zengyong.ios16toolbox.dockapproval.plist"
-#define TB_DOCK_APPROVAL_VERSION @"1.9.14-dock-side-hide"
+#define TB_DOCK_APPROVAL_VERSION @"1.9.15-dock-side-hide"
 #define TB_DOCK_OVERLAY_HEIGHT 96.0
 // 找宿主时最多向上找几层。iOS 16 的图标层比想象中深
 // （Dock → Dock 容器 → 图标列表 → 页面 → 根文件夹 → 桌面视图 → 窗口根视图 → 窗口），
