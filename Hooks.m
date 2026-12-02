@@ -104,8 +104,10 @@ static void tb_homeGrabberLayout(id self, SEL _cmd) {
 
 #pragma mark - Dock
 
-// 1.9.9 只读取证（定义在「系统自带的 iPad 浮动 Dock」那一段里）。
-static void TBDockProbeGeometrySequence(void);
+// 1.9.9 起的只读取证（定义在「系统自带的 iPad 浮动 Dock」那一段里）。
+// 1.9.11 把入口改名成 TBDockProbeArm，多带一个「这次是被谁引爆的」参数 ——
+// 两份真机日志（1.9.9 / 1.9.10）都只拍到注销后的静止态，必须先看清引爆点到底有没有到。
+static void TBDockProbeArm(NSString *why);
 static void TBDockStartProbeObserver(void);
 
 // ---- 透明 Dock：只在「挂载到窗口」时应用，绝不挂在排版回调里 ----
@@ -137,9 +139,13 @@ static void tb_dockDidMoveToWindow(id self, SEL _cmd) {
         // ★ 1.9.9：只在「改用系统自带 iPad Dock」开着时取证。
         //   Dock 重新挂到窗口的那一刻，正是「App 回桌面」的转场开始，
         //   错位就发生在接下来的 1 秒里。只读 frame，不改任何状态。
+        //   ★ 1.9.11：这条只在「普通 Dock（SBDockView）」上会走；
+        //     开了系统浮动 Dock 之后 SBDockView 根本不存在（真机证据：
+        //     取证日志里 命中=4 全是 SBFloatingDock*，没有 SBDockView），
+        //     所以主力引爆点改挂到手势判定上，见 tb_floatingDockGesturePossible。
         if (TBool(kSystemFloatingDock)) {
             TBDockStartProbeObserver();
-            TBDockProbeGeometrySequence();
+            TBDockProbeArm(@"Dock 重新挂载");
         }
     } @catch (__unused NSException *e) {}
 }
@@ -205,9 +211,20 @@ static BOOL tb_systemFloatingDockSupported(id self, SEL _cmd) {
     return tb_orig_systemFloatingDockSupported ? tb_orig_systemFloatingDockSupported(self, _cmd) : NO;
 }
 
+// ★ 1.9.11：把「取证」挂到这条 getter 上。
+//   两份真机日志（1.9.9 的 07:17、1.9.10 的 07:56）里，采到的帧全都停在
+//   「SpringBoard 启动后 2 秒」这一个时刻，之后一条都没有 —— 说明
+//   UIApplicationDidBecomeActive / UISceneDidActivate 在 App 回桌面时**根本不发**
+//   （SpringBoard 的 UIApplication 状态与普通 App 不同）。
+//   而上滑呼出 Dock 的手势判定一定会查这条 getter，**在转场之前**，
+//   这是唯一能在正确的时刻拍到那几帧的位置。
+//   这里只多一次函数调用（内部自带 1.5 秒节流 + 轮数上限），不改返回值以外的任何东西。
 static BOOL (*tb_orig_floatingDockGesturePossible)(id, SEL);
 static BOOL tb_floatingDockGesturePossible(id self, SEL _cmd) {
-    if (TBSystemFloatingDockOn()) return YES;
+    if (TBSystemFloatingDockOn()) {
+        TBDockProbeArm(@"上滑判定");
+        return YES;
+    }
     return tb_orig_floatingDockGesturePossible ? tb_orig_floatingDockGesturePossible(self, _cmd) : NO;
 }
 
@@ -471,18 +488,33 @@ static void TBDockDumpClassMethodsOnce(void) {
     });
 }
 
-// ---- 几何取证（1.9.10 升级：连图标一起量）----
-// 只看系统 Dock 自己的视图（类名前缀 SBFloatingDock / 普通 Dock 的 SBDockView），
-// 顺带把 Dock 子树里最多 3 个图标视图（SBIconView）也量一遍 ——
-// 用户说的「错位」是**图标**错位，1.9.9 只量了容器，等于没量到症状。
+// ---- 几何取证（1.9.11：窗口清单 + 图标全量 + 可靠引爆点）----
 //
-// 每一条还带 `Δdx,dy`：layout.frame（布局目标）与 presentationLayer.frame（屏幕实际）
-// 的差。这是 1.2.13 用过、也是唯一能区分「布局算错」和「动画没走完」的判据：
-//   · 布局目标本身就错 → 每一帧的 {} 都是错的，Δ 很小；
-//   · 动画没走完     → {} 对，但 Δ 明显不为 0。
-static NSInteger gTBDockProbeRuns = 0;          // 本会话最多采 10 轮
-static CFAbsoluteTime gTBDockProbeLastAt = 0;   // 2.5 秒节流，避免连续触发刷屏
+// 1.9.10 那份日志暴露了两件事，这一版就是针对这两件事改的：
+//
+//   ① **引爆点根本没响**。8 帧（+0.00 / 0.06 / 0.14 / 0.25 / 0.40 / 0.60 / 0.90 / 1.35s）
+//      数值完全一致，全是 方向=1（竖屏）、窗口 390x844，而且全部落在
+//      `07:56:18.28 ~ 07:56:19.57` —— 就是注销（07:56:16.62）之后 2 秒。
+//      此后到导出日志（07:56:48）之间一条都没有。结论：SpringBoard 里
+//      UIApplicationDidBecomeActive / UISceneDidActivate 在「App 回桌面」时不发。
+//      → 主力引爆点改挂到 `-isFloatingDockGesturePossible`（手势判定，转场之前），
+//        `SBDockView -didMoveToWindow` 与两条通知保留作备份，每条都带来源标签。
+//
+//   ② **量到的可能不是屏幕上那一棵**。`SBFloatingDockWindow{0,0,390,844}a1.00H`
+//      一直 hidden=YES，而 Dock 明明可见。所以每轮第一帧先打一份「窗口清单」
+//      （类名 / 矩形 / hidden / alpha / windowLevel / 是否 key），
+//      并在每帧带上「这棵 Dock 属于哪个窗口、那个窗口 hidden 与否」。
+//
+// 图标从「最多 3 个」放宽到 8 个：4 个固定图标 + 最近使用，能直接看出
+// 建议块在这一帧到底有没有内容 —— 这是判断「胶囊宽度前后不一致」的唯一依据。
+//
+// 每一条仍带 `Δdx,dy`（layer.frame vs presentationLayer.frame）：
+//   · 布局目标本身就错 → 每帧的 {} 都错、Δ 很小；
+//   · 动画没走完     → {} 对、但 Δ 明显不为 0。
+static NSInteger gTBDockProbeRuns = 0;          // 本会话最多采 8 轮（控日志体积：96KB 上限）
+static CFAbsoluteTime gTBDockProbeLastAt = 0;   // 1.5 秒节流，避免手势里连发
 static CFAbsoluteTime gTBDockProbeSkipAt = 0;   // 「跳过」这条日志自身的节流
+static BOOL gTBDockProbeWindowDumped = NO;      // 窗口清单每进程只打一次
 
 static void TBDockCollectDockViews(UIView *view, NSMutableArray<UIView *> *out,
                                    NSInteger depth, NSInteger *budget) {
@@ -497,11 +529,12 @@ static void TBDockCollectDockViews(UIView *view, NSMutableArray<UIView *> *out,
     }
 }
 
-// 只在一个 Dock 子树里找图标视图，最多 3 个。不遍历整个窗口 ——
-// 桌面上的 App 图标有几十个，全扫既慢又没意义。
+// 只在一个 Dock 子树里找图标视图，最多 8 个（1.9.11 从 3 放宽）——
+// 4 个固定图标 + 最多 3 个最近使用，正好能看出建议块这一帧有没有内容。
+// 不遍历整个窗口 —— 桌面上的 App 图标有几十个，全扫既慢又没意义。
 static void TBDockCollectIconViews(UIView *view, NSMutableArray<UIView *> *out,
                                    NSInteger depth, NSInteger *budget) {
-    if (!view || depth > 8 || *budget <= 0 || out.count >= 3) return;
+    if (!view || depth > 8 || *budget <= 0 || out.count >= 8) return;
     (*budget)--;
     NSString *name = NSStringFromClass(object_getClass(view));
     if ([name containsString:@"IconView"] && ![name containsString:@"Image"]) {
@@ -547,7 +580,31 @@ static void TBDockSnapshotDockGeometry(NSString *stage) {
             }
         }
         if (!key) key = windows.firstObject;
-        if (!key) return;
+
+        // 每进程只打一次：屏幕上到底有几个窗口、哪个是 key、谁 hidden。
+        // 1.9.10 的日志里 SBFloatingDockWindow 一直 hidden=YES，必须先弄清这件事。
+        if (windows.count && !gTBDockProbeWindowDumped) {
+            gTBDockProbeWindowDumped = YES;
+            NSMutableString *inventory = [NSMutableString string];
+            NSInteger count = 0;
+            for (UIWindow *window in windows) {
+                if (count >= 6) break;
+                [inventory appendFormat:@"%@{%.0f,%.0f,%.0f,%.0f}h%d a%.2f lvl%.0f%@ ",
+                 NSStringFromClass(object_getClass(window)),
+                 window.frame.origin.x, window.frame.origin.y,
+                 window.frame.size.width, window.frame.size.height,
+                 window.hidden ? 1 : 0, (double)window.alpha, (double)window.windowLevel,
+                 window.isKeyWindow ? @"K" : @""];
+                count++;
+            }
+            TBLog(@"dock", @"取证窗口清单（共 %lu 个）：%@",
+                  (unsigned long)windows.count, count ? inventory : @"(空)");
+        }
+
+        if (!key) {
+            TBLog(@"dock", @"取证几何[%@] 没有可用窗口，跳过", stage);
+            return;
+        }
 
         NSMutableArray<UIView *> *views = [NSMutableArray array];
         NSInteger budget = 700;                   // 节点预算，防止大树上耗时
@@ -558,68 +615,90 @@ static void TBDockSnapshotDockGeometry(NSString *stage) {
         NSMutableString *detail = [NSMutableString string];
         NSInteger shown = 0;
         for (UIView *view in views) {
-            if (shown >= 8) break;
+            if (shown >= 5) break;                    // 5 个容器就够看清层级，多打只占日志
             TBDockAppendView(view, key, detail);
             shown++;
         }
 
-        // 图标：从第一个「带图标子视图」的 Dock 视图里取，最多 3 个。
+        // 图标：从第一个「带图标子视图」的 Dock 视图里取，最多 8 个。
         NSMutableArray<UIView *> *icons = [NSMutableArray array];
         for (UIView *view in views) {
-            NSInteger iconBudget = 120;
+            NSInteger iconBudget = 200;
             TBDockCollectIconViews(view, icons, 0, &iconBudget);
-            if (icons.count >= 3) break;
+            if (icons.count >= 8) break;
         }
         for (UIView *icon in icons) {
             TBDockAppendView(icon, key, detail);
         }
 
-        TBLog(@"dock", @"取证几何[%@] 方向=%ld 窗口=%.0fx%.0f 透明Dock=%d 隐藏横条=%d 命中=%lu 图标=%lu %@",
+        // 这棵 Dock 到底挂在哪个窗口上、那个窗口是不是 hidden ——
+        // 用来判断「我们量的这棵树」是不是屏幕上那一棵。
+        NSString *owner = @"-";
+        if (views.count) {
+            UIWindow *own = views.firstObject.window;
+            owner = own ? [NSString stringWithFormat:@"%@h%d",
+                           NSStringFromClass(object_getClass(own)), own.hidden ? 1 : 0]
+                        : @"(无窗口)";
+        }
+
+        TBLog(@"dock", @"取证几何[%@] 方向=%ld 窗口=%.0fx%.0f 透明Dock=%d 隐藏横条=%d 归属=%@ 命中=%lu 图标=%lu %@",
               stage,
               (long)key.windowScene.interfaceOrientation,
               key.bounds.size.width, key.bounds.size.height,
               TBool(kTransparentDock) ? 1 : 0,
               TBool(kHideHomeBar) ? 1 : 0,
+              owner,
               (unsigned long)views.count,
               (unsigned long)icons.count,
               shown ? detail : @"(没有系统 Dock 视图)");
     } @catch (__unused NSException *e) {}
 }
 
-static void TBDockProbeGeometrySequence(void) {
+// 引爆入口。每条引爆路径都带上来源名，日志里一眼能看出「这一次是谁叫醒的」。
+// 1.9.11 的主力来源是 `上滑判定`（-isFloatingDockGesturePossible），它在转场之前；
+// 其余三条（Dock 重新挂载 / 应用激活 / 场景激活）只作备份。
+static void TBDockProbeArm(NSString *why) {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            TBDockProbeArm(why);
+        });
+        return;
+    }
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    BOOL overLimit = (gTBDockProbeRuns >= 10);
-    BOOL throttled = (gTBDockProbeLastAt > 0 && (now - gTBDockProbeLastAt) < 2.5);
+    BOOL overLimit = (gTBDockProbeRuns >= 8);
+    BOOL throttled = (gTBDockProbeLastAt > 0 && (now - gTBDockProbeLastAt) < 1.5);
     if (overLimit || throttled) {
         // 以前被跳过时一行都不写，看日志的人无法判断「到底有没有触发」。
         // 这里补一行，但自己再节流 10 秒，避免连发时刷屏。
         if (now - gTBDockProbeSkipAt > 10.0) {
             gTBDockProbeSkipAt = now;
             TBLog(@"dock", @"取证几何：跳过（%@，已采 %ld 轮）",
-                  overLimit ? @"已达本轮上限 10" : @"距上一轮不足 2.5 秒",
+                  overLimit ? @"已达本轮上限 8" : @"距上一轮不足 1.5 秒",
                   (long)gTBDockProbeRuns);
         }
         return;
     }
     gTBDockProbeLastAt = now;
     gTBDockProbeRuns++;
+    TBLog(@"dock", @"取证开始[%@] 第 %ld 轮，共 9 帧",
+          why, (long)gTBDockProbeRuns);
 
-    // 一次性阶梯采样（不是常驻定时器）：错位若发生在转场里，应该落在这 1.4 秒内。
-    // 1.9.9 只采 5 帧且第一个点在 +0.00s，转场那一两帧容易漏；这里加密前段。
-    NSArray<NSNumber *> *delays = @[@0.0, @0.06, @0.14, @0.25, @0.40, @0.60, @0.90, @1.35];
+    // 一次性阶梯采样（不是常驻定时器）。引爆点在转场之前，所以前段要更密：
+    // 错位如果真的存在，应该落在第一个 0.5 秒里。
+    NSArray<NSNumber *> *delays = @[@0.0, @0.05, @0.12, @0.20, @0.30, @0.45, @0.65, @0.95, @1.40];
+    NSString *label = why ?: @"采样";
     for (NSNumber *number in delays) {
         double sec = number.doubleValue;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(sec * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
-            TBDockSnapshotDockGeometry([NSString stringWithFormat:@"转场+%.2fs", sec]);
+            TBDockSnapshotDockGeometry([NSString stringWithFormat:@"%@+%.2fs", label, sec]);
         });
     }
 }
 
-// 引爆点之二：回到桌面。
-// 1.9.9 只观察了 UIApplicationDidBecomeActive。那一条在真机上不一定每次都发
-// （SpringBoard 自己的 UIApplication 状态与 App 不同），1.9.9 的日志里就
-// 一轮转场都没采到。1.9.10 同时观察场景激活，两条中任一条到都算。
+// 备份引爆点：通知派。
+// 两份真机日志已经证明：这两条通知在「App 回桌面」时根本不发（帧全停在注销后 2 秒）。
+// 保留它们只是为了让「注销 / 启动」这一类时刻也能留一份基线，不作为主力。
 // 全是普通通知观察，不是 hook，也不改任何状态。
 static NSMutableArray *gTBDockProbeObservers = nil;
 
@@ -633,12 +712,14 @@ static void TBDockStartProbeObserver(void) {
                                     @"UISceneDidActivateNotification" ];
     for (NSString *name in names) {
         @try {
+            // 标签用短名，日志行才不会太长；两个名字各对应一条来源。
+            NSString *label = [name containsString:@"Scene"] ? @"场景激活" : @"应用激活";
             id token = [[NSNotificationCenter defaultCenter]
                 addObserverForName:name
                             object:nil
                              queue:[NSOperationQueue mainQueue]
                         usingBlock:^(__unused NSNotification *note) {
-                if (TBool(kSystemFloatingDock)) TBDockProbeGeometrySequence();
+                if (TBool(kSystemFloatingDock)) TBDockProbeArm(label);
             }];
             if (token) [gTBDockProbeObservers addObject:token];
         } @catch (__unused NSException *e) {}
