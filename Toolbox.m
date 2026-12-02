@@ -18,32 +18,7 @@
 #include <sys/stat.h>
 #include <time.h>
 
-// Safari 拦到一次补全时发给桌面的 Darwin 通知（见文件后部 TBNoteSafariBlocked）
-#define TB_SAFARI_HIT @"com.zengyong.ios16toolbox/safarihit"
-// Safari 把「能不能读到开关、走哪条通道」也通过通知名报给桌面（它写不了盘）
-#define TB_SAFARI_DIAG_PREFIX @"com.zengyong.ios16toolbox/safaridiag/"
-// Safari 装了几项 hook（0~40 按通知名编码）
-#define TB_SAFARI_HOOKSP  @"com.zengyong.ios16toolbox/hooks/"
-// 1.2.3：分层接管数（Safari 写不了盘，「哪一层装到了什么」只能靠通知带出来）
-#define TB_SAFARI_LAYERP  @"com.zengyong.ios16toolbox/layer/"
-// 1.7.0：温控服务（thermalmonitord）里的专用 dylib 报「装了几项」。
-// 守护进程是 root，往 /var/mobile 写文件会把属主改成 root、反而弄坏别人的日志，
-// 所以它一个字节都不写，只发这条通知，由桌面记进 status.plist。
-#define TB_THERMAL_HOOKSP @"com.zengyong.ios16toolbox/thermal/"
-
 #pragma mark - 进程判定
-
-NSString *TBProcessName(void) {
-    static NSString *cached = nil;
-    if (cached) return cached;
-    @try {
-        NSString *name = [[NSProcessInfo processInfo] processName];
-        cached = name.length ? name : @"unknown";
-    } @catch (__unused NSException *e) {
-        cached = @"unknown";
-    }
-    return cached;
-}
 
 BOOL TBIsSpringBoard(void) {
     static int cached = -1;
@@ -97,277 +72,6 @@ BOOL TBIsSafari(void) {
     return cached == 1;
 }
 
-#pragma mark - 诊断日志
-
-// 所有进程共用的文本日志。为什么要文件而不是 NSLog：
-// NSLog 只能在连着电脑时看，用户自己看不到；而这一套的目的就是让用户
-// 在设置里直接看到「哪个进程装了什么、哪个方法真的被调用了」，
-// 然后一键复制/分享出来。
-//
-// 路径分两份：
-//   · 主日志：桌面 / 设置 / 后台服务直接写；
-//   · Safari 日志：Safari 是沙盒进程，写不了主日志 —— 先试主日志，
-//     失败就写自己 tmp 目录里的 iOS16Toolbox.safari.log，
-//     由 root 的 tbnetd 转发到 ...safari.log，设置页才读得到。
-NSString *TBLogPath(void) {
-    return @"/var/mobile/Library/Preferences/com.zengyong.ios16toolbox.log";
-}
-
-NSString *TBSafariRelayLogPath(void) {
-    return @"/var/mobile/Library/Preferences/com.zengyong.ios16toolbox.safari.log";
-}
-
-static NSString *const kTBLogFallbackName = @"iOS16Toolbox.safari.log";
-static const unsigned long long kTBLogLimit = 96 * 1024;
-
-// 递归锁：日志函数会因为「写失败要不要换路径」这类判断层层调用，
-// 普通 NSLock 在极端情况下会把自己锁死。
-static NSRecursiveLock *TBLogLock(void) {
-    static NSRecursiveLock *lock = nil;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ lock = [[NSRecursiveLock alloc] init]; });
-    return lock;
-}
-
-static NSString *gTBLogActualPath = nil;   // 本进程实际写到哪个文件
-static BOOL gTBLogGiveUp = NO;             // 两条路都写不进去
-static unsigned long long gTBLogBytes = 0;
-
-// ---------------------------------------------------------------------------
-// 日志总开关（1.8.0）
-//
-// 用户要的是「真的能关掉」，不是占位开关。所以关闭之后：
-//   · TBLog / TBLogThrottled 在第一行就返回，不格式化、不写盘、不抢锁；
-//   · Safari 的探针上报（hook 数、分层数、拦截计数、通道诊断）也一并停掉 ——
-//     那才是真正的开销来源：每开一次 Safari 要发几十条 Darwin 通知，
-//     桌面每收到一条就要读一次 + 写一次 status.plist。
-//
-// 不关的东西：TBWriteHookStatus（进程启动时写一次「装了几项」）。
-//   设置页那行「插件状态」完全靠它，用户明确要求保留；一次写盘可以忽略。
-//
-// 读值顺序：偏好文件 → 跨沙盒状态位。缓存进 gTBLogEnabled，
-// 收到开关变更通知时由 TBLoggingInvalidate() 置 -1 重读 —— 切完立即生效。
-// ---------------------------------------------------------------------------
-static id TBReadPrefObjectForLog(NSString *key);
-static NSNumber *TBStateValueForKeyForLog(NSString *key);
-
-static int gTBLogEnabled = -1;             // -1 = 还没读过；0/1 = 已确定
-
-BOOL TBLoggingEnabled(void) {
-    int cached = gTBLogEnabled;
-    if (cached >= 0) return cached == 1;
-
-    // 缺省开：装过旧版本的人升级上来行为完全不变，新装的人也需要诊断能力。
-    BOOL on = YES;
-    @try {
-        id value = TBReadPrefObjectForLog(kEnableLogging);
-        if (!value) value = TBStateValueForKeyForLog(kEnableLogging);
-        if ([value isKindOfClass:[NSNumber class]]) {
-            on = [(NSNumber *)value boolValue];
-        } else if ([value isKindOfClass:[NSString class]]) {
-            NSString *s = [(NSString *)value lowercaseString];
-            on = ([s isEqualToString:@"1"] || [s isEqualToString:@"yes"] || [s isEqualToString:@"true"]);
-        }
-    } @catch (__unused NSException *e) {
-        on = YES;
-    }
-
-    gTBLogEnabled = on ? 1 : 0;
-    return on;
-}
-
-void TBLoggingInvalidate(void) {
-    gTBLogEnabled = -1;
-}
-
-
-static NSString *TBLogStamp(void) {
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    struct tm tmv;
-    localtime_r(&tv.tv_sec, &tmv);
-    return [NSString stringWithFormat:@"%02d:%02d:%02d.%03d",
-            tmv.tm_hour, tmv.tm_min, tmv.tm_sec, (int)(tv.tv_usec / 1000)];
-}
-
-// 追加写。失败返回 NO（沙盒拒绝、磁盘满等），调用方负责换路径或放弃。
-static BOOL TBLogAppend(NSString *path, NSData *data) {
-    if (path.length == 0 || data.length == 0) return NO;
-    NSFileManager *fm = [NSFileManager defaultManager];
-    if (![fm fileExistsAtPath:path]) {
-        NSDictionary *attr = @{ NSFilePosixPermissions: @0644 };
-        if (![fm createFileAtPath:path contents:data attributes:attr]) return NO;
-        return YES;
-    }
-    NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:path];
-    if (!handle) return NO;
-    BOOL ok = NO;
-    @try {
-        [handle seekToEndOfFile];
-        [handle writeData:data];
-        ok = YES;
-    } @catch (__unused NSException *e) {
-        ok = NO;
-    }
-    @try { [handle closeFile]; } @catch (__unused NSException *e) {}
-    return ok;
-}
-
-// 磁盘上这份日志现在有多大。
-// 1.6.6：以前 gTBLogBytes 只统计「本进程写进去的字节」，每个进程都从 0 起算，
-// 几个进程（桌面 / 设置 / 时钟 / 后台服务）一起往同一个文件追加，
-// 就永远碰不到上限 —— 真机上长到 109KB，比 96KB 的上限还大一截。
-// 首次落盘时按真实文件大小起算，上限才是真的上限。
-static unsigned long long TBLogFileSize(NSString *path) {
-    NSDictionary *attr = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil];
-    id size = [attr isKindOfClass:[NSDictionary class]] ? attr[NSFileSize] : nil;
-    return [size isKindOfClass:[NSNumber class]] ? [size unsignedLongLongValue] : 0;
-}
-
-// 超过上限就把前一半丢掉，只留最近的内容：日志是给用户看的，不能无限长大。
-static void TBLogRotateIfNeeded(NSString *path) {
-    if (gTBLogBytes < kTBLogLimit) return;
-    @try {
-        NSData *all = [NSData dataWithContentsOfFile:path];
-        if (all.length > kTBLogLimit) {
-            NSUInteger keep = kTBLogLimit / 2;
-            NSUInteger start = all.length > keep ? all.length - keep : 0;
-            const uint8_t *bytes = (const uint8_t *)all.bytes;
-
-            // ★ 1.2.6：从「整行」开始留，绝不按字节硬切。
-            //   以前直接 subdata(末尾一半)，切点经常落在一个汉字的多字节序列中间，
-            //   于是文件开头就是非法 UTF-8 → 设置页整份日志 UTF-8 解码失败、
-            //   退化成 Latin-1 显示 —— 用户看到的就是满屏「æ­¤...」这种乱码。
-            NSUInteger lineStart = start;
-            while (lineStart < all.length && bytes[lineStart] != '\n') lineStart++;
-            if (lineStart < all.length) {
-                start = lineStart + 1;                 // 跳过换行，从下一行开头算
-            } else {
-                // 极端情况：末尾一半里一个换行都没有。退回到「跳过一个字符的续字节」，
-                // 至少不会把多字节字符切断。
-                start = all.length > keep ? all.length - keep : 0;
-                while (start < all.length && (bytes[start] & 0xC0) == 0x80) start++;
-            }
-            if (start >= all.length) start = 0;        // 保底：宁可留着，不要写空文件
-
-            NSData *tail = [all subdataWithRange:NSMakeRange(start, all.length - start)];
-            [tail writeToFile:path atomically:YES];
-            gTBLogBytes = tail.length;
-        } else {
-            gTBLogBytes = all.length;
-        }
-    } @catch (__unused NSException *e) {}
-}
-
-void TBLog(NSString *tag, NSString *format, ...) {
-    if (format.length == 0) return;
-    // 1.8.0：日志总开关关着时第一行就返回 —— 不格式化、不建锁、不碰磁盘。
-    if (!TBLoggingEnabled()) return;
-
-    NSString *message = nil;
-    @try {
-        va_list args;
-        va_start(args, format);
-        message = [[NSString alloc] initWithFormat:format arguments:args];
-        va_end(args);
-    } @catch (__unused NSException *e) {
-        return;
-    }
-    if (message.length == 0) return;
-
-    NSString *line = [NSString stringWithFormat:@"%@ [%@] %@ | %@\n",
-                      TBLogStamp(), TBProcessName(), tag.length ? tag : @"-", message];
-    NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
-    if (!data) return;
-
-    NSRecursiveLock *lock = TBLogLock();
-    [lock lock];
-    @try {
-        if (gTBLogGiveUp) return;
-
-        if (!gTBLogActualPath) {
-            if (TBLogAppend(TBLogPath(), data)) {
-                gTBLogActualPath = TBLogPath();
-                // 按磁盘上的真实大小起算，往上加才可能触到上限。
-                unsigned long long existing = TBLogFileSize(gTBLogActualPath);
-                gTBLogBytes = existing ? existing : data.length;
-                return;
-            }
-            // 写不进主日志的进程（沙盒 App）走这条：写到自己的 tmp，等 tbnetd 转发。
-            // 1.2.2 起不再要求「认得出是 Safari」才兜底：只要主日志写不进去就兜底。
-            // 之前是先判 TBIsSafari() 再兜底，一旦进程判定出错，日志就地蒸发，
-            // 于是「没注入」和「注入了但写不进去」在诊断页上完全无法区分。
-            {
-                NSString *fallback = [NSTemporaryDirectory() stringByAppendingPathComponent:kTBLogFallbackName];
-                if (TBLogAppend(fallback, data)) {
-                    gTBLogActualPath = fallback;
-                    unsigned long long existing = TBLogFileSize(gTBLogActualPath);
-                    gTBLogBytes = existing ? existing : data.length;
-                    return;
-                }
-            }
-            gTBLogGiveUp = YES;
-            return;
-        }
-
-        if (TBLogAppend(gTBLogActualPath, data)) {
-            gTBLogBytes += data.length;
-            TBLogRotateIfNeeded(gTBLogActualPath);
-        }
-    } @catch (__unused NSException *e) {
-        // 日志永远不该影响功能
-    } @finally {
-        [lock unlock];
-    }
-}
-
-// 同一 key 的日志在 interval 秒内只写一次。hook 级的调用追踪必须节流，
-// 否则用户打几个字就能把日志刷爆。
-void TBLogThrottled(NSString *tag, NSString *key, double interval,
-                    NSString *format, ...) {
-    if (format.length == 0) return;
-    // 1.8.0：这里也先挡一道，省掉节流表的字典查找。
-    if (!TBLoggingEnabled()) return;
-
-    static NSMutableDictionary<NSString *, NSNumber *> *stamps = nil;
-    static NSLock *stampLock = nil;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        stamps = [NSMutableDictionary dictionary];
-        stampLock = [[NSLock alloc] init];
-    });
-
-    NSString *ident = key.length ? key : format;
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-
-    [stampLock lock];
-    BOOL allow = NO;
-    @try {
-        NSNumber *last = stamps[ident];
-        if (!last || now - last.doubleValue >= interval) {
-            allow = YES;
-            if (stamps.count > 64) [stamps removeAllObjects];   // 防止无限增长
-            stamps[ident] = @(now);
-        }
-    } @catch (__unused NSException *e) {
-        allow = YES;
-    } @finally {
-        [stampLock unlock];
-    }
-    if (!allow) return;
-
-    NSString *message = nil;
-    @try {
-        va_list args;
-        va_start(args, format);
-        message = [[NSString alloc] initWithFormat:format arguments:args];
-        va_end(args);
-    } @catch (__unused NSException *e) {
-        return;
-    }
-    if (message.length) TBLog(tag, @"%@", message);
-}
-
 #pragma mark - 偏好读取
 
 // ★ 这一节 1.2.1 重写过，原因是一个「看着诡异、其实是必然」的 bug：
@@ -406,9 +110,6 @@ void TBPreferencesInvalidate(void) {
     gTBLastSync = 0;
     // 1.2.3：开关一变，通知通道也要立刻重读，否则 Safari 会拿着上一秒的值。
     TBStateInvalidate();
-    // 1.8.0：日志总开关也走这里。拨完开关下一次 TBLog 就会重读，
-    // 不需要注销、不需要重启进程 —— 这是「真开关」的最低要求。
-    TBLoggingInvalidate();
 }
 
 // 通道含义：0=没读到 1=CFPreferences 2=任意用户 3=直读 plist
@@ -468,10 +169,6 @@ static void TBStateInvalidate(void) {
     gTBStateReadAt = 0;
 }
 
-BOOL TBStateChannelValid(void) {
-    return gTBStateValid ? YES : NO;
-}
-
 static BOOL TBStateTokenReady(void) {
     if (gTBStateToken > 0) return YES;
     if (gTBStateTokenTried) return NO;
@@ -514,18 +211,6 @@ static NSNumber *TBStateValueForKey(NSString *key) {
         }
     }
     return nil;
-}
-
-// 日志开关专用的两个读取包装。为什么不用现成的 TBReadPrefObject：
-// 那个函数会把「走了哪条通道」写进 gTBPrefChannel，而那个值正是 Safari 诊断
-// 里「通道 N」的来源。日志开关每读一次就把它改一次，会让通道诊断变成噪声。
-static id TBReadPrefObjectForLog(NSString *key) {
-    if (key.length == 0) return nil;
-    return TBPrefFileDictionary()[key];
-}
-
-static NSNumber *TBStateValueForKeyForLog(NSString *key) {
-    return TBStateValueForKey(key);
 }
 
 static bool TBStateValueIsOn(id value) {
@@ -671,18 +356,6 @@ static void TBOnPreferencesChanged(CFNotificationCenterRef center,
     } @catch (__unused NSException *e) {}
 }
 
-// 定义在文件后部（Safari 拦截计数那一段），这里先声明
-static void TBOnSafariHit(CFNotificationCenterRef center, void *observer, CFStringRef name,
-                          const void *object, CFDictionaryRef userInfo);
-static void TBOnSafariDiag(CFNotificationCenterRef center, void *observer, CFStringRef name,
-                           const void *object, CFDictionaryRef userInfo);
-static void TBOnSafariHookCount(CFNotificationCenterRef center, void *observer, CFStringRef name,
-                                const void *object, CFDictionaryRef userInfo);
-static void TBOnSafariLayerCount(CFNotificationCenterRef center, void *observer, CFStringRef name,
-                                 const void *object, CFDictionaryRef userInfo);
-static void TBOnThermalDaemonCount(CFNotificationCenterRef center, void *observer, CFStringRef name,
-                                   const void *object, CFDictionaryRef userInfo);
-
 void TBStartObservingPreferences(void) {
     @try {
         CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
@@ -692,75 +365,6 @@ void TBStartObservingPreferences(void) {
                                         NULL,
                                         CFNotificationSuspensionBehaviorDeliverImmediately);
     } @catch (__unused NSException *e) {}
-
-    // 只有桌面需要替 Safari 记账（Safari 自己写不了盘）。
-    if (TBIsSpringBoard()) {
-        @try {
-            CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
-                                            NULL,
-                                            TBOnSafariHit,
-                                            (__bridge CFStringRef)TB_SAFARI_HIT,
-                                            NULL,
-                                            CFNotificationSuspensionBehaviorDeliverImmediately);
-
-            // 诊断名只有 (通道 × 开关) 这几种组合，全部预先注册。
-            //
-            // ★ 1.2.4 修正：这里原来只到 3（通道 0~3），而 1.2.3 新增的
-            //   4（跨沙盒通知通道）和 5（沙盒兜底）恰好就是 Safari 真正会走的
-            //   两条 —— 于是 1.2.3 里 Safari 报上来的诊断全被丢弃，状态文件里
-            //   一直留着 1.2.2 时代的旧记录「通道 0 · 关」。诊断页因此显示
-            //   「这一项不生效」，而实际上「已拦截 N 次」已经大于 0。
-            //   注册必须覆盖 0~5，少一个通道就少一半真相。
-            for (int channel = 0; channel <= 5; channel++) {
-                for (int on = 0; on <= 1; on++) {
-                    NSString *name = [NSString stringWithFormat:@"%@%d/%d", TB_SAFARI_DIAG_PREFIX, channel, on];
-                    CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
-                                                    NULL,
-                                                    TBOnSafariDiag,
-                                                    (__bridge CFStringRef)name,
-                                                    NULL,
-                                                    CFNotificationSuspensionBehaviorDeliverImmediately);
-                }
-            }
-
-            // 安装项数（0~40，逐个注册，解析时直接取数字）。
-            for (int n = 0; n <= 40; n++) {
-                NSString *name = [NSString stringWithFormat:@"%@%d", TB_SAFARI_HOOKSP, n];
-                CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
-                                                NULL,
-                                                TBOnSafariHookCount,
-                                                (__bridge CFStringRef)name,
-                                                NULL,
-                                                CFNotificationSuspensionBehaviorDeliverImmediately);
-            }
-
-            // 1.2.3：分层接管数。Safari 写不了盘，日志和 status.plist 都拿不到，
-            // 所以「哪一层装到了多少」只能这样带出来：4 层 × 0~20 项。
-            for (int layer = 0; layer <= 3; layer++) {
-                for (int n = 0; n <= 20; n++) {
-                    NSString *name = [NSString stringWithFormat:@"%@%d/%d", TB_SAFARI_LAYERP, layer, n];
-                    CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
-                                                    NULL,
-                                                    TBOnSafariLayerCount,
-                                                    (__bridge CFStringRef)name,
-                                                    NULL,
-                                                    CFNotificationSuspensionBehaviorDeliverImmediately);
-                }
-            }
-
-            // 1.7.0：温控服务里的专用 dylib 报「接管了哪几项」（位掩码 0~63）。
-            // 只有在开关打开、且温控服务被重启过之后才会有这条记录。
-            for (int n = 0; n <= 63; n++) {
-                NSString *name = [NSString stringWithFormat:@"%@%d", TB_THERMAL_HOOKSP, n];
-                CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
-                                                NULL,
-                                                TBOnThermalDaemonCount,
-                                                (__bridge CFStringRef)name,
-                                                NULL,
-                                                CFNotificationSuspensionBehaviorDeliverImmediately);
-            }
-        } @catch (__unused NSException *e) {}
-    }
 
     // 1.2.3：开机后先发布一次状态，免得 Safari 在 tbnetd 第一轮心跳前启动时
     // 只能拿到兜底值。读不到 plist 的进程调用它是空操作。
@@ -1209,311 +813,6 @@ void TBDockApplyStyle(UIView *dockView) {
             view.alpha = 0.0;
         }
         objc_setAssociatedObject(dockView, kTBDockHiddenViewsKey, targets, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    } @catch (__unused NSException *e) {}
-}
-
-#pragma mark - 诊断状态
-
-NSString *TBHookStatusPath(void) {
-    return @"/var/mobile/Library/Preferences/com.zengyong.ios16toolbox.status.plist";
-}
-
-void TBWriteHookStatus(NSString *process, NSInteger attached, NSInteger total) {
-    if (process.length == 0) return;
-    @try {
-        NSString *path = TBHookStatusPath();
-        NSMutableDictionary *all = [NSMutableDictionary dictionaryWithContentsOfFile:path];
-        if (!all) all = [NSMutableDictionary dictionary];
-        all[process] = @{
-            @"attached": @(attached),
-            @"total": @(total),
-            @"time": @([[NSDate date] timeIntervalSince1970])
-        };
-        [all writeToFile:path atomically:YES];
-    } @catch (__unused NSException *e) {}
-}
-
-// Safari 每次「掐掉一次补全请求」就记一次。
-// 目的只有一个：让用户在设置页能亲眼确认 hook 真的在被系统调用
-// （如果计数一直是 0，说明钩错了位置，或者 Safari 根本没被注入）。
-//
-// ★ 为什么要绕一圈 Darwin 通知：
-//   MobileSafari 是沙盒进程，直接往 /var/mobile/Library/Preferences 写文件
-//   会被沙盒拦掉 —— 这就是以前状态行里从来没有「Safari」这一项的原因。
-//   桌面（SpringBoard）是常驻的、能写盘，所以让 Safari 每秒最多喊一声，
-//   由桌面替它累计并写盘。
-static int gTBSafariBlockedCount = 0;   // 本进程内计数（非 Safari 时直接写盘）
-static int gTBSafariHitCount = 0;       // 桌面侧收到的「Safari 拦到了」次数
-
-static void TBWriteSafariHitCount(int count) {
-    @try {
-        NSString *path = TBHookStatusPath();
-        NSMutableDictionary *all = [NSMutableDictionary dictionaryWithContentsOfFile:path];
-        if (!all) all = [NSMutableDictionary dictionary];
-        all[@"SafariBlocked"] = @{
-            @"count": @(count),
-            @"time": @([[NSDate date] timeIntervalSince1970])
-        };
-        [all writeToFile:path atomically:YES];
-    } @catch (__unused NSException *e) {}
-}
-
-void TBNoteSafariBlocked(void) {
-    TBNoteSafariBlockedNamed(nil);
-}
-
-void TBNoteSafariBlockedNamed(NSString *name) {
-    // ① 日志：每个方法名单独节流（60 秒一次），第一次一定记下来。
-    //    这一行是「到底哪个方法真的被系统调用了」的唯一证据：
-    //    如果日志里一个 hit 都没有，说明钩的方法根本没被调用，换方法而不是换开关。
-    if (name.length) {
-        TBLogThrottled(@"safari", [@"hit:" stringByAppendingString:name], 60.0,
-                       @"已接管并拦截 -%@", name);
-    }
-
-    // ② 计数上报：每秒最多一次，避免打字时刷屏。
-    //    1.8.0：日志总开关关着就不报。这个计数纯粹是给人看的，
-    //    hook 本身照常拦截，功能一点都不受影响。
-    if (!TBLoggingEnabled()) return;
-
-    static CFAbsoluteTime lastPost = 0;
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (now - lastPost < 1.0) return;
-    lastPost = now;
-
-    if (TBIsSafari()) {
-        @try {
-            CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
-                                                 (__bridge CFStringRef)TB_SAFARI_HIT,
-                                                 NULL, NULL, true);
-        } @catch (__unused NSException *e) {}
-        return;
-    }
-
-    // 其它进程（目前只有维护脚本会用到）沿用直接写盘。
-    int count = __sync_add_and_fetch(&gTBSafariBlockedCount, 1);
-    TBWriteSafariHitCount(count);
-}
-
-// 桌面侧：收到 Safari 的自检结果 → 写进状态文件，设置页据此提示。
-static void TBOnSafariDiag(CFNotificationCenterRef center, void *observer, CFStringRef name,
-                           const void *object, CFDictionaryRef userInfo) {
-    if (!TBLoggingEnabled()) return;   // 1.8.0
-    @try {
-        NSString *full = (__bridge NSString *)name;
-        // 1.2.1 这里用 lastPathComponent 再 split，只能拿到「1」，
-        // parts.count 永远是 1 → 整段诊断被静默丢掉。改成先剥前缀再 split。
-        if (full.length <= TB_SAFARI_DIAG_PREFIX.length) return;
-        NSString *tail = [full substringFromIndex:TB_SAFARI_DIAG_PREFIX.length];
-        NSArray *parts = [tail componentsSeparatedByString:@"/"];
-        if (parts.count != 2) return;
-        int channel = [parts[0] intValue];
-        BOOL on = [parts[1] boolValue];
-
-        NSString *path = TBHookStatusPath();
-        NSMutableDictionary *all = [NSMutableDictionary dictionaryWithContentsOfFile:path];
-        if (!all) all = [NSMutableDictionary dictionary];
-        // time 一定要写：没有时间戳的「通道 0」既可能是刚刚读到的，
-        // 也可能是几天前留下的旧记录 —— 这两种情况结论完全相反。
-        all[@"SafariPref"] = @{ @"on": @(on),
-                                @"channel": @(channel),
-                                @"time": @([[NSDate date] timeIntervalSince1970]) };
-        [all writeToFile:path atomically:YES];
-    } @catch (__unused NSException *e) {}
-}
-
-void TBNoteSafariPrefState(int channel, BOOL on) {
-    // 1.8.0：日志关着就不报「Safari 走哪条通道」。这是纯诊断信息，
-    // 不影响功能（开关值本身走的是另一条通道，照常工作）。
-    if (!TBLoggingEnabled()) return;
-    @try {
-        if (TBIsSafari()) {
-            NSString *name = [NSString stringWithFormat:@"%@%d/%d", TB_SAFARI_DIAG_PREFIX,
-                              channel, on ? 1 : 0];
-            CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
-                                                 (__bridge CFStringRef)name, NULL, NULL, true);
-            return;
-        }
-        NSString *path = TBHookStatusPath();
-        NSMutableDictionary *all = [NSMutableDictionary dictionaryWithContentsOfFile:path];
-        if (!all) all = [NSMutableDictionary dictionary];
-        all[@"SafariPref"] = @{ @"on": @(on),
-                                @"channel": @(channel),
-                                @"time": @([[NSDate date] timeIntervalSince1970]) };
-        [all writeToFile:path atomically:YES];
-    } @catch (__unused NSException *e) {}
-}
-
-// 桌面侧：收到 Safari 的「拦到了」→ 累计 → 每 5 次落一次盘。
-static void TBOnSafariHit(CFNotificationCenterRef center,
-                          void *observer,
-                          CFStringRef name,
-                          const void *object,
-                          CFDictionaryRef userInfo) {
-    if (!TBLoggingEnabled()) return;   // 1.8.0：日志关着就不累计「拦截了几次」
-    int count = __sync_add_and_fetch(&gTBSafariHitCount, 1);
-    if (count != 1 && (count % 5) != 0) return;   // 第一次立刻落盘，之后每 5 次一次
-    TBWriteSafariHitCount(count);
-}
-
-#pragma mark - Safari 诊断上报
-
-void TBNoteSafariHookCount(NSInteger count) {
-    // 1.8.0：日志总开关关着就整条链路静默 —— 这才是「日志探针」真正的开销：
-    // 每开一次 Safari 要按 18→35 报十几条 Darwin 通知，桌面每条都要读+写一次状态文件。
-    if (!TBLoggingEnabled()) return;
-    if (count < 0) count = 0;
-    if (count > 40) count = 40;      // 超过 40 就按 40 报（只有「有没有装到东西」有意义）
-
-    // 安装会重试很多轮，数值没变就不重复报，避免把桌面日志刷满。
-    static NSInteger lastPosted = -1;
-    if (count == lastPosted) return;
-    lastPosted = count;
-
-    @try {
-        NSString *name = [NSString stringWithFormat:@"%@%ld", TB_SAFARI_HOOKSP, (long)count];
-        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
-                                             (__bridge CFStringRef)name, NULL, NULL, true);
-    } @catch (__unused NSException *e) {}
-}
-
-// 桌面：Safari 报「这一轮装了几项 hook」。
-static void TBOnSafariHookCount(CFNotificationCenterRef center, void *observer, CFStringRef name,
-                                const void *object, CFDictionaryRef userInfo) {
-    // 1.8.0：日志关着时，即使还有残留的旧 Safari 进程在发通知，也一律不记账、不写盘。
-    if (!TBLoggingEnabled()) return;
-    @try {
-        NSString *full = (__bridge NSString *)name;
-        NSString *tail = [full substringFromIndex:
-                          MIN((NSUInteger)TB_SAFARI_HOOKSP.length, full.length)];
-        NSInteger count = [tail integerValue];
-
-        // 日志只写「装完之后」的那一个数字。
-        // Safari 是按需分批装 hook 的：18→19→…→35，每装一批报一次，
-        // 直接写就是十几行刷屏（1.6.5 每开一次 Safari 都刷一遍），
-        // 而真正有意义的只有最后一个数字。
-        // 防抖窗口给足 60 秒：Safari 的装配间隔实测 2~10 秒，窗口太短等于没防抖。
-        // 期间又来了新数字就作废这一次，由最后一次自己写。
-        // 状态文件仍然每次都写 —— 诊断页的「读到于」要准，不靠这行日志。
-        static NSUInteger settleToken = 0;
-        settleToken++;
-        NSUInteger myToken = settleToken;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60.0 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            if (myToken != settleToken) return;      // 又来新数字了，交给它写
-            if (count > 0) {
-                TBLog(@"safari", @"Safari 报告已接管 %ld 项 hook", (long)count);
-            } else {
-                TBLog(@"safari", @"Safari 报告接管 0 项 —— 插件在，但一个类都没匹配上");
-            }
-        });
-        NSString *path = TBHookStatusPath();
-        NSMutableDictionary *all = [NSMutableDictionary dictionaryWithContentsOfFile:path];
-        if (!all) all = [NSMutableDictionary dictionary];
-
-        // 1.2.3：保留原来的「第一次有回应的时间」。1.2.2 里这里直接覆盖整条记录，
-        // 而桌面的 alive 回调又会把 hooks 抹成 0 —— 诊断页于是显示
-        // 「有过回应 · 接管 0 项」，和真实情况（20 项）正好相反。
-        NSDictionary *old = [all[@"SafariAlive"] isKindOfClass:[NSDictionary class]] ? all[@"SafariAlive"] : nil;
-        NSNumber *firstTime = [old[@"time"] isKindOfClass:[NSNumber class]] ? old[@"time"]
-                                                                           : @([[NSDate date] timeIntervalSince1970]);
-        all[@"SafariAlive"] = @{ @"time": firstTime,
-                                 @"hooks": @(count),
-                                 @"updated": @([[NSDate date] timeIntervalSince1970]) };
-        [all writeToFile:path atomically:YES];
-    } @catch (__unused NSException *e) {}
-}
-
-void TBNoteSafariLayerCount(int layer, NSInteger count) {
-    if (!TBLoggingEnabled()) return;   // 1.8.0：日志关着就不报分层数
-    if (layer < 0 || layer > 3) return;
-    if (count < 0) count = 0;
-    if (count > 20) count = 20;      // 只有「这一层有没有装到东西」有意义
-
-    static NSInteger last[4] = { -1, -1, -1, -1 };
-    if (last[layer] == count) return;      // 重试很多轮，数值没变就不重复发
-    last[layer] = count;
-
-    @try {
-        NSString *name = [NSString stringWithFormat:@"%@%d/%ld", TB_SAFARI_LAYERP, layer, (long)count];
-        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
-                                             (__bridge CFStringRef)name, NULL, NULL, true);
-    } @catch (__unused NSException *e) {}
-}
-
-// 桌面：Safari 报某一层装了多少项。
-static void TBOnSafariLayerCount(CFNotificationCenterRef center, void *observer, CFStringRef name,
-                                 const void *object, CFDictionaryRef userInfo) {
-    if (!TBLoggingEnabled()) return;   // 1.8.0：日志关着时不记账、不写盘
-    @try {
-        NSString *full = (__bridge NSString *)name;
-        if (full.length <= TB_SAFARI_LAYERP.length) return;
-        NSString *tail = [full substringFromIndex:TB_SAFARI_LAYERP.length];
-        NSArray *parts = [tail componentsSeparatedByString:@"/"];
-        if (parts.count != 2) return;
-        int layer = [parts[0] intValue];
-        NSInteger count = [parts[1] integerValue];
-        if (layer < 0 || layer > 3) return;
-
-        NSString *path = TBHookStatusPath();
-        NSMutableDictionary *all = [NSMutableDictionary dictionaryWithContentsOfFile:path];
-        if (!all) all = [NSMutableDictionary dictionary];
-        NSMutableDictionary *layers = [all[@"SafariLayers"] isKindOfClass:[NSDictionary class]]
-                                      ? [all[@"SafariLayers"] mutableCopy]
-                                      : [NSMutableDictionary dictionary];
-        layers[[NSString stringWithFormat:@"L%d", layer]] = @(count);
-        all[@"SafariLayers"] = layers;
-        [all writeToFile:path atomically:YES];
-        // 不再往主日志里写一行：这四层每装一项就发一次通知，日志会被刷满。
-        // 数值已经在上面的 SafariLayers 里，诊断页直接读它。
-    } @catch (__unused NSException *e) {}
-}
-
-// 桌面：温控服务里的专用 dylib 报「接管了哪几项」。
-//
-// 这是唯一能证明「不降亮度 / 不降频」真的接管的凭据 —— 用户没有热到降频时
-// 是看不出效果的。所以它报的是位掩码而不是个数：只装上「配置表」那一条时
-// 个数也是 1，看上去像成功，实际上降频没关；分项列出来才分得清。
-static NSString *TBThermalItemName(NSInteger bit) {
-    switch (bit) {
-        case 0:  return @"背光表（不再越热越暗）";
-        case 1:  return @"温控决策（模拟正常温度）";
-        case 2:  return @"温控决策（不执行降温动作）";
-        case 3:  return @"温控决策（不模拟轻度过热）";
-        case 4:  return @"温控决策（不上报功率遥测）";
-        case 5:  return @"温度事件（不再交给上层）";
-        default: return nil;
-    }
-}
-
-static void TBOnThermalDaemonCount(CFNotificationCenterRef center, void *observer, CFStringRef name,
-                                   const void *object, CFDictionaryRef userInfo) {
-    @try {
-        NSString *full = (__bridge NSString *)name;
-        if (full.length <= TB_THERMAL_HOOKSP.length) return;
-        NSInteger mask = [[full substringFromIndex:TB_THERMAL_HOOKSP.length] integerValue];
-        if (mask < 0 || mask > 63) return;
-
-        NSMutableArray *items = [NSMutableArray array];
-        for (NSInteger bit = 0; bit < 6; bit++) {
-            if ((mask & (1 << bit)) == 0) continue;
-            NSString *text = TBThermalItemName(bit);
-            if (text.length) [items addObject:text];
-        }
-
-        NSString *path = TBHookStatusPath();
-        NSMutableDictionary *all = [NSMutableDictionary dictionaryWithContentsOfFile:path];
-        if (!all) all = [NSMutableDictionary dictionary];
-        all[@"ThermalDaemon"] = @{ @"mask": @(mask),
-                                   @"count": @(items.count),
-                                   @"items": items,
-                                   @"time": @([[NSDate date] timeIntervalSince1970]) };
-        [all writeToFile:path atomically:YES];
-
-        // 每次温控服务重启才报一次，不会刷屏。
-        TBLog(@"thermal", @"温控服务（thermalmonitord）已接管 %ld 项：%@",
-              (long)items.count,
-              items.count ? [items componentsJoinedByString:@"、"] : @"一项都没装上");
     } @catch (__unused NSException *e) {}
 }
 
@@ -2099,19 +1398,6 @@ static NSMutableDictionary *gTBWorkdayMiss = nil;
 // 而不是「桌面没跑」，这句话能直接省掉一轮排查。
 static CFAbsoluteTime gTBWorkdayMarkAnnouncedAt = 0;
 
-// 三种「提前返回」每 30 分钟都会被走到一次，每轮都写就成了噪音；
-// 但完全不写，出问题时又没法判断卡在哪一步。折中：结论变了才写一行。
-static void TBWorkdayLogState(NSString *state) {
-    static NSString *last = nil;
-    if (state.length == 0) {          // 传 nil = 这一轮正常跑通了，忘掉上次的结论
-        last = nil;
-        return;
-    }
-    if (last && [last isEqualToString:state]) return;
-    last = state;
-    TBLog(@"workday", @"%@", state);
-}
-
 static BOOL TBWorkdayShouldDropID(NSString *alarmID) {
     if (![alarmID isKindOfClass:[NSString class]] || !alarmID.length) return YES;
     if (!gTBWorkdayMiss) gTBWorkdayMiss = [NSMutableDictionary dictionary];
@@ -2247,8 +1533,6 @@ static NSInteger TBWorkdayAdoptByCommit(NSArray *alarms) {
         if (newest) {
             picked = @[ newest ];
         } else {
-            TBLogThrottled(@"workday", @"adopt-ambiguous", 600.0,
-                           @"工作日闹钟：刚保存时有多条「每个工作日」，认不出是哪一条（本轮未处理）");
             picked = @[];
         }
     }
@@ -2377,9 +1661,6 @@ void TBWorkdayApplyNow(BOOL force) {
         if (!haveAlarms) {
             TBWorkdayRecordStatus(todayKey, todayWorkday, nil, NO, NO, 0, 0,
                                   @"还没读到闹钟列表（会自动重试）");
-            TBWorkdayLogState([NSString stringWithFormat:
-                               @"读不到闹钟列表（manager=%@ · 可读=%@）",
-                               mgr ? @"有" : @"无", available ? @"是" : @"否"]);
             return;
         }
 
@@ -2409,7 +1690,6 @@ void TBWorkdayApplyNow(BOOL force) {
             TBWorkdaySetMutedIDs(muted);
             TBWorkdayRecordStatus(todayKey, todayWorkday, nil, NO, NO, targets.count, 0,
                                   @"开关已关闭，闹钟按周一至周五");
-            TBWorkdayLogState(@"开关未打开：不做自动调整");
             return;
         }
 
@@ -2445,9 +1725,6 @@ void TBWorkdayApplyNow(BOOL force) {
                 ? @"时钟报过勾选，但闹钟上没有标记位（这次保存没带上）"
                 : @"还没有闹钟选择「工作日（含调休）」";
             TBWorkdayRecordStatus(todayKey, todayWorkday, nil, NO, NO, 0, 0, note);
-            TBWorkdayLogState(justAnnounced
-                              ? @"时钟报过勾选，但闹钟上没有标记位（这次保存没带上）"
-                              : @"没有闹钟勾选「工作日（含调休）」：无需调整");
             return;
         }
 
@@ -2528,14 +1805,8 @@ void TBWorkdayApplyNow(BOOL force) {
         TBWorkdayRecordStatus(todayKey, todayWorkday, nextKey, nextWorkday,
                               tomorrowWillRing, matched, changed, note);
 
-        TBWorkdayLogState(nil);   // 正常跑通：清掉上一次的提前返回结论
-        TBLogThrottled(@"workday", @"apply", 120.0,
-                       @"工作日闹钟：今天 %@(%@) · 明天 %@(%@) · 掩码 0x%llx · 匹配 %ld · 改动 %ld",
-                       todayKey, todayWorkday ? @"班" : @"休",
-                       nextKey, nextWorkday ? @"班" : @"休",
-                       (unsigned long long)mask, (long)matched, (long)changed);
     } @catch (__unused NSException *e) {
-        TBLogThrottled(@"workday", @"exception", 3600.0, @"工作日闹钟：执行时抛出异常（已忽略）");
+        // 任何异常都只忽略：闹钟功能绝不能把桌面拖垮。
     } @finally {
         gTBWorkdayApplying = NO;
     }
@@ -2585,8 +1856,6 @@ void TBWorkdayStart(void) {
                                         NULL,
                                         CFNotificationSuspensionBehaviorDeliverImmediately);
     } @catch (__unused NSException *e) {}
-
-    TBLog(@"workday", @"工作日闹钟：25 秒后首次计算，之后每 30 分钟一次");
 
     // 首次稍等：桌面刚起来时与 mobiletimerd 的连接还没建好，
     // tbnetd 也可能才刚开始下载节假日数据。

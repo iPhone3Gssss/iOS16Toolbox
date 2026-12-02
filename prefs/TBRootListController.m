@@ -26,7 +26,6 @@
 
 #import "TBRootListController.h"
 #import "TBNetworkController.h"
-#import "TBLogController.h"
 #import "TBHolidayController.h"
 
 // 只为了拿 TB_VERSION_STRING 和偏好键定义；这里不调用 Toolbox.h 里声明的
@@ -61,12 +60,13 @@ extern char **environ;
 #define kHideUnknownPart    @"HideUnknownPart"
 // 1.0.8 新增
 #define kAntiThermal        @"AntiThermalDim"     // 禁止发热降亮度 / 降温控
+// 1.9.20 新增：隐藏桌面图标文字
+#define kHideIconLabels     @"HideIconLabels"
 
 // 行标识：didSelect 靠它认行，和界面文案完全解耦（改文案也不会点错行）
 // ★ 1.8.0：删掉 TBRowRespring / TBRowRefreshBatt —— 对应的两行已经移除。
 //   导航栏的「注销」不走行标识，直接调 tbRespring:，所以不受影响。
 #define TBRowNetworkApps @"tb_row_networkapps"
-#define TBRowLogs        @"tb_row_logs"
 // 1.6.1：「立即检查一次」改成真的联网取数据；另开一页管数据源
 #define TBRowHolidayFetch @"tb_row_holidayfetch"
 #define TBRowHolidayData  @"tb_row_holidaydata"
@@ -271,58 +271,6 @@ static NSString *TBBatterySummaryCached(BOOL force) {
     return text;
 }
 
-#pragma mark - 运行状态（诊断，一行就够）
-
-// 各进程挂载 hook 后会往这个文件里写一条记录。
-// 用法：看「桌面」这一项 —— 有数字就说明 dylib 注入成功、hook 接管能力就绪。
-static NSString *TBHookStatusLine(void) {
-    @try {
-        NSString *path = @"/var/mobile/Library/Preferences/com.zengyong.ios16toolbox.status.plist";
-        NSDictionary *all = [NSDictionary dictionaryWithContentsOfFile:path];
-        if (![all isKindOfClass:[NSDictionary class]] || all.count == 0) {
-            return @"插件状态：还没有运行记录 —— 注销一次桌面后这里才会出现数字。";
-        }
-        NSInteger springboard = [all[@"SpringBoard"][@"attached"] integerValue];
-        NSInteger prefs = [all[@"Preferences"][@"attached"] integerValue];
-        NSInteger safari = [all[@"Safari"][@"attached"] integerValue];
-        NSInteger safariHits = [all[@"SafariBlocked"][@"count"] integerValue];
-        // 1.7.0：发热降频 / 降亮度改成在温控服务里接管，桌面那份 Thermal 只剩
-        // 「本进程读数」，显示它只会被误解成「温控已经生效」，所以改看这份。
-        NSInteger thermalDaemon = [all[@"ThermalDaemon"][@"count"] integerValue];
-        NSInteger battery = [all[@"Battery"][@"attached"] integerValue];
-        NSInteger parts = [all[@"SystemHealth"][@"attached"] integerValue];
-
-        NSMutableString *line = [NSMutableString stringWithFormat:
-                                 @"插件状态：桌面 %ld 项已接管", (long)springboard];
-        if (prefs > 0)  [line appendFormat:@" · 设置 %ld 项", (long)prefs];
-        if (safari > 0) [line appendFormat:@" · Safari %ld 项", (long)safari];
-        // 这个计数只在「Safari 真的被拦下过一次补全请求」时才出现：
-        // 地址栏输入几个字母再回来看，数字变大就说明钩对了位置。
-        if (safariHits > 0) [line appendFormat:@" · 已拦截网址补全 %ld 次", (long)safariHits];
-        if (thermalDaemon > 0) [line appendFormat:@" · 温控服务 %ld 项", (long)thermalDaemon];
-        if (battery > 0) [line appendFormat:@" · 电池页 %ld 项", (long)battery];
-        if (parts > 0)   [line appendFormat:@" · 部件页 %ld 项", (long)parts];
-
-        // Safari 是沙盒进程：如果它连开关值都读不到（channel = 0），
-        // 那 Safari 里的功能一定不会生效。这里直接点出来，
-        // 免得每次都只能靠「再用一次看看」来猜。
-        NSDictionary *safariPref = all[@"SafariPref"];
-        NSInteger safariChannel = [safariPref isKindOfClass:[NSDictionary class]]
-                                  ? [safariPref[@"channel"] integerValue] : -1;
-        if (safariChannel == 0) {
-            [line appendString:@"\n· Safari 读不到开关值：1.2.3 起应自动切到通知通道，"
-                               @"仍为 0 说明 tbnetd 没在运行。"];
-        } else if (safariChannel == 5) {
-            [line appendString:@"\n· 状态通道尚未就绪，Safari 暂时按「开」处理，几秒后会自动纠正。"];
-        }
-
-        [line appendString:@"（数字为 0 说明对应进程还没加载插件）"];
-        return line;
-    } @catch (__unused NSException *e) {
-        return @"插件状态：读取失败。";
-    }
-}
-
 #pragma mark - 注销桌面
 
 // 优先 sysctl 找到 SpringBoard 的 pid 直接 kill：不需要 fork/exec，
@@ -507,8 +455,7 @@ static NSString *TBRootRefreshStamp(void) {
         // 读取同一份偏好时都靠这两个键定位，属于「写清楚比省事重要」。
         [specifier setProperty:TB_DOMAIN forKey:@"defaults"];
         [specifier setProperty:key forKey:@"key"];
-        // 1.8.0：日志开关的默认值是「开」，其它开关默认「关」。
-        [specifier setProperty:@([key isEqualToString:kEnableLogging]) forKey:@"default"];
+        [specifier setProperty:@NO forKey:@"default"];
         [specifier setProperty:@YES forKey:@"enabled"];
         [specifier setProperty:TB_CHANGED forKey:@"PostNotification"];
         return specifier;
@@ -553,11 +500,7 @@ static NSString *TBRootRefreshStamp(void) {
         on = NO;
     }
 
-    // ★ 1.8.0：日志总开关没设过时默认是「开」。
-    //   必须在这里兜住 —— TBLoggingEnabled() 的缺省值就是 YES，
-    //   如果界面读不到就显示「关」，用户会看到「关着但日志还在写」，这个开关就成了假开关。
-    if (!found && [key isEqualToString:kEnableLogging]) return @YES;
-
+    (void)found;
     return on ? @YES : @NO;
 }
 
@@ -726,13 +669,6 @@ static void TBAppend(NSMutableArray *array, id object) {
 
     if (identifier.length) {
         [tableView deselectRowAtIndexPath:indexPath animated:YES];
-        if ([identifier isEqualToString:TBRowLogs]) {
-            @try {
-                TBLogController *controller = [[TBLogController alloc] init];
-                [self.navigationController pushViewController:controller animated:YES];
-            } @catch (__unused NSException *e) {}
-            return;
-        }
         if ([identifier isEqualToString:TBRowNetworkApps]) {
             @try {
                 TBNetworkController *controller = [[TBNetworkController alloc] init];
@@ -772,8 +708,7 @@ static void TBAppend(NSMutableArray *array, id object) {
 
 - (NSString *)tb_version {
     // 不用 bundle 的 Info.plist：Theos 的 bundle.mk 生成的那份里
-    // CFBundleShortVersionString 要么没有、要么是 "1.0"，
-    // 之前诊断页显示「插件版本 1.1.0」就是这么来的。
+    // CFBundleShortVersionString 要么没有、要么是 "1.0"（旧版曾因此显示错版本）。
     // 统一用编译期常量（Toolbox.h），和 control 里的 Version 一起改。
     return TB_VERSION_STRING;
 }
@@ -845,6 +780,7 @@ static void TBAppend(NSMutableArray *array, id object) {
     TBAppend(list, [self tb_switch:@"禁用 App 资源库" key:kDisableAppLibrary]);
     TBAppend(list, [self tb_switch:@"隐藏底部手势横条" key:kHideHomeBar]);
     TBAppend(list, [self tb_switch:@"透明 Dock" key:kTransparentDock]);
+    TBAppend(list, [self tb_switch:@"隐藏图标文字" key:kHideIconLabels]);
 
     // ---------- 控制中心 ----------
     TBAppend(list, [self tb_group:@"控制中心" footer:nil]);
@@ -890,7 +826,7 @@ static void TBAppend(NSMutableArray *array, id object) {
                                   @"只关「它自己打开的那一次」：锁屏前你自己就开着的，"
                                   @"解锁时不会被动。\n"
                                   @"关掉「低电量提醒」后，20% 和 10% 的那个弹窗不再出现。\n"
-                                  @"两个开关都立即生效，不用注销；日志里搜「低电量」可以确认。"]);
+                                  @"两个开关都立即生效，不用注销。"]);
     TBAppend(list, [self tb_switch:@"锁屏自动开启、解锁自动关闭" key:kAutoLowPowerMode]);
     TBAppend(list, [self tb_switch:@"关闭低电量提醒（20% / 10%）" key:kSilenceLowPowerAlert]);
 
@@ -898,19 +834,12 @@ static void TBAppend(NSMutableArray *array, id object) {
     TBAppend(list, [self tb_group:@"性能" footer:nil]);
     TBAppend(list, [self tb_switch:@"禁止发热降亮度与降频" key:kAntiThermal]);
 
-    // ---------- 诊断 ----------
-    // ★ 1.8.0：新增日志总开关。它必须排在「诊断日志」前面 —— 用户先看到
-    //   「原来日志是可以关的」，再决定要不要点进去看。
-    // ★ 1.8.0：删除了「维护 / 注销桌面」整组（用户要求）。导航栏右上角的
-    //   「注销」按钮仍然保留：它是某些改动生效的最后手段，而且不占列表空间。
-    TBAppend(list, [self tb_group:@"诊断" footer:nil]);
-    TBAppend(list, [self tb_switch:@"启用日志" key:kEnableLogging]);
-    TBAppend(list, [self tb_button:@"诊断日志  ›" action:nil id:TBRowLogs]);
-
     // ---------- 页脚 ----------
-    // ★ 1.8.0：只留「插件状态」这一行。其余说明文字一律去掉。
-    NSString *aboutFooter = TBHookStatusLine();
-    TBAppend(list, [self tb_group:nil footer:aboutFooter]);
+    // ★ 1.9.20：日志与探针已整体删除，这一组只保留版本 / 免责说明。
+    //   导航栏右上角的「注销」按钮仍然保留：某些改动（资源库）需要它才生效。
+    TBAppend(list, [self tb_group:nil footer:@"iOS16Toolbox · by zengyong\n"
+                                          @"只修改运行时显示与系统开关行为，不写入电池、不修改硬件信息。"
+                                          @"在 Sileo 里卸载插件即完全恢复原状。"]);
 
     return list;
 }

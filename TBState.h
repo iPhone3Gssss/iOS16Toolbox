@@ -36,10 +36,8 @@
 #define TB_STATE_BIT_THERMAL     6
 #define TB_STATE_BIT_WIFI        7
 #define TB_STATE_BIT_BT          8
-// 1.8.0：日志总开关。Safari 是沙盒进程，读不到插件 plist，
-// 只能靠这一位知道「用户把日志关了」，从而不再发探针通知。
-// bit 1 与 9~14 仍空闲（1 是 1.4.0 删掉的浮动 Dock 样式）。
-#define TB_STATE_BIT_LOG         9
+// bit 1 与 9~14 空闲（1 是 1.4.0 删掉的浮动 Dock 样式；
+// 9 曾是 1.8.0 的日志开关，1.9.20 删除日志后不再使用）。
 
 // 偏好键名（与 Toolbox.h 的 kXxx 宏必须一致）
 #define TB_STATE_KEY_AUTOFILL    "DisableSafariAutoFill"
@@ -50,7 +48,6 @@
 #define TB_STATE_KEY_THERMAL     "AntiThermalDim"
 #define TB_STATE_KEY_WIFI        "RealWiFiToggle"
 #define TB_STATE_KEY_BT          "RealBluetoothToggle"
-#define TB_STATE_KEY_LOG         "EnableLogging"
 
 // 布尔键 → 位。用一张共性表，发布方和读取方都按它走，
 // 不会出现「一边按 A 打包、另一边按 B 解包」的错位。
@@ -72,7 +69,6 @@ static const TBStateBit kTBStateBoolBits[] = {
     { TB_STATE_KEY_THERMAL,     TB_STATE_BIT_THERMAL     },
     { TB_STATE_KEY_WIFI,        TB_STATE_BIT_WIFI        },
     { TB_STATE_KEY_BT,          TB_STATE_BIT_BT          },
-    { TB_STATE_KEY_LOG,         TB_STATE_BIT_LOG         },
 };
 #define TB_STATE_BOOL_COUNT ((int)(sizeof(kTBStateBoolBits) / sizeof(kTBStateBoolBits[0])))
 

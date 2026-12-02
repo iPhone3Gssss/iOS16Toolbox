@@ -10,14 +10,6 @@
 __attribute__((constructor))
 static void TBInitialize(void) {
     @autoreleasepool {
-        // 这一行是整个诊断体系的起点：日志里能看到哪个进程被注入了。
-        // 如果「诊断日志」里连 Safari 这一行都没有，说明 Safari 进程根本没加载插件，
-        // 那么钩什么都不可能生效 —— 先解决注入问题，不要再猜方法名。
-        @try {
-            TBLog(@"init", @"插件已注入：%@ · iOS %@", TBProcessName(),
-                  [[UIDevice currentDevice] systemVersion]);
-        } @catch (__unused NSException *e) {}
-
         @try {
             TBStartObservingPreferences();
         } @catch (__unused NSException *e) {}

@@ -2,7 +2,7 @@
 //  Toolbox.h  —  iOS16Toolbox 公共头文件
 //
 //  只放「进程无关」的辅助函数：读取偏好、安全 hook、控制中心按钮识别、
-//  Dock 视觉处理、hook 状态记录。
+//  Dock 视觉处理。
 //  所有函数都必须做到「宁可不生效，也绝不崩溃」。
 //
 
@@ -21,7 +21,7 @@
 // 不带 CFBundleShortVersionString，读不到就退到 1.1.0 —— 之前诊断页显示
 // 「插件版本 1.1.0」就是这么来的。改成一个唯一的编译期常量，主程序 / 设置页
 // / 诊断页都读它，不会再对不上。
-#define TB_VERSION_STRING @"1.9.19"
+#define TB_VERSION_STRING @"1.9.20"
 
 // 设置页要主动发出的一条 Darwin 通知：让桌面立刻重算一次「今天要不要响」。
 #define TB_NOTIFY_WORKDAY_SYNC    @"com.zengyong.ios16toolbox/workdaysync"
@@ -44,11 +44,9 @@
 //   两处都只被设置页与 tbnetd 读写，主程序（桌面/时钟）不关心。
 #define kHolidaySource      @"HolidaySource"
 #define kHolidayCustomURL   @"HolidayCustomURL"
-// 1.8.0 新增：日志总开关（默认开）。
-//   关掉之后 TBLog / TBLogThrottled 直接返回，一个字节都不写；
-//   Safari 的探针计数也不再往桌面报（那是每次开 Safari 几十条通知 + 几十次写盘的开销）。
-//   「插件状态」不受影响：它来自 TBWriteHookStatus，只在进程启动时写一次。
-#define kEnableLogging      @"EnableLogging"
+// 1.9.20 新增：隐藏桌面图标文字
+//   只接管 SBIconView 的「要不要显示名字」这一个返回值，不改布局、不写 ivar。
+#define kHideIconLabels     @"HideIconLabels"
 // 1.9.19 新增：低电量模式
 //   kAutoLowPowerMode    锁屏后自动打开低电量模式，解锁后关掉它
 //                        （只关「它自己打开的那一次」，用户自己开的不动）
@@ -72,11 +70,10 @@ FOUNDATION_EXPORT void TBStartObservingPreferences(void);
 FOUNDATION_EXPORT int TBPreferencesChannel(void);
 
 // ---- 1.2.3 新增：跨沙盒状态通道 ----
-// Safari 是沙盒进程，三条读偏好通道全断（诊断里 channel=0）。
+// Safari 是沙盒进程，三条读偏好通道全断（channel=0）。
 // 改用 Darwin notify 的 64 位状态：发布方是 tbnetd / 桌面，读取方是 Safari。
 // 详见 TBState.h。
 FOUNDATION_EXPORT void TBPublishState(void);           // 把当前开关打包发布（能读 plist 的进程才有意义）
-FOUNDATION_EXPORT BOOL TBStateChannelValid(void);      // 有没有收到过有效状态（诊断用）
 
 // ---- 进程判定 ----
 FOUNDATION_EXPORT BOOL TBIsSpringBoard(void);
@@ -108,21 +105,6 @@ FOUNDATION_EXPORT void TBIInstallSpringBoardHooks(void);
 FOUNDATION_EXPORT void TBIInstallPreferencesHooks(void);
 FOUNDATION_EXPORT void TBIInstallSafariHooks(void);
 FOUNDATION_EXPORT void TBIInstallThermalHooks(void);
-
-// ---- 诊断：记录本次进程成功挂载了多少 hook ----
-FOUNDATION_EXPORT void TBWriteHookStatus(NSString *process, NSInteger attached, NSInteger total);
-FOUNDATION_EXPORT NSString *TBHookStatusPath(void);
-// Safari 进程里「真的拦住了一次网址补全」的计数（写进同一个状态文件）。
-// 设置页把它显示出来：有数字就说明 hook 真的在被系统调用，不是白装。
-// Safari 是沙盒进程写不了盘，所以它改发 Darwin 通知，由桌面代为累计写盘。
-FOUNDATION_EXPORT void TBNoteSafariBlocked(void);
-// 同上，但带上被接管的方法名（写进日志，用于确认「到底哪一个方法被调用了」）。
-FOUNDATION_EXPORT void TBNoteSafariBlockedNamed(NSString *name);
-// Safari 把「读不读得到开关、走的哪条通道」也报给桌面（沙盒里写不了盘）。
-FOUNDATION_EXPORT void TBNoteSafariPrefState(int channel, BOOL on);
-// 1.2.3：Safari 分层接管数也走通知（它写不了盘，日志和状态文件都看不见）。
-// layer: 0=取数据出口 1=地址栏反射 2=proxy/snapshot 3=关键字扫描
-FOUNDATION_EXPORT void TBNoteSafariLayerCount(int layer, NSInteger count);
 
 // ---- 1.6.0：工作日（含调休）闹钟 ----
 // 1.5.x 的做法是「闹钟名称里写「工作日」，插件偷偷开关这个闹钟」，用户看不见也管不住。
@@ -204,23 +186,7 @@ FOUNDATION_EXPORT void TBWorkdayMarkAlarm(NSString *alarmID, BOOL marked);
 FOUNDATION_EXPORT uint64_t TBWorkdayMaskForNextSevenDays(void);
 // 时钟 App 里安装重复选项（HooksClock.m）。
 FOUNDATION_EXPORT void TBIInstallClockHooks(void);
-// Safari 装完 hook 后把「装了几项」报给桌面：0 项说明类名又对不上，不是开关的问题。
-FOUNDATION_EXPORT void TBNoteSafariHookCount(NSInteger count);
 
-// ---- 诊断日志 ----
-// 追加一行日志。所有进程共用同一份文本日志：
-//   · 桌面 / 设置 / 后台服务 → /var/mobile/Library/Preferences/com.zengyong.ios16toolbox.log
-//   · Safari（沙盒）→ 先试上面那个路径；被沙盒拒了就退到自己的 tmp 目录
-//     （由 tbnetd 以 root 身份转发到 ...toolbox.safari.log，设置页才能读到）。
-// 任何一步失败都只忽略，绝不影响主功能。
-FOUNDATION_EXPORT void TBLog(NSString *tag, NSString *format, ...) NS_FORMAT_FUNCTION(2, 3);
-// 同一 key 在 interval 秒内只记一次（hook 级追踪用，避免刷屏）。
-FOUNDATION_EXPORT void TBLogThrottled(NSString *tag, NSString *key, double interval,
-                                      NSString *format, ...) NS_FORMAT_FUNCTION(4, 5);
-// 日志总开关（1.8.0）。返回 NO 时上面两个函数直接丢弃、Safari 探针也不再上报。
-// 结果在进程内缓存，收到开关变更通知时失效重读 —— 切换后立刻生效，不用注销。
-FOUNDATION_EXPORT BOOL TBLoggingEnabled(void);
-FOUNDATION_EXPORT void TBLoggingInvalidate(void);
-FOUNDATION_EXPORT NSString *TBLogPath(void);
-FOUNDATION_EXPORT NSString *TBSafariRelayLogPath(void);
-FOUNDATION_EXPORT NSString *TBProcessName(void);
+// ---- 1.9.20：桌面图标文字 ----
+// 开关打开时让 SBIconView 认为「不该显示名字」（只改返回值，不改布局）。
+// 从桌面移除掉这一项后，图标恢复系统原样。

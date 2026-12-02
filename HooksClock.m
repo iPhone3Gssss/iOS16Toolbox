@@ -125,9 +125,6 @@ static void TBClockCommitSnapshot(NSArray *marks, NSArray *unmarks) {
                                              (__bridge CFStringRef)TB_NOTIFY_WORKDAY_CHANGED,
                                              NULL, NULL, true);
     } @catch (__unused NSException *e) {}
-
-    TBLog(@"clock", @"已提交本次编辑的「工作日（含调休）」改动（%lu 增 / %lu 减）",
-          (unsigned long)marks.count, (unsigned long)unmarks.count);
 }
 
 // 降级：如果这个版本的时钟 App 没有 _doneButtonClicked:（没装上保存 hook），
@@ -278,12 +275,8 @@ static void tb_settingSelect(id self, SEL _cmd, UITableView *tableView, NSIndexP
                     uint64_t base = TB_WORKDAY_MASK_WEEKDAYS | TB_WORKDAY_FLAG;
                     @try { [self setValue:@(base) forKey:@"repeatSchedule"]; } @catch (__unused NSException *e) {}
                     TBClockSetRepeatOn(alarm, base);
-                    if (alarmID.length) {
-                        TBClockPendingSet(alarmID, YES);
-                    } else {
-                        // 没有 ID 也能用：标记在闹钟身上，不再依赖 ID。
-                        TBLog(@"clock", @"这个闹钟没有 alarmIDString，仍按标记位记住「工作日（含调休）」");
-                    }
+                    // 没有 ID 也能用：标记在闹钟身上，不再依赖 ID。
+                    if (alarmID.length) TBClockPendingSet(alarmID, YES);
                 }
 
                 @try { TBClockFlushIfImmediate(); } @catch (__unused NSException *e) {}
@@ -359,34 +352,27 @@ static void tb_editCancel(id self, SEL _cmd, id sender) {
 #pragma mark - 安装
 
 void TBIInstallClockHooks(void) {
-    int installed = 0;
-
     Class settingVC = NSClassFromString(@"MTAAlarmEditSettingViewController");
     Class editVC    = NSClassFromString(@"MTAAlarmEditViewController");
 
     if (settingVC) {
         // 三个 UITableView 数据源方法：self + _cmd + 2 = 4 个参数
-        if (TBInstallHook(settingVC, "tableView:numberOfRowsInSection:", 4,
-                          (IMP)tb_settingRows, (IMP *)&tb_orig_settingRows, NO)) installed++;
-        if (TBInstallHook(settingVC, "tableView:cellForRowAtIndexPath:", 4,
-                          (IMP)tb_settingCell, (IMP *)&tb_orig_settingCell, NO)) installed++;
-        if (TBInstallHook(settingVC, "tableView:didSelectRowAtIndexPath:", 4,
-                          (IMP)tb_settingSelect, (IMP *)&tb_orig_settingSelect, NO)) installed++;
+        TBInstallHook(settingVC, "tableView:numberOfRowsInSection:", 4,
+                      (IMP)tb_settingRows, (IMP *)&tb_orig_settingRows, NO);
+        TBInstallHook(settingVC, "tableView:cellForRowAtIndexPath:", 4,
+                      (IMP)tb_settingCell, (IMP *)&tb_orig_settingCell, NO);
+        TBInstallHook(settingVC, "tableView:didSelectRowAtIndexPath:", 4,
+                      (IMP)tb_settingSelect, (IMP *)&tb_orig_settingSelect, NO);
     }
     if (editVC) {
-        if (TBInstallHook(editVC, "tableView:cellForRowAtIndexPath:", 4,
-                          (IMP)tb_editCell, (IMP *)&tb_orig_editCell, NO)) installed++;
+        TBInstallHook(editVC, "tableView:cellForRowAtIndexPath:", 4,
+                      (IMP)tb_editCell, (IMP *)&tb_orig_editCell, NO);
         // 两个按钮回调：self + _cmd + sender = 3 个参数
         BOOL doneHooked = TBInstallHook(editVC, "_doneButtonClicked:", 3,
                                         (IMP)tb_editDone, (IMP *)&tb_orig_editDone, NO);
-        if (doneHooked) installed++;
-        if (TBInstallHook(editVC, "_cancelButtonClicked:", 3,
-                          (IMP)tb_editCancel, (IMP *)&tb_orig_editCancel, NO)) installed++;
+        TBInstallHook(editVC, "_cancelButtonClicked:", 3,
+                      (IMP)tb_editCancel, (IMP *)&tb_orig_editCancel, NO);
         // 没有保存按钮就收不到「提交」的时机，退化成选完立刻生效
         gTBClockImmediateCommit = !doneHooked;
     }
-    TBLog(@"clock", @"时钟 App 重复选项：重复页 %@ · 编辑页 %@ · 接管 %d 项",
-          settingVC ? @"有" : @"无",
-          editVC ? @"有" : @"无",
-          installed);
 }

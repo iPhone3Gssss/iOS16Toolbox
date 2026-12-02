@@ -34,9 +34,8 @@
 //    · 每个方法都要「存在 + 参数个数对」才接管，装不上就跳过，不猜；
 //    · 同一个「类 + 方法」只装一次（和 1.6.3 的教训一致：重复装会把我们自己的
 //      实现当成原始实现，一关开关就无限递归）；
-//    · 全程 @try，任何异常都咽掉；不写日志、不写状态文件 ——
-//      root 进程往 /var/mobile 写文件会把属主改成 root，反而弄坏别的进程的日志；
-//    · 装了几项用 Darwin 通知报给桌面，由桌面记进 status.plist，诊断页才看得到。
+//    · 全程 @try，任何异常都咽掉；不写日志、不写状态文件、不发任何通知 ——
+//      root 进程往 /var/mobile 写文件会把属主改成 root，反而弄坏别人的文件。
 //
 
 #import <Foundation/Foundation.h>
@@ -49,8 +48,6 @@
 #define TD_PREF_DOMAIN   @"com.zengyong.ios16toolbox"
 #define TD_PREF_KEY      @"AntiThermalDim"
 #define TD_PREF_FILE     @"/var/mobile/Library/Preferences/com.zengyong.ios16toolbox.plist"
-// 桌面侧按 0~20 逐个注册，尾部数字就是装上的项数。
-#define TD_NOTIFY_PREFIX @"com.zengyong.ios16toolbox/thermal/"
 
 // ---------------------------------------------------------------------------
 // 开关
@@ -193,55 +190,27 @@ static void TDNoop2(id self, SEL _cmd, id a, id b) {}
 // 安装
 // ---------------------------------------------------------------------------
 
-static NSInteger TDInstall(void) {
-    // 用位掩码报「具体接管了哪几项」，不只是个数：
-    // 只有 NSDictionary 那一条装上、CommonProduct 全没装时，个数是 1，
-    // 看上去像「成功了」，实际上降频根本没关。诊断页必须能分清这种情况。
-    NSInteger mask = 0;
-
+static void TDInstall(void) {
     // ① 读取温度配置表时改写（内存里，磁盘上的文件一个字节都不动）
     Class dict = objc_getClass("NSDictionary");
-    if (TDReplace(dict, "dictionaryWithContentsOfFile:", YES, 3, '@',
-                  (IMP)TDDictFile, (IMP *)&gTDOrigDictFile)) {
-        mask |= (1 << 0);          // 位 0：背光表
-    }
+    TDReplace(dict, "dictionaryWithContentsOfFile:", YES, 3, '@',
+              (IMP)TDDictFile, (IMP *)&gTDOrigDictFile);
 
     // ② 温控决策
     Class product = objc_getClass("CommonProduct");
     if (product) {
-        if (TDReplace(product, "initProduct:", NO, 3, '@',
-                      (IMP)TDInitProduct, (IMP *)&gTDOrigInitProduct)) {
-            mask |= (1 << 1);      // 位 1：模拟正常温度
-        }
-        if (TDReplace(product, "tryTakeAction", NO, 2, 'v', (IMP)TDNoop, NULL)) {
-            mask |= (1 << 2);      // 位 2：不执行降温动作
-        }
-        if (TDReplace(product, "simulateLightThermalPressure", NO, 2, 'v', (IMP)TDNoop, NULL)) {
-            mask |= (1 << 3);
-        }
-        if (TDReplace(product, "updatePowerzoneTelemetry", NO, 2, 'v', (IMP)TDNoop, NULL)) {
-            mask |= (1 << 4);
-        }
+        TDReplace(product, "initProduct:", NO, 3, '@',
+                  (IMP)TDInitProduct, (IMP *)&gTDOrigInitProduct);
+        TDReplace(product, "tryTakeAction", NO, 2, 'v', (IMP)TDNoop, NULL);
+        TDReplace(product, "simulateLightThermalPressure", NO, 2, 'v', (IMP)TDNoop, NULL);
+        TDReplace(product, "updatePowerzoneTelemetry", NO, 2, 'v', (IMP)TDNoop, NULL);
     }
 
     // ③ 温度事件不再交给上层
     Class sensors = objc_getClass("HidSensors");
     if (sensors) {
-        if (TDReplace(sensors, "handleTemperatureEvent:service:", NO, 4, 'v',
-                      (IMP)TDNoop2, NULL)) {
-            mask |= (1 << 5);      // 位 5：温度事件
-        }
+        TDReplace(sensors, "handleTemperatureEvent:service:", NO, 4, 'v', (IMP)TDNoop2, NULL);
     }
-
-    return mask;
-}
-
-static void TDReport(NSInteger mask) {
-    @try {
-        NSString *name = [NSString stringWithFormat:@"%@%ld", TD_NOTIFY_PREFIX, (long)mask];
-        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
-                                             (__bridge CFStringRef)name, NULL, NULL, true);
-    } @catch (__unused NSException *e) {}
 }
 
 __attribute__((constructor))
@@ -256,8 +225,7 @@ static void TDInitialize(void) {
         if (!TDPrefOn()) return;
 
         @try {
-            NSInteger mask = TDInstall();
-            TDReport(mask);        // mask = 0 也要报：诊断页要能看出「一项都没装上」
+            TDInstall();
         } @catch (__unused NSException *e) {}
     }
 }

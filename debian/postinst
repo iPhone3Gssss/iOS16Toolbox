@@ -10,7 +10,7 @@
 #   3) 清掉从电脑传过来的隔离属性；
 #   4) 重启设置与桌面，让入口和 dylib 都重新加载。
 #
-# 全程写日志到 /var/mobile/ios16toolbox-install.log，用户不需要终端也能自查。
+# 全程不另写文件：输出直接进 dpkg 自己的日志。
 
 set +e
 
@@ -21,12 +21,6 @@ LIB="$JB/Library"
 DL="$LIB/MobileSubstrate/DynamicLibraries"
 PB="$LIB/PreferenceBundles/iOS16ToolboxPrefs.bundle"
 PL="$LIB/PreferenceLoader/Preferences"
-LOG=/var/mobile/ios16toolbox-install.log
-
-# 日志写不出来就照常继续，绝不能让安装脚本因为日志失败而中断
-if : > "$LOG" 2>/dev/null; then
-    exec >>"$LOG" 2>&1
-fi
 
 echo "=== iOS16 Toolbox postinst $(date) ==="
 echo "JB=$JB"
@@ -214,8 +208,8 @@ fi
 #     [ "$d" -ef /var/mobile/Library/Preferences ] 为真，直接跳过 ——
 #     绝不碰用户的真实设置，所以升级也不会丢配置；
 #   · 若它是独立目录（以前某次越狱会话留下的），按写死的 16 个文件名删掉
-#     （最后 3 个 dock* 是 1.9.x 已删除功能留下的状态文件，装了老版本才会有），
-#     别人的文件一个不碰。
+#     （dock* 是 1.9.x 已删除功能留下的；log / status 是 1.8~1.9.19 的诊断文件，
+#       1.9.20 起不再产生），别人的文件一个不碰。
 # 这段升级时也执行，因为它只清「多出来的副本」，不清真实配置。
 CLONE_FILES='com.zengyong.ios16toolbox.plist
 com.zengyong.ios16toolbox.log
@@ -283,9 +277,16 @@ CFG_FILE="$PREF_DIR/com.zengyong.ios16toolbox.cfgver"
 #   · 只删这 3 个写死名字，别人的文件一个不碰；
 #   · 这些文件由插件直接写盘，不经过 cfprefsd，所以不需要再踢一次 cfprefsd；
 #   · 删失败也继续（set +e 已开），不影响安装。
+# ★ 1.9.20：日志与探针已删除，旧版本留下的日志 / 状态文件在这里一并清掉
+#   （只删写死的名字，别人的文件一个不碰）。
 for f in com.zengyong.ios16toolbox.dockrecents.plist \
          com.zengyong.ios16toolbox.dockguard.plist \
-         com.zengyong.ios16toolbox.dockapproval.plist; do
+         com.zengyong.ios16toolbox.dockapproval.plist \
+         com.zengyong.ios16toolbox.log \
+         com.zengyong.ios16toolbox.safari.log \
+         com.zengyong.ios16toolbox.status.plist \
+         com.zengyong.ios16toolbox.diagnostics.txt \
+         com.zengyong.ios16toolbox.trace.log; do
     if [ -e "$PREF_DIR/$f" ]; then
         rm -f "$PREF_DIR/$f" 2>/dev/null
     fi
@@ -302,10 +303,9 @@ if [ "$NEED_RESET" = "1" ]; then
         [ -d "$d" ] && rm -f "$d/com.zengyong.ios16toolbox.plist" 2>/dev/null
     done
 
-    # 十二个开关全部写成 false。键名必须与 Toolbox.h / TBRootListController.m 逐字一致：
-    #   桌面 3 项 / 控制中心 2 项 / Safari 1 项 / 工作日 1 项 / 电池 1 项 /
-    #   低电量 2 项 / 性能 1 项 / 诊断 1 项（「启用日志」也是关的 —— 用户要求全部关闭，
-    #   需要看诊断时自己去打开它）。
+    # 十三个开关全部写成 false。键名必须与 Toolbox.h / TBRootListController.m 逐字一致：
+    #   桌面 4 项 / 控制中心 2 项 / Safari 1 项 / 工作日 1 项 / 电池 1 项 /
+    #   低电量 2 项 / 性能 1 项。
     TMP="$PREF_FILE.new"
     cat > "$TMP" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -317,6 +317,8 @@ if [ "$NEED_RESET" = "1" ]; then
 	<key>HideHomeBar</key>
 	<false/>
 	<key>TransparentDock</key>
+	<false/>
+	<key>HideIconLabels</key>
 	<false/>
 	<key>RealWiFiToggle</key>
 	<false/>
@@ -334,8 +336,6 @@ if [ "$NEED_RESET" = "1" ]; then
 	<false/>
 	<key>AntiThermalDim</key>
 	<false/>
-	<key>EnableLogging</key>
-	<false/>
 </dict>
 </plist>
 PLIST
@@ -345,7 +345,7 @@ PLIST
         # 属主必须是 mobile（UID 501）：设置进程以 mobile 身份运行，
         # 属主是 root 的文件它写不进去 —— 那样开关就会「点了没反应」。
         # 所以改属主失败就干脆删掉，回到「没有配置文件」，
-        # 让代码默认值（功能全关、日志开）生效，绝不留下一个写不进去的文件。
+        # 让代码默认值（功能全关）生效，绝不留下一个写不进去的文件。
         mv -f "$TMP" "$PREF_FILE" 2>/dev/null
         OK=0
         if [ -n "$CHOWN" ] && "$CHOWN" mobile:mobile "$PREF_FILE" 2>/dev/null; then
@@ -357,7 +357,7 @@ PLIST
             printf '%s' "$CFG_VER" > "$CFG_FILE" 2>/dev/null
             [ -n "$CHOWN" ] && "$CHOWN" mobile:mobile "$CFG_FILE" 2>/dev/null
             chmod 644 "$CFG_FILE" 2>/dev/null
-            echo "已复位到默认值（十二个开关全部关闭），配置版本 $CFG_VER"
+            echo "已复位到默认值（十三个开关全部关闭），配置版本 $CFG_VER"
         else
             rm -f "$PREF_FILE" 2>/dev/null
             echo "写默认值失败（改不回 mobile 属主），已删除，改用代码默认值"
@@ -382,37 +382,12 @@ kill9 Preferences
 # （开关关着时新 dylib 自己什么都不装，所以这一步对关着的用户也安全）。
 kill9 thermalmonitord
 
-echo "=== 目录权限 ==="
-ls -ld "$LIB" "$PL" "$PB" 2>&1
-
-echo "=== 入口（设置里能不能看到这一项） ==="
-ls -l "$PL" 2>&1
-
-echo "=== 设置界面 bundle（必须是编译型：Info.plist + 可执行文件） ==="
-ls -l "$PB" 2>&1
-echo "--- Info.plist 关键键 ---"
-grep -A1 "NSPrincipalClass\|CFBundleExecutable" "$PB/Info.plist" 2>&1
-
-echo "=== PreferenceLoader 是否安装（设置里显示入口的前提） ==="
-if dpkg -l 2>/dev/null | grep -qi "^ii.*preferenceloader"; then
-    echo "PreferenceLoader: 已安装"
-else
-    echo "PreferenceLoader: 未检测到（若其他插件能显示可忽略此行）"
-    dpkg -l 2>/dev/null | grep -i "loader" 2>&1 | head -5
-fi
-
 echo "=== 结论 ==="
 if [ -f "$PL/iOS16Toolbox.plist" ] && [ -f "$PB/Info.plist" ] && [ -f "$PB/iOS16ToolboxPrefs" ]; then
     echo "文件齐全：入口 plist + 设置 bundle + 可执行文件都在。"
 else
     echo "文件缺失！对照上面几段 ls 输出找缺哪个。"
 fi
-
-echo "=== 注入目录（DynamicLibraries 是符号链接，用 -L 跟随） ==="
-ls -lL "$DL" 2>&1 | head -20
-
-echo "=== 注入痕迹（存在说明 SpringBoard 已加载过插件） ==="
-ls -l /var/mobile/Library/Preferences/com.zengyong.ios16toolbox.status.plist 2>&1
 
 echo "=== respring ==="
 # ★ 1.8.4：安装 / 升级后自动注销一次，让新 dylib 立即加载。

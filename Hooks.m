@@ -578,10 +578,7 @@ static void TBTryInstallBatteryHooks(void) {
         if (TBInstallHook(health, "specifiers", 2,
                           (IMP)tb_bhSpecifiers, (IMP *)&tb_orig_bhSpecifiers, NO)) hooked++;
     }
-    if (hooked > 0) {
-        gTBBatteryHooksReady = YES;
-        TBWriteHookStatus(@"Battery", hooked, hooked);
-    }
+    if (hooked > 0) gTBBatteryHooksReady = YES;
 }
 
 static void TBTryInstallSystemHealthHooks(void) {
@@ -595,10 +592,7 @@ static void TBTryInstallSystemHealthHooks(void) {
                       (IMP)tb_healthSpecs, (IMP *)&tb_orig_healthSpecs, NO)) hooked++;
     if (TBInstallHook(cls, "isVaildCAA:", 3,
                       (IMP)tb_isValidCAA, (IMP *)&tb_orig_isValidCAA, NO)) hooked++;
-    if (hooked > 0) {
-        gTBSystemHealthHooksReady = YES;
-        TBWriteHookStatus(@"SystemHealth", hooked, hooked);
-    }
+    if (hooked > 0) gTBSystemHealthHooksReady = YES;
 }
 
 static void TBTryInstallPreferencesLazyHooks(void) {
@@ -675,58 +669,75 @@ static NSArray *tb_specifiers(id self, SEL _cmd) {
 #pragma mark - 开关变更后即时刷新桌面
 
 // 设置页里拨动开关会发出 Darwin 通知（PSSwitchCell 的 PostNotification）。
-// 收到后把当前可见的 Dock / 手势横条重新刷一遍，「透明 Dock」「隐藏手势横条」
-// 就不用注销了 —— 这是用户最直观感受到「开关生效了」的地方。
+// 收到后把当前可见的 Dock / 手势横条 / 图标文字重新刷一遍，
+// 「透明 Dock」「隐藏手势横条」「隐藏图标文字」就不用注销了。
 // 资源库属于布局级改动，仍然需要注销，设置页里已标注。
 //
 // ★ 1.4.0：这里加了一道「值真的变了才重画」的门槛。
 //   以前任何一个开关（Safari / 电池 / 温控 / 断网…）变化都会把整个
 //   SpringBoard 视图树递归走一遍 —— 几千个视图、每个都问一次 isKindOfClass。
 //   那些开关跟桌面视图毫无关系，这一遍纯属浪费，现在只在
-//   「透明 Dock」「隐藏手势横条」这两个值发生变化时才走。
+//   「透明 Dock」「隐藏手势横条」「隐藏图标文字」这三个值变化时才走。
 
 static void TBCollectViews(UIView *root,
                            Class dockClass,
                            Class grabberClass,
+                           Class iconClass,
                            NSMutableArray *docks,
-                           NSMutableArray *grabbers) {
+                           NSMutableArray *grabbers,
+                           NSMutableArray *icons) {
     if (!root) return;
     if (dockClass && [root isKindOfClass:dockClass]) [docks addObject:root];
     if (grabberClass && [root isKindOfClass:grabberClass]) [grabbers addObject:root];
+    if (iconClass && [root isKindOfClass:iconClass]) [icons addObject:root];
     for (UIView *sub in root.subviews) {
-        TBCollectViews(sub, dockClass, grabberClass, docks, grabbers);
+        TBCollectViews(sub, dockClass, grabberClass, iconClass, docks, grabbers, icons);
     }
 }
 
-// -1 = 还没记录过。第一次收到通知时两个值都算「变了」，正好把当前设置应用一遍。
+// -1 = 还没记录过。第一次收到通知时三个值都算「变了」，正好把当前设置应用一遍。
 static int gTBLastTransparent = -1;
 static int gTBLastHideBar = -1;
+static int gTBLastHideLabels = -1;
 
-static BOOL TBDockVisualsNeedRefresh(void) {
+static BOOL TBDockVisualsNeedRefresh(BOOL *labelsChanged) {
+    if (labelsChanged) *labelsChanged = NO;
+
     BOOL transparentOn = TBool(kTransparentDock);
     BOOL hideBarOn = TBool(kHideHomeBar);
 
     // 读不到偏好时（通道 0）TBool 一律返回 NO —— 那个 NO 不能当成「用户关掉了」，
     // 否则「设置刚写完、plist 还没落地」的那一瞬间会被判成「没变化」，
     // 开关就白拨了。这种情况照旧全走一遍，宁可多刷一次。
+    // 图标文字不一样：读不到值时不能拿 NO 去「显示」它，那一瞬间会闪一下，
+    // 所以这种情况只刷 Dock / 横条，不动文字（等下一次通知再判断）。
     if (TBPreferencesChannel() == 0) return YES;
 
     int transparent = transparentOn ? 1 : 0;
     int hideBar = hideBarOn ? 1 : 0;
+    int hideLabels = TBool(kHideIconLabels) ? 1 : 0;
+
     BOOL changed = (transparent != gTBLastTransparent) || (hideBar != gTBLastHideBar);
+    BOOL labelChanged = (hideLabels != gTBLastHideLabels);
+
     gTBLastTransparent = transparent;
     gTBLastHideBar = hideBar;
-    return changed;
+    gTBLastHideLabels = hideLabels;
+
+    if (labelsChanged) *labelsChanged = labelChanged;
+    return changed || labelChanged;
 }
 
-static void TBRefreshSpringBoardVisuals(void) {
+static void TBRefreshSpringBoardVisuals(BOOL refreshLabels) {
     @try {
         Class dockClass = objc_getClass("SBDockView");
         Class grabberClass = objc_getClass("SBHomeGrabberView");
-        if (!dockClass && !grabberClass) return;
+        Class iconClass = refreshLabels ? objc_getClass("SBIconView") : Nil;
+        if (!dockClass && !grabberClass && !iconClass) return;
 
         NSMutableArray *docks = [NSMutableArray array];
         NSMutableArray *grabbers = [NSMutableArray array];
+        NSMutableArray *icons = [NSMutableArray array];
 
         UIApplication *app = [UIApplication sharedApplication];
         NSMutableArray *roots = [NSMutableArray array];
@@ -755,7 +766,7 @@ static void TBRefreshSpringBoardVisuals(void) {
         }
 
         for (UIView *root in roots) {
-            TBCollectViews(root, dockClass, grabberClass, docks, grabbers);
+            TBCollectViews(root, dockClass, grabberClass, iconClass, docks, grabbers, icons);
         }
 
         for (UIView *dock in docks) TBDockApplyStyle(dock);
@@ -773,6 +784,20 @@ static void TBRefreshSpringBoardVisuals(void) {
                                          OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             }
         }
+
+        // 图标文字：只调系统自己的 setLabelHidden:（=把当前偏好值传进去），
+        // 不直接改 ivar、不碰布局。开关打开时 _shouldShowLabel 也会返回 NO，
+        // 所以即使系统稍后自己调 setLabelHidden:NO，文字也不会重新出现。
+        if (icons.count) {
+            BOOL hideLabels = TBool(kHideIconLabels);
+            SEL sel = NSSelectorFromString(@"setLabelHidden:");
+            for (UIView *icon in icons) {
+                if (![icon respondsToSelector:sel]) continue;
+                @try {
+                    ((void (*)(id, SEL, BOOL))objc_msgSend)(icon, sel, hideLabels);
+                } @catch (__unused NSException *e) {}
+            }
+        }
     } @catch (__unused NSException *e) {}
 }
 
@@ -788,9 +813,10 @@ static void TBSpringBoardPreferencesChanged(CFNotificationCenterRef center,
     // ★ 1.9.19：开关关掉时立刻把「我们自动打开的低电量模式」关回去。
     //   开关没开时这里只是一次 TBool 读取，随即返回，不做任何别的事。
     TBLowPowerHandleLockEvent(@"开关变更");
-    if (!TBDockVisualsNeedRefresh()) return;      // 与桌面视图无关的开关：一次遍历都不做
+    BOOL labelsChanged = NO;
+    if (!TBDockVisualsNeedRefresh(&labelsChanged)) return;   // 与桌面视图无关的开关：一次遍历都不做
     dispatch_async(dispatch_get_main_queue(), ^{
-        TBRefreshSpringBoardVisuals();
+        TBRefreshSpringBoardVisuals(labelsChanged);
     });
 }
 
@@ -838,13 +864,10 @@ static void TBStartVisualRefreshObserver(void) {
 //   却让诊断页显示「温控 1 项」，很容易被当成「已经生效」。
 //   删掉它不影响任何现有功能（那几条 hook 本来就是空的）。
 void TBIInstallThermalHooks(void) {
-    NSInteger attached = 0;
     Class processInfo = objc_getClass("NSProcessInfo");
-    if (processInfo &&
-        TBHookIntegerGetterForced(processInfo, "thermalState", NO, 0, kAntiThermal)) {
-        attached++;
+    if (processInfo) {
+        TBHookIntegerGetterForced(processInfo, "thermalState", NO, 0, kAntiThermal);
     }
-    TBWriteHookStatus(@"Thermal", attached, 1);
 }
 
 #pragma mark - 低电量模式（锁屏自动开 / 解锁关）与低电量提醒
@@ -884,7 +907,6 @@ static BOOL gTBLockCycleHandled = NO;      // 本次锁屏是否已处理过（�
 static BOOL gTBLPMAutoEngaged = NO;        // 低电量模式是「我们打开的」
 static int  gTBLockToken = 0;              // com.apple.springboard.lockstate 的 notify token
 static BOOL gTBLockTokenReady = NO;
-static NSInteger gTBAlertItemLogs = 0;     // 「已拦截」日志额度
 static dispatch_queue_t gTBLPMQueue = NULL;
 
 static dispatch_queue_t TBLPMQueue(void) {
@@ -1033,6 +1055,7 @@ static BOOL TBLowPowerModeApply(BOOL on, NSString **usedOut) {
 
 // 收到锁屏状态变化 / 启动自检时调用。主线程上判断，写入丢给后台队列。
 static void TBLowPowerHandleLockEvent(NSString *why) {
+    (void)why;
     if (![NSThread isMainThread]) {
         NSString *note = [why copy];
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -1049,29 +1072,23 @@ static void TBLowPowerHandleLockEvent(NSString *why) {
         if (needRestore && TBLowPowerModeIsOn()) {
             dispatch_async(TBLPMQueue(), ^{
                 NSString *used = nil;
-                BOOL ok = TBLowPowerModeApply(NO, &used);
-                TBLog(@"power", @"低电量：开关已关闭，把自动打开的模式关回去 → %@",
-                      ok ? @"成功" : @"失败");
+                TBLowPowerModeApply(NO, &used);
             });
         }
         return;
     }
 
     int state = TBLockStateNow();
-    if (state < 0) {
-        TBLog(@"power", @"低电量：读不到锁屏状态（%@），本次不动", why ?: @"?");
-        return;
-    }
+    if (state < 0) return;                    // 读不到锁屏状态：不知道就不动
 
     if (state == 1) {
         // ---- 锁屏 ----
         if (gTBLockCycleHandled) return;      // 本次锁屏已经处理过，不重复
         gTBLockCycleHandled = YES;
 
+        // 用户自己在锁屏前就开着：那不是我们开的，解锁时不能关。
         if (TBLowPowerModeIsOn()) {
-            // 用户自己在锁屏前就开着：那不是我们开的，解锁时不能关。
             gTBLPMAutoEngaged = NO;
-            TBLog(@"power", @"低电量：锁屏时已经是低电量模式（用户自己开的），解锁时不会关它");
             return;
         }
 
@@ -1080,14 +1097,11 @@ static void TBLowPowerHandleLockEvent(NSString *why) {
         dispatch_async(TBLPMQueue(), ^{
             NSString *used = nil;
             BOOL ok = TBLowPowerModeApply(YES, &used);
-            if (ok) {
-                TBLog(@"power", @"低电量：锁屏 → 已开启低电量模式（接口 %@）", used ?: @"?");
-            } else {
+            if (!ok) {
+                // 三种接口都没能改变状态：把记账还回去，解锁时不会再尝试关一次。
                 dispatch_async(dispatch_get_main_queue(), ^{
                     gTBLPMAutoEngaged = NO;
                 });
-                TBLog(@"power", @"低电量：锁屏 → 开启失败（试过 _PMLowPowerMode / "
-                                "NSProcessInfo / _CDBatterySaver，状态没有变化）");
             }
         });
         return;
@@ -1103,8 +1117,7 @@ static void TBLowPowerHandleLockEvent(NSString *why) {
     gTBLPMAutoEngaged = NO;
     dispatch_async(TBLPMQueue(), ^{
         NSString *used = nil;
-        BOOL ok = TBLowPowerModeApply(NO, &used);
-        TBLog(@"power", @"低电量：解锁 → %@", ok ? @"已关闭低电量模式" : @"关闭失败");
+        TBLowPowerModeApply(NO, &used);
     });
 }
 
@@ -1139,33 +1152,6 @@ static void TBStartLowPowerObservers(void) {
     } @catch (__unused NSException *e) {}
 }
 
-// 装完 5 秒写一次自检：三个关键能力在不在、当前是什么状态。
-// 一旦功能没反应，先看这一行，不用猜。
-static void TBLowPowerSelfCheck(void) {
-    @try {
-        Class pmClass = TBPMLowPowerModeClass();
-        Class alertClass = objc_getClass("SBAlertItemsController");
-        BOOL hasAnimated = (alertClass &&
-                            class_getInstanceMethod(alertClass,
-                                                    NSSelectorFromString(@"activateAlertItem:animated:")) != NULL);
-        BOOL hasPlain = (alertClass &&
-                         class_getInstanceMethod(alertClass,
-                                                 NSSelectorFromString(@"activateAlertItem:")) != NULL);
-        Class lockClass = objc_getClass("SBLockScreenManager");
-        BOOL hasLockGetter = (lockClass &&
-                              ([lockClass respondsToSelector:NSSelectorFromString(@"sharedInstanceIfExists")] ||
-                               [lockClass respondsToSelector:NSSelectorFromString(@"sharedInstance")]));
-        TBLog(@"power", @"低电量自检：开关(锁屏自动=%@ 静音提醒=%@) 写入接口=%@ 弹窗拦截=%@ "
-                        @"锁屏来源=%@ 当前=%@",
-              TBool(kAutoLowPowerMode) ? @"开" : @"关",
-              TBool(kSilenceLowPowerAlert) ? @"开" : @"关",
-              pmClass ? @"_PMLowPowerMode" : @"没找到",
-              hasAnimated ? @"animated:" : (hasPlain ? @"单参数" : @"没找到"),
-              hasLockGetter ? @"SBLockScreenManager" : @"notify",
-              TBLowPowerModeIsOn() ? @"低电量中" : @"正常");
-    } @catch (__unused NSException *e) {}
-}
-
 // 低电量弹窗：只在「激活弹窗」这一步拦，只拦类名里带 LowPower / LowBatt 的那几个，
 // 其余弹窗原样放行。
 //
@@ -1187,10 +1173,6 @@ static BOOL TBLowPowerAlertItemShouldBlock(id item) {
     NSString *name = NSStringFromClass(object_getClass(item));
     NSString *lower = name.lowercaseString ?: @"";
     if (!([lower containsString:@"lowpower"] || [lower containsString:@"lowbatt"])) return NO;
-    if (gTBAlertItemLogs < 8) {
-        gTBAlertItemLogs++;
-        TBLog(@"power", @"低电量提醒：已拦截 %@", name);
-    }
     return YES;
 }
 
@@ -1214,16 +1196,12 @@ static void tb_activateAlertItemAnimated(id self, SEL _cmd, id item, BOOL animat
     do { \
         clsVar = objc_getClass(clsName); \
         if (clsVar) { \
-            total++; \
-            if (TBInstallHook(clsVar, selName, args, (IMP)(repl), (IMP *)(origPtr), isClass)) attached++; \
+            TBInstallHook(clsVar, selName, args, (IMP)(repl), (IMP *)(origPtr), isClass); \
         } \
     } while (0)
 
 void TBIInstallSpringBoardHooks(void) {
-    NSInteger attached = 0, total = 0;
     Class cls = Nil;
-
-    TBLog(@"sb", @"桌面进程开始安装 hook");
 
     TB_TRY_HOOK(cls, "SBIconController", "isAppLibraryAllowed", 2, tb_isAppLibraryAllowed, &tb_orig_isAppLibraryAllowed, NO);
     TB_TRY_HOOK(cls, "SBIconController", "isAppLibrarySupported", 2, tb_isAppLibrarySupported, &tb_orig_isAppLibrarySupported, NO);
@@ -1235,18 +1213,33 @@ void TBIInstallSpringBoardHooks(void) {
     {
         Class defaultsCls = objc_getClass("SBFloatingDockDefaults");
         if (defaultsCls) {
-            // 这个方法在不同系统版本上可能是实例方法、也可能是类方法，两个位置都试。
-            // 但同一个 selector 只会被装上其中一个，所以计数按 1 算 ——
-            // 以前按 2 算，诊断里就永远显示 9/10，看着像漏了一项。
-            total += 1;
-            BOOL onInstance = TBHookBOOLGetterEx(defaultsCls, "appLibraryEnabled", NO, kDisableAppLibrary);
-            BOOL onClass = TBHookBOOLGetterEx(defaultsCls, "appLibraryEnabled", YES, kDisableAppLibrary);
-            if (onInstance || onClass) attached++;
+            // 这个方法在不同系统版本上可能是实例方法、也可能是类方法，两个位置都试；
+            // 同一个 selector 只会被装上其中一个。
+            TBHookBOOLGetterEx(defaultsCls, "appLibraryEnabled", NO, kDisableAppLibrary);
+            TBHookBOOLGetterEx(defaultsCls, "appLibraryEnabled", YES, kDisableAppLibrary);
         }
     }
 
     TB_TRY_HOOK(cls, "SBHomeGrabberView", "setAlpha:", 3, tb_homeGrabberSetAlpha, &tb_orig_homeGrabberSetAlpha, NO);
     TB_TRY_HOOK(cls, "SBHomeGrabberView", "layoutSubviews", 2, tb_homeGrabberLayout, &tb_orig_homeGrabberLayout, NO);
+
+    // ★ 1.9.20：隐藏桌面图标文字。
+    //   只接管「这个图标要不要显示名字」这一个返回值，不改排版、不写 ivar：
+    //     · 首选 -[SBIconView _shouldShowLabel]（返回 BOOL）。SpringBoardHome 的
+    //       运行时头文件里从 iOS 15.5 起就有这个方法，16.6.1 同属该框架；
+    //       新建的图标视图和翻页时才加载的页面都会在构建时问它，所以不用轮询。
+    //     · 万一某个版本没有它，再退到 -[SBIconView isLabelHidden]（返回 BOOL，
+    //       YES = 已隐藏），这一层用「强制返回 YES」的安装器。
+    //   hook 一直装着，是否生效由开关实时决定 —— 关着时就是原样返回。
+    {
+        Class iconCls = objc_getClass("SBIconView");
+        if (iconCls) {
+            BOOL ok = TBHookBOOLGetterEx(iconCls, "_shouldShowLabel", NO, kHideIconLabels);
+            if (!ok) {
+                TBHookBoolGetterForced(iconCls, "isLabelHidden", NO, YES, kHideIconLabels);
+            }
+        }
+    }
 
     // 透明 Dock：只在普通 Dock（SBDockView）挂载到窗口时应用一次。
     // 不在任何排版回调里写视图状态 —— 这是 1.2.x 十一轮排查换来的一条硬约束。
@@ -1282,21 +1275,15 @@ void TBIInstallSpringBoardHooks(void) {
     //   回调里实时读开关，关着就什么都不做。
     TBStartLowPowerObservers();
 
-    // 装完 5 秒写一次「低电量自检」，并顺带走一次判断：
-    // 注销（SpringBoard 重启）时如果本来就是锁屏状态，也能补上这一次。
+    // 注销（SpringBoard 重启）时如果本来就是锁屏状态，5 秒后补一次判断。
     // 一次性 dispatch_after，不是常驻定时器。
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        TBLowPowerSelfCheck();
         TBLowPowerHandleLockEvent(@"启动自检");
     });
-
-    TBWriteHookStatus(@"SpringBoard", attached, total);
-    TBLog(@"sb", @"桌面 hook 安装完成：%ld 项", (long)attached);
 }
 
 void TBIInstallPreferencesHooks(void) {
-    NSInteger attached = 0, total = 0;
     Class cls = Nil;
 
     TB_TRY_HOOK(cls, "PSListController", "specifiers", 2, tb_specifiers, &tb_orig_specifiers, NO);
@@ -1319,8 +1306,6 @@ void TBIInstallPreferencesHooks(void) {
                 tb_psViewDidLoad, &tb_orig_psViewDidLoad, NO);
 
     TBTryInstallPreferencesLazyHooksWithRetry();
-
-    TBWriteHookStatus(@"Preferences", attached, total);
 }
 
 static BOOL gTBSafariInstalled = NO;
@@ -1458,29 +1443,6 @@ typedef struct {
 static TBSafariCompRec gTBSafariCompRecs[32];
 static int gTBSafariCompCount = 0;
 
-// 诊断用：到底接管了哪些「类 + 方法(参数个数)」，写进状态文件。
-// 有了这行，出问题时不用猜「钩上了没有、钩到哪一层」。
-static NSMutableArray<NSString *> *gTBSafariHooked = nil;
-
-static void TBSafariRecordDetail(Class cls, SEL sel, unsigned int nargs) {
-    if (!gTBSafariHooked) gTBSafariHooked = [NSMutableArray array];
-    if (gTBSafariHooked.count >= 16) return;
-    const char *clsName = cls ? class_getName(cls) : "?";
-    const char *selName = sel ? sel_getName(sel) : "?";
-    [gTBSafariHooked addObject:[NSString stringWithFormat:@"%s -%s (%u)", clsName, selName, nargs]];
-}
-
-static void TBSafariWriteDetail(void) {
-    if (!gTBSafariHooked.count) return;
-    @try {
-        NSString *path = TBHookStatusPath();
-        NSMutableDictionary *all = [NSMutableDictionary dictionaryWithContentsOfFile:path];
-        if (!all) all = [NSMutableDictionary dictionary];
-        all[@"SafariHooked"] = [gTBSafariHooked copy];
-        [all writeToFile:path atomically:YES];
-    } @catch (__unused NSException *e) {}
-}
-
 static IMP TBSafariCompOriginal(void *self, SEL _cmd) {
     Class cls = object_getClass((__bridge id)self);
     for (int i = 0; i < gTBSafariCompCount; i++) {
@@ -1570,13 +1532,7 @@ static BOOL TBSafariBlockSafeForEmpty(void *block) {
 //     （__bridge 之后赋给 __strong 的 block 变量，ARC 会自动 _Block_copy）。
 static void TBSafariDeliverEmpty(void *handler) {
     if (!handler) return;
-    if (!TBSafariBlockSafeForEmpty(handler)) {
-        // ★ 1.4.0：这条以前是裸 TBLog —— 地址栏每敲一个键都会走到这里，
-        //   等于每输入一个字符就往磁盘写一行。改成 60 秒一次，行为不变。
-        TBLogThrottled(@"safari", @"skip-unsafe-block", 60.0,
-                       @"跳过回调：block 签名含非对象参数，按对象调用会崩");
-        return;
-    }
+    if (!TBSafariBlockSafeForEmpty(handler)) return;   // 回调形状不安全：不回调 = 没有补全
     void (^callback)(id, id, id) = (__bridge void (^)(id, id, id))handler;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @try {
@@ -1598,9 +1554,9 @@ static void TBSafariDeliverEmpty(void *handler) {
 //      void * 不参与 ARC，寄存器原样透传，任何类型都安全。
 //      （这一条做过本机 ABI 实跑验证：id 版必崩，void * 版全过。）
 
-// 拦截 + 记日志（带上真正的方法名，日志里就能看出是谁被调用了）。
+// 拦截：直接给调用方一个空结果。
 static void TBSafariBlockComp(SEL c, void *handler) {
-    if (c) TBNoteSafariBlockedNamed(NSStringFromSelector(c));
+    (void)c;
     TBSafariDeliverEmpty(handler);
 }
 
@@ -1688,7 +1644,6 @@ static BOOL TBSafariInstallCompletionMethod(Class cls, SEL sel) {
     gTBSafariCompRecs[gTBSafariCompCount].sel = sel;
     gTBSafariCompRecs[gTBSafariCompCount].orig = original;
     gTBSafariCompCount++;
-    TBSafariRecordDetail(cls, sel, nargs);
     return YES;
 }
 
@@ -1781,7 +1736,6 @@ static id TBSafariObjForward(void *s, SEL c, unsigned int nargs,
     TBSafariObjRec *rec = TBSafariObjFind(s, c);
 
     if (TBool(kDisableAutoFill)) {
-        TBNoteSafariBlockedNamed(NSStringFromSelector(c));
         return (rec && rec->nilResult) ? nil : @[];
     }
     if (!rec || !rec->orig) return nil;
@@ -1840,7 +1794,6 @@ static BOOL TBSafariInstallObjHook(Class cls, const char *selName, BOOL nilResul
     gTBSafariObjRecs[gTBSafariObjCount].orig = original;
     gTBSafariObjRecs[gTBSafariObjCount].nilResult = nilResult;
     gTBSafariObjCount++;
-    TBSafariRecordDetail(cls, sel, nargs + 2);
     return YES;
 }
 
@@ -1872,10 +1825,7 @@ static void tb_safari_void1(void *s, SEL c, void *a1) {
             if (gTBSafariVoidRecs[i].sel == c) { orig = gTBSafariVoidRecs[i].orig; break; }
         }
     }
-    if (TBool(kDisableAutoFill)) {
-        TBNoteSafariBlockedNamed(NSStringFromSelector(c));
-        return;                       // 不设置 = 不补全
-    }
+    if (TBool(kDisableAutoFill)) return;   // 不设置 = 不补全
     if (orig) ((void (*)(void *, SEL, void *))orig)(s, c, a1);
 }
 
@@ -1897,7 +1847,6 @@ static BOOL TBSafariInstallVoidSetterHook(Class cls, const char *selName) {
     gTBSafariVoidRecs[gTBSafariVoidCount].sel = sel;
     gTBSafariVoidRecs[gTBSafariVoidCount].orig = original;
     gTBSafariVoidCount++;
-    TBSafariRecordDetail(cls, sel, 3);
     return YES;
 }
 
@@ -1921,13 +1870,13 @@ static NSInteger TBSafariHookProviderLayer(void) {
 // ---- 地址栏：不让 top hit 被「反射」进输入框 ----
 static void (*tb_orig_setTopHit)(id, SEL, id);
 static void tb_setTopHit(id self, SEL _cmd, id item) {
-    if (TBool(kDisableAutoFill)) { TBNoteSafariBlockedNamed(@"_setTopHit:"); return; }   // 不设置 = 不补全
+    if (TBool(kDisableAutoFill)) return;   // 不设置 = 不补全
     if (tb_orig_setTopHit) tb_orig_setTopHit(self, _cmd, item);
 }
 
 static void (*tb_orig_setReflectedItem)(id, SEL, id);
 static void tb_setReflectedItem(id self, SEL _cmd, id item) {
-    if (TBool(kDisableAutoFill)) { TBNoteSafariBlockedNamed(@"setReflectedItem:"); return; }
+    if (TBool(kDisableAutoFill)) return;
     if (tb_orig_setReflectedItem) tb_orig_setReflectedItem(self, _cmd, item);
 }
 
@@ -2082,10 +2031,7 @@ static NSInteger TBSafariHookFamilies(void) {
 static void (*tb_orig_bestMatches)(id, SEL, id, id *, id *, unsigned long long, long long, id);
 static void tb_bestMatches(id self, SEL _cmd, id typed, id *topHits, id *matches,
                            unsigned long long limit, long long queryID, id parameters) {
-    if (TBool(kDisableAutoFill)) {
-        TBNoteSafariBlockedNamed(@"URLCompletionDatabase.getBestMatches");
-        return;                       // 不填任何结果 = 没有补全项
-    }
+    if (TBool(kDisableAutoFill)) return;   // 不填任何结果 = 没有补全项
     if (tb_orig_bestMatches) {
         tb_orig_bestMatches(self, _cmd, typed, topHits, matches, limit, queryID, parameters);
     }
@@ -2095,10 +2041,7 @@ static void tb_bestMatches(id self, SEL _cmd, id typed, id *topHits, id *matches
 static void (*tb_orig_bestMatchesProfile)(id, SEL, id, id, id *, id *, unsigned long long, long long, id);
 static void tb_bestMatchesProfile(id self, SEL _cmd, id typed, id profile, id *topHits, id *matches,
                                   unsigned long long limit, long long queryID, id parameters) {
-    if (TBool(kDisableAutoFill)) {
-        TBNoteSafariBlockedNamed(@"URLCompletionDatabase.getBestMatches(profile)");
-        return;
-    }
+    if (TBool(kDisableAutoFill)) return;
     if (tb_orig_bestMatchesProfile) {
         tb_orig_bestMatchesProfile(self, _cmd, typed, profile, topHits, matches, limit, queryID, parameters);
     }
@@ -2129,71 +2072,27 @@ static BOOL TBInstallSafariCompletionHooks(void) {
 //   方法名」的阶段让设备自己报出真实方法名。现在关键类都已经显式接管，
 //   它的信息价值抵不上启动时那一次全表扫描，直接去掉。
 
-// 每一层「累计」接管了多少项。
-//
-// ★ 1.2.4 修正：原来上报的是「本轮新增」。第一轮 5/4/3/5 报得很好，
-//   第二轮所有类都已经挂过了，TBInstallHook 一律返回 NO → 本轮新增 0 →
-//   四条 0 把前面的数字整个覆盖掉，诊断页于是显示「分层接管 0 · 0 · 0 · 0」，
-//   和「已拦截 5 次」自相矛盾。累计值只增不减，才是「这一层到底有没有钩到」。
-static NSInteger gTBSafariLayerTotal[4] = { 0, 0, 0, 0 };
-
-static void TBSafariNoteLayer(int layer, NSInteger added) {
-    if (layer < 0 || layer > 3) return;
-    if (added > 0) gTBSafariLayerTotal[layer] += added;
-    if (gTBSafariLayerTotal[layer] < 0) gTBSafariLayerTotal[layer] = 0;
-    @try { TBNoteSafariLayerCount(layer, gTBSafariLayerTotal[layer]); }
-    @catch (__unused NSException *e) {}
-}
-
 void TBIInstallSafariHooks(void) {
     if (gTBSafariInstalled) return;
-
-    static int gTBSafariRound = 0;
-    gTBSafariRound++;
-
-    NSInteger attached = 0;
-
-    if (gTBSafariRound == 1) {
-        TBLog(@"safari", @"==== Safari 进程开始安装（%@ · iOS %@）====",
-              TBProcessName(), [[UIDevice currentDevice] systemVersion]);
-        BOOL on = TBool(kDisableAutoFill);
-        int channel = TBPreferencesChannel();
-        TBLog(@"safari", @"开关=%@ · 偏好读取通道=%d（0=读不到 1=CFPreferences 2=任意用户 3=直读 plist 4=通知通道 5=沙盒兜底）",
-              on ? @"开" : @"关", channel);
-        if (channel == 0) {
-            TBLog(@"safari", @"★ 读不到开关值：在这个进程里做什么都不会生效，先解决读取问题");
-        }
-        if (TBStateChannelValid()) {
-            TBLog(@"safari", @"跨沙盒状态通道已就绪（1.2.3）");
-        }
-    }
 
     // ① 客户端层：MobileSafariUI 的 URLCompletionProvider（真正取数据的地方）。
     //    这一层才是 iOS 16 的地址栏补全入口，见上面的长注释。
     NSInteger providerHooks = TBSafariHookProviderLayer();
-    attached += providerHooks;
-    TBSafariNoteLayer(0, providerHooks);
 
     // ①-b 地址栏 UI 层：不让 top hit 被「反射」成完整网址。
     NSInteger fieldHooks = TBSafariHookFieldLayer();
-    attached += fieldHooks;
-    TBSafariNoteLayer(1, fieldHooks);
 
     // ①-c 兼容层：别的客户端（SafariServices 等）走 proxy / snapshot 的情况。
     //     对 MobileSafari 无效，但留着不冲突、也不改坏任何东西。
     NSInteger clientHooks = TBSafariHookCompletionClasses();
-    attached += clientHooks;
-    TBSafariNoteLayer(2, clientHooks);
 
     // ①-c2 按关键字扫全进程（1.2.2）：类名只要带 CompletionProvider / URLCompletion /
     //      CompletionList / UnifiedField / URLField / AddressField 就接管。
     //      这一层才是「不管苹果怎么改前缀都能撞上」的那一层。
     NSInteger familyHooks = TBSafariHookFamilies();
-    attached += familyHooks;
-    TBSafariNoteLayer(3, familyHooks);
 
     // ①-d 最底层：进程内 WBSURLCompletionDatabase（provider 下面那道保险）。
-    if (TBInstallSafariCompletionHooks()) attached += 1;
+    TBInstallSafariCompletionHooks();
 
     // ② 表单 / 联系信息自动填充。注意：密码、通行密钥、信用卡相关的 selector
     //    一律跳过（TBSafariIsCredentialSelector），这是明确要求保留的能力。
@@ -2220,11 +2119,11 @@ void TBIInstallSafariHooks(void) {
         };
         for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
             NSString *candidate = [NSString stringWithUTF8String:candidates[i]];
-            if (TBSafariHookOne(cls, candidate, done)) attached++;
+            TBSafariHookOne(cls, candidate, done);
         }
 
-        attached += TBSafariScanClass(cls, NO, done);
-        attached += TBSafariScanClass(cls, YES, done);
+        TBSafariScanClass(cls, NO, done);
+        TBSafariScanClass(cls, YES, done);
         gTBSafariFormHooksDone = YES;
     }
 
@@ -2232,25 +2131,8 @@ void TBIInstallSafariHooks(void) {
     // 启动瞬间就全部 dlopen 进来）：
     //   · 一个都没挂上 → 继续重试（最多 20 轮，约 2 分钟）；
     //   · 已经有战果   → 再补两轮，防止另一个类稍后才加载（例如 snapshot）。
-    // 状态里报的是「累计挂载数」，避免后几轮 0 项把前面的成果覆盖成 0。
-    static NSInteger gTBSafariAttachedTotal = 0;
     static int gTBSafariExtraRetry = 0;
     static int gTBSafariSlowRetry = 0;
-    gTBSafariAttachedTotal += attached;
-
-    // 诊断：Safari 是沙盒进程，先确认它到底能不能读到开关值，
-    // 以及退让到了哪条通道（1=CFPreferences 2=任意用户 3=直读 plist 0=读不到）。
-    // 这个结果会让桌面写进状态文件，设置页据此提示 —— channel 0 意味着
-    // 在 Safari 里做什么都不会生效，不要再靠猜。
-    @try {
-        // ★ 分成两句，不要写成 TBNoteSafariPrefState(TBPreferencesChannel(), TBool(...))：
-        //   C 语言里函数实参的求值顺序是未定义的，右结合时 TBool() 先跑（它才会
-        //   更新通道号），左结合时 TBPreferencesChannel() 先跑，拿到的是上一次的
-        //   旧通道号 —— 诊断里就会出现「关 · 通道 0」这种自相矛盾的记录。
-        BOOL prefOn = TBool(kDisableAutoFill);
-        int prefChannel = TBPreferencesChannel();
-        TBNoteSafariPrefState(prefChannel, prefOn);
-    } @catch (__unused NSException *e) {}
 
     BOOL shouldRetry = NO;
     int64_t delay = 0;
@@ -2280,18 +2162,8 @@ void TBIInstallSafariHooks(void) {
                        dispatch_get_main_queue(), ^{
             TBIInstallSafariHooks();
         });
-        TBWriteHookStatus(@"Safari", gTBSafariAttachedTotal, gTBSafariAttachedTotal);
-        TBSafariWriteDetail();
-        // 把「这一轮装了几项」用 Darwin 通知报给桌面：即使 Safari 写不了盘、
-        // tbnetd 也没转发成功，桌面日志里也一定会出现这一行。
-        TBNoteSafariHookCount(gTBSafariAttachedTotal);
         return;                              // 不标记完成，等下一轮
     }
 
     gTBSafariInstalled = YES;
-    TBWriteHookStatus(@"Safari", gTBSafariAttachedTotal, gTBSafariAttachedTotal);
-    TBSafariWriteDetail();
-    TBNoteSafariHookCount(gTBSafariAttachedTotal);
-    TBLog(@"safari", @"安装结束：累计接管 %ld 项（开关=%@）",
-          (long)gTBSafariAttachedTotal, TBool(kDisableAutoFill) ? @"开" : @"关");
 }

@@ -46,111 +46,6 @@
 #define TB_STATUS_PATH  @"/var/mobile/Library/Preferences/com.zengyong.ios16toolbox.netd.plist"
 
 // ---------------------------------------------------------------------------
-// 诊断日志转发
-//
-// MobileSafari 是沙盒进程，写不进 /var/mobile/Library/Preferences —— 它只能
-// 把日志写在自己的 tmp 目录里（iOS16Toolbox.safari.log）。设置 App 也读不到
-// 别的 App 的容器。所以由本服务（root、无沙盒）每隔几秒把新内容搬到
-// /var/mobile/Library/Preferences/com.zengyong.ios16toolbox.safari.log，
-// 设置里的「诊断日志」页就能读到了。
-//
-// 只做「追加 + 按大小截断」，不解析、不改写内容；任何一步失败都只跳过。
-// ---------------------------------------------------------------------------
-#define TB_SHARED_SAFARI_LOG @"/var/mobile/Library/Preferences/com.zengyong.ios16toolbox.safari.log"
-#define TB_SAFARI_LOG_NAME   @"iOS16Toolbox.safari.log"
-#define TB_SHARED_LOG_LIMIT  (200 * 1024)
-
-static NSMutableDictionary<NSString *, NSNumber *> *gLogOffsets = nil;
-static double gLastRelay = 0;
-// 诊断用：这一轮扫了多少个 App 容器、有没有看到 Safari 的日志文件。
-// 之前「Safari 日志不存在」既可能是 Safari 没写，也可能是本服务根本没扫到，
-// 两个原因混在一起没法判断。把这两个数字报出去，就能一眼分清。
-static NSInteger gLastScanCount = 0;
-static NSInteger gLastSeeCount = 0;
-
-static void TBAppendToSharedLog(NSData *data) {
-    if (!data.length) return;
-    NSFileManager *fm = [NSFileManager defaultManager];
-    if (![fm fileExistsAtPath:TB_SHARED_SAFARI_LOG]) {
-        [fm createFileAtPath:TB_SHARED_SAFARI_LOG contents:data
-                  attributes:@{ NSFilePosixPermissions: @0644 }];
-        return;
-    }
-
-    @try {
-        // 超过上限就先砍掉前一半，日志不能无限长大。
-        NSDictionary *attr = [fm attributesOfItemAtPath:TB_SHARED_SAFARI_LOG error:nil];
-        unsigned long long size = [attr fileSize];
-        if (size > TB_SHARED_LOG_LIMIT) {
-            NSData *all = [NSData dataWithContentsOfFile:TB_SHARED_SAFARI_LOG];
-            if (all.length > TB_SHARED_LOG_LIMIT) {
-                NSData *tail = [all subdataWithRange:NSMakeRange(all.length - TB_SHARED_LOG_LIMIT / 2,
-                                                                 TB_SHARED_LOG_LIMIT / 2)];
-                [tail writeToFile:TB_SHARED_SAFARI_LOG atomically:YES];
-            }
-        }
-
-        NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:TB_SHARED_SAFARI_LOG];
-        if (!handle) return;
-        [handle seekToEndOfFile];
-        [handle writeData:data];
-        [handle closeFile];
-        [fm setAttributes:@{ NSFilePosixPermissions: @0644 }
-             ofItemAtPath:TB_SHARED_SAFARI_LOG error:nil];
-    } @catch (__unused NSException *e) {}
-}
-
-static void TBRelaySafariLogs(void) {
-    @try {
-        if (!gLogOffsets) gLogOffsets = [NSMutableDictionary dictionary];
-
-        NSFileManager *fm = [NSFileManager defaultManager];
-        NSArray *containers = [fm contentsOfDirectoryAtPath:@"/var/mobile/Containers/Data/Application"
-                                                      error:nil];
-        if (!containers.count) { gLastScanCount = 0; return; }
-        gLastScanCount = (NSInteger)containers.count;
-        gLastSeeCount = 0;
-
-        NSMutableData *pending = [NSMutableData data];
-        for (NSString *uuid in containers) {
-            if (![uuid isKindOfClass:[NSString class]] || uuid.length == 0) continue;
-
-            NSString *path = [NSString stringWithFormat:
-                              @"/var/mobile/Containers/Data/Application/%@/tmp/%@", uuid, TB_SAFARI_LOG_NAME];
-            NSDictionary *attr = [fm attributesOfItemAtPath:path error:nil];
-            if (!attr) continue;
-            gLastSeeCount++;
-
-            unsigned long long size = [attr fileSize];
-            unsigned long long offset = [gLogOffsets[path] unsignedLongLongValue];
-            if (size <= offset) continue;              // 没有新内容（或被清空过）
-
-            NSFileHandle *reader = [NSFileHandle fileHandleForReadingAtPath:path];
-            if (!reader) continue;
-            NSData *chunk = nil;
-            @try {
-                [reader seekToFileOffset:offset];
-                chunk = [reader readDataToEndOfFile];
-            } @catch (__unused NSException *e) {
-                chunk = nil;
-            }
-            @try { [reader closeFile]; } @catch (__unused NSException *e) {}
-
-            if (chunk.length) {
-                [pending appendData:chunk];
-                gLogOffsets[path] = @(offset + chunk.length);
-                if (gLogOffsets.count > 128) [gLogOffsets removeAllObjects];   // 防止无限增长
-            }
-        }
-
-        if (pending.length) {
-            TBAppendToSharedLog(pending);
-            gLastRelay = [[NSDate date] timeIntervalSince1970];
-        }
-    } @catch (__unused NSException *e) {}
-}
-
-// ---------------------------------------------------------------------------
 // App 联网控制 —— 系统级 NECP 策略（NetworkExtension 私有接口）
 //
 // 1.6.1 及以前用的是 SettingsCellular.framework 的 PSAppDataUsagePolicyCache。
@@ -574,13 +469,7 @@ static NSArray<NSString *> *TBReadBlockedList(void) {
 #define TB_KEY_THERMAL @"AntiThermalDim"
 
 static int    gThermalOn   = -1;    // -1 = 还不知道；0/1 = 上一次处理过的开关值
-static double gThermalAt   = 0;     // 上一次重启的时间（CFAbsoluteTime，只用于 10 秒防抖比较）
-// ★ 1.7.1：上面那个是 CFAbsoluteTime（2001-01-01 起算），不能直接写进状态文件 ——
-//   诊断页按 Unix 时间解释它，1.7.0 里就显示成了「1995-11-30 21:08:20」。
-//   防抖比较必须继续用它（单调、不受用户改系统时间影响），
-//   所以另存一个 Unix 时间专门给状态文件用。
-static double gThermalAtUnix = 0;   // 上一次重启的时间（Unix 秒，写进状态文件）
-static int    gThermalKick = 0;     // 重启过多少次（诊断用）
+static double gThermalAt   = 0;     // 上一次重启的时间（只用于 10 秒防抖比较）
 
 static BOOL TBReadThermalPref(void) {
     // 先问 cfprefsd（拿 mobile 用户的域）：设置页刚拨完开关时，
@@ -638,8 +527,6 @@ static BOOL TBRestartThermalDaemon(void) {
     if (pid <= 0) return NO;
     if (kill(pid, SIGTERM) != 0) return NO;
     gThermalAt = CFAbsoluteTimeGetCurrent();
-    gThermalAtUnix = [[NSDate date] timeIntervalSince1970];
-    gThermalKick++;
     return YES;
 }
 
@@ -664,18 +551,12 @@ static void TBWriteStatus(NSInteger blocked, BOOL ok, NSString *note) {
         //   · allowed 是 1.6.1 那套「按 App 放行」留下的，NECP 改造后没有对应概念；
         //   · 后三个是「扫容器转发 Safari 日志」的计数，已证实本机永远扫到 0 个容器。
         // 一直显示 0 会让人以为是坏了，所以不再写进状态。
+        // 只写设置页真正会读的四个字段：这关系到「后台服务在不在跑 / 上次成功没有」。
         NSDictionary *status = @{
             @"updated":  @([[NSDate date] timeIntervalSince1970]),
             @"blocked":  @(blocked),
             @"ok":       ok ? @YES : @NO,
-            @"note":     note.length ? note : @"",
-            // 1.7.0：温控开关当前值 + 重启过温控服务几次 + 上次重启时间。
-            // 诊断页靠它判断「开关变了但服务没被重启」这种情况。
-            // 1.7.1：thermalAt 必须写 Unix 时间（用 gThermalAtUnix），
-            //        写 gThermalAt 会在诊断页显示成 1995 年。
-            @"thermal":     @(gThermalOn == 1 ? 1 : 0),
-            @"thermalKick": @(gThermalKick),
-            @"thermalAt":   @(gThermalAtUnix)
+            @"note":     note.length ? note : @""
         };
         [status writeToFile:TB_STATUS_PATH atomically:YES];
         // 这条文件是给「设置」进程读的，权限必须是 mobile 可读。
@@ -1033,14 +914,13 @@ static void TBWorkdayRefreshIfNeeded(BOOL force) {
                     if (TBHolidayMergeSave(parsed, year)) {
                         gotAny = YES;
                         if (targetYear == year) gotThisYear = YES;
-                        NSLog(@"[tbnetd] holiday %ld updated via %@", (long)targetYear, url);
                         break;
                     }
                 }
             }
 
             if (!gotAny) {
-                NSLog(@"[tbnetd] holiday data unavailable, keep previous cache");
+                // 取不到就继续用上一次的缓存，桌面按「周一到周五」兜底。
             } else if (gotThisYear) {
                 // 让桌面立刻用新数据重算一次，不用等 30 分钟心跳。
                 CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
@@ -1078,8 +958,7 @@ int main(int argc, char *argv[]) {
             // 这一步只是让「还在跑的那个 tbnetd」也能立刻放行。
             NSInteger applied = 0;
             NSString *note = nil;
-            BOOL ok = TBApplyBlockedApps(@[], &applied, &note);
-            NSLog(@"[tbnetd] allow-all: ok=%d note=%@", ok, note ?: @"");
+            TBApplyBlockedApps(@[], &applied, &note);
             return 0;
         }
 
@@ -1110,14 +989,6 @@ int main(int argc, char *argv[]) {
                                         NULL,
                                         CFNotificationSuspensionBehaviorDeliverImmediately);
 
-        // 日志转发：把 Safari 写在自己沙盒 tmp 里的日志搬到共享路径。
-        //
-        // ★ 1.4.0：原来是单独的 3 秒定时器，每次都要遍历 /var/mobile/Containers
-        //   下几百个 App 目录、逐个 stat 一次 —— 一天 28800 次全量扫描，只为了一
-        //   份诊断日志。现在合并到下面的 30 秒心跳里（心跳本来就要跑），
-        //   少一个定时器、少 10 倍 I/O；日志最多晚 30 秒出现，对排查没有影响。
-        TBRelaySafariLogs();
-
         // 工作日闹钟：启动时补一次数据（开关关着就什么都不做）。
         TBWorkdayRefreshIfNeeded(NO);
 
@@ -1129,7 +1000,6 @@ int main(int argc, char *argv[]) {
             0, 0,
             ^(CFRunLoopTimerRef t) {
                 TBSyncPolicies(applied);
-                TBRelaySafariLogs();
                 TBPublishToolboxState();   // 状态自愈：就算某次通知丢了，30 秒内对齐
                 TBSyncThermal(NO);         // 开关通知丢了的兜底：30 秒内也会对齐
                 TBWorkdayRefreshIfNeeded(NO);   // 数据过期才真的联网
