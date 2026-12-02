@@ -409,12 +409,28 @@ static BOOL TBDockSideGateWanted(void) {
     return cached;
 }
 
-// 「iPad 左侧竖排」的几何判据。真机数据：115 × 844（高 / 宽 = 7.3）。
-// 底部横条在竖屏是 390 × 77（比值 0.20）、横屏是 844 × 77（比值 0.09），
-// 所以「高 > 宽 × 2 且宽 < 200」只会命中竖排形态，不会碰到正常 Dock。
-static BOOL TBDockRectIsSideShaped(CGRect rect) {
+// ---- 1.9.16：只认 Dock 本体，不再拿「任意一个竖细条子视图」当判据 ----
+//
+// 1.9.15 的真机日志把误判拍得很清楚（2026-12-02 09:08~09:09）：
+//   09:08:57.916  侧边修法[上滑判定]：命中 UIView{194,9,1,38}，先把 Dock 窗口藏起来
+//   09:09:01.931  侧边修法：仍是竖排 UIView{325,16,1,62}，再等 0.29 秒
+// 命中的都是 1pt 宽的装饰细条（1×38 / 1×62），一次都没碰到 Dock 本体。
+// 1.9.15 的判据只有「高 > 宽×2 且宽 < 200」，1×38、1×62 全部满足 ——
+// 于是**竖屏回桌面也会命中**：第 3 轮 Dock 明明是 {0,856,390,77} 的底部横条，
+// 窗口却被白白藏了 1.07 秒（57.916 → 58.991），用户看到的就是「Dock 不见了又冒出来」。
+//
+// 真机几何（同一份日志，全部是 SBFloatingDockView 本体）：
+//   竖排 {-134,0,115,844} / {0,0,115,844} → 844 > 115×2，命中
+//   底部 {0,767,390,77} / {0,856,390,77}  → 77 < 390×2，不命中
+// 所以判据必须两条同时成立：类名是 *FloatingDockView，且 高 > 宽 × 2。
+// 用类名而不是「容器」，是因为 Dock 窗口是 {0,0,390,844}（全屏），窗口本身没有形态可言。
+static BOOL TBDockViewIsSideShapedDock(UIView *view) {
+    if (!view) return NO;
+    NSString *cls = NSStringFromClass(object_getClass(view));
+    if (![cls hasSuffix:@"FloatingDockView"]) return NO;
+    CGRect rect = view.frame;
     if (rect.size.width <= 0.0 || rect.size.height <= 0.0) return NO;
-    return (rect.size.height > rect.size.width * 2.0) && (rect.size.width < 200.0);
+    return rect.size.height > rect.size.width * 2.0;
 }
 
 // 当前所有窗口（与取证那段同一套枚举方式，不新增任何系统调用）。
@@ -431,12 +447,12 @@ static NSArray<UIWindow *> *TBDockAllWindows(void) {
     return windows;
 }
 
-// 在 Dock 窗口的子树里找一个「竖排形态」的视图。深度与节点预算都卡死，
+// 在 Dock 窗口的子树里找 Dock 本体、且它此刻是竖排。深度与节点预算都卡死，
 // 这是一次性调用（只在手势那一刻走一次），不是周期遍历。
 static UIView *TBDockFindSideShaped(UIView *view, NSInteger depth, NSInteger *budget) {
     if (!view || depth > 9 || *budget <= 0) return nil;
     (*budget)--;
-    if (![view isKindOfClass:[UIWindow class]] && TBDockRectIsSideShaped(view.frame)) {
+    if (TBDockViewIsSideShapedDock(view)) {
         return view;
     }
     for (UIView *sub in view.subviews) {
@@ -452,15 +468,21 @@ static void TBDockSideGateHide(UIWindow *window) {
     } @catch (__unused NSException *e) {}
 }
 
-// 放出：先看形态是否已经变回横条。仍是竖排就再等一轮，最后无条件放出（宁可有一下，
-// 也不能让用户一直没有 Dock）。
+// 放出：只在 Dock 已经变回底部横条时才放。仍是竖排就再等一轮，最多 4 轮
+// （0.46 + 4×0.29 = 1.62 秒）后无条件放出 —— 宁可多藏一会儿，
+// 也不能在它还是竖排的时候露出来。
+//
+// 1.9.15 的日志证明原来「2 轮后（1.05 秒）强制放出」是错的：
+//   09:09:02.228 仍是竖排（第 3 次）→ 02.527 强制放出 → 02.888 才归位成 {0,767,390,77}，
+//   中间 0.36 秒竖排 Dock 整个露在屏幕左边缘，比藏起来更难看。
+// 真机归位时刻是 +1.40s，所以 4 轮（1.62 秒）刚好把它盖住。
 static void TBDockSideGateRelease(UIWindow *window, NSUInteger gen, NSInteger attempt) {
     if (gen != gTBDockSideGateGen) return;              // 新一轮已经接管，旧块作废
     @try {
         NSInteger budget = 400;
         UIView *side = TBDockFindSideShaped(window, 0, &budget);
-        if (side && attempt < 2) {
-            if (gTBDockSideGateLogs < 14) {
+        if (side && attempt < 4) {
+            if (gTBDockSideGateLogs < 30) {
                 gTBDockSideGateLogs++;
                 TBLog(@"dock", @"侧边修法：仍是竖排 %@{%.0f,%.0f,%.0f,%.0f}，再等 0.29 秒",
                       NSStringFromClass(object_getClass(side)),
@@ -543,7 +565,10 @@ static void TBDockSideGateArm(NSString *why) {
 
         gTBDockSideGateActive = YES;
         NSUInteger gen = ++gTBDockSideGateGen;
-        if (gTBDockSideGateLogs < 6) {
+        // 1.9.16：上限从 6 提到 20。1.9.15 就是因为前几轮把额度用完，
+        // 第 4 轮（唯一真正竖排的那一次）的「命中」行被吞掉，
+        // 当时只能靠「仍是竖排」那几行反推它确实动手了。
+        if (gTBDockSideGateLogs < 20) {
             gTBDockSideGateLogs++;
             TBLog(@"dock", @"侧边修法[%@]：命中 %@{%.0f,%.0f,%.0f,%.0f}，先把 Dock 窗口藏起来",
                   why, NSStringFromClass(object_getClass(side)),
