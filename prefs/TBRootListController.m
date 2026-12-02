@@ -66,8 +66,7 @@ extern char **environ;
 #define kFloatingDockRecents @"FloatingDockRecents"
 // 1.9.6 新增：改用系统自带的 iPad 浮动 Dock（实验，与上面那条互斥）
 #define kSystemFloatingDock  @"SystemFloatingDock"
-// 1.9.13 新增：系统版「回桌面闪一下 / 飞一下」的两个可选修法（默认都关，用户自己 A/B）
-#define kFixDockSnap         @"FixDockSnap"
+// 1.9.14：系统版「回桌面闪一下 / 飞一下」的修法（默认关）
 #define kFixDockDeferShow    @"FixDockDeferShow"
 
 // 行标识：didSelect 靠它认行，和界面文案完全解耦（改文案也不会点错行）
@@ -899,11 +898,10 @@ static void TBAppend(NSMutableArray *array, id object) {
     // ★ 1.9.4：点图标改走系统自己的图标点击入口（毫秒级、不卡桌面），
     //   「最近使用」补了一条不依赖通知的来源（运行中的应用按最后激活时间排序）。
     TBAppend(list, [self tb_group:@"悬浮 Dock"
-                           footer:@"两条路二选一，都开时下面那条（系统版）优先，「仿 iPad 悬浮 Dock」不会挂载。\n① 仿 iPad 悬浮 Dock：自绘胶囊，常驻在桌面底部。不需要手动关开；点图标走系统原生启动，回桌面不会跳位。它不响应系统 Dock 的长按菜单与拖拽。\n② 系统自带：只打开系统自己的能力位，让 iPad 那套 Dock 自己跑（App 内从底部上滑叫出）。不接管手势、不写任何系统字段，关掉即恢复。\n「最近应用数量」两条路都生效。① 走自绘那套；② 走系统自己的两个容量方法（1.9.10 起，真机取证拿到真名后接上）。\n★ 系统版「回桌面闪一下 / 飞一下」：1.9.12 的帧数据已经拍到了 —— Dock 先以 iPad 左侧竖排形态出现在屏幕左边缘，再变形成底部横条，呈现层落后 477pt。下面是两个修法，都默认关，请分别打开对比，选效果好的那个留下（另一个关掉）。\nA 整体扶正：把 Dock 容器的竖排矩形直接换成底部横条矩形，它从一开始就是横排，不存在竖排闪一下，也没有那 477pt 的飞行。只改「竖长条」这一种矩形，其余原样。\nB 转场期间先压住：完全不动几何，只在它还是竖长条时不让它出现，0.5 秒后一次性放出来。看到的是「没有闪、直接出现在底部」。\n★ 两个都关 = 1.9.12 的原样。打开/切换后请注销一次（右上角）。\n★ 系统版是实验功能：切换开关后请注销一次（右上角）；如果出现异常，把开关关掉再注销就回到原样。\n★ 系统版改数量后请注销一次才生效 —— 运行中把槽位说小会让列表里留下孤儿图标（1.2.13 的老坑），所以数量在进程启动时定死。"]);
+                           footer:@"两条路二选一，都开时下面那条（系统版）优先，「仿 iPad 悬浮 Dock」不会挂载。\n① 仿 iPad 悬浮 Dock：自绘胶囊，常驻在桌面底部。不需要手动关开；点图标走系统原生启动，回桌面不会跳位。它不响应系统 Dock 的长按菜单与拖拽。\n② 系统自带：只打开系统自己的能力位，让 iPad 那套 Dock 自己跑（App 内从底部上滑叫出）。不接管手势、不写任何系统字段，关掉即恢复。\n「最近应用数量」两条路都生效。① 走自绘那套；② 走系统自己的两个容量方法（1.9.10 起，真机取证拿到真名后接上）。\n★ 系统版「回桌面闪一下 / 飞一下」：1.9.12 的帧数据拍到了它的真身 —— Dock 先以 iPad 左侧竖排形态出现在屏幕左边缘，再变形成底部横条。1.9.13 的两个修法（改几何 / 压 setHidden:）真机验证都没接上：那两个 hook 一次都没被调用，画面与 1.9.12 完全一致。1.9.14 换第三条路：只在「此刻 Dock 已经是左侧竖排形态」时，把整个 Dock 窗口短暂藏起来（约 0.46 秒，最迟 1.05 秒一定放出），等系统把它摆成底部横条再显示。竖屏回桌面时 Dock 是底部横条，完全不受影响。打开后请注销一次（右上角）。\n★ 系统版是实验功能：切换开关后请注销一次（右上角）；如果出现异常，把开关关掉再注销就回到原样。\n★ 系统版改数量后请注销一次才生效 —— 运行中把槽位说小会让列表里留下孤儿图标（1.2.13 的老坑），所以数量在进程启动时定死。"]);
     TBAppend(list, [self tb_switch:@"仿 iPad 悬浮 Dock" key:kFloatingDock]);
     TBAppend(list, [self tb_switch:@"改用系统自带 iPad Dock（实验）" key:kSystemFloatingDock]);
-    TBAppend(list, [self tb_switch:@"  A：整体扶正（不出竖条、不飞）" key:kFixDockSnap]);
-    TBAppend(list, [self tb_switch:@"  B：转场期间先压住（落定后再出现）" key:kFixDockDeferShow]);
+    TBAppend(list, [self tb_switch:@"修法：左侧竖排时先隐藏 Dock 窗口（实验）" key:kFixDockDeferShow]);
     TBAppend(list, [self tb_button:[NSString stringWithFormat:@"最近应用数量：%ld 个", (long)TBDockRecentsSetting()]
                             action:nil id:TBRowDockRecents]);
 

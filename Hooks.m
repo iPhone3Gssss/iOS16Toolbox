@@ -109,6 +109,8 @@ static void tb_homeGrabberLayout(id self, SEL _cmd) {
 // 两份真机日志（1.9.9 / 1.9.10）都只拍到注销后的静止态，必须先看清引爆点到底有没有到。
 static void TBDockProbeArm(NSString *why);
 static void TBDockStartProbeObserver(void);
+// 1.9.14：侧边形态窗口隐藏（定义在「系统自带的 iPad 浮动 Dock」那一段里）。
+static void TBDockSideGateArm(NSString *why);
 
 // ---- 透明 Dock：只在「挂载到窗口」时应用，绝不挂在排版回调里 ----
 //
@@ -222,6 +224,9 @@ static BOOL tb_systemFloatingDockSupported(id self, SEL _cmd) {
 static BOOL (*tb_orig_floatingDockGesturePossible)(id, SEL);
 static BOOL tb_floatingDockGesturePossible(id self, SEL _cmd) {
     if (TBSystemFloatingDockOn()) {
+        // ★ 1.9.14：先决定要不要把「左侧竖排」的那 0.2 秒藏起来（开关关着时立刻返回），
+        //   再做取证。这两步都在这条 getter 里，不新增任何 hook、不改返回值。
+        TBDockSideGateArm(@"上滑判定");
         TBDockProbeArm(@"上滑判定");
         return YES;
     }
@@ -346,7 +351,7 @@ static unsigned long long tb_modelMaxSuggestions(id self, SEL _cmd) {
     return tb_orig_modelMaxSuggestions ? tb_orig_modelMaxSuggestions(self, _cmd) : 0;
 }
 
-// ---- 1.9.13：A / B 两个可选修法（默认全关，互不影响） ----
+// ---- 1.9.14：侧边形态的修法（默认关，只在系统版开着时才有意义） ----
 //
 // ★ 症状的真机证据（1.9.12 日志 2026-12-02 08:20，两轮 18 帧，摘录）：
 //   +0.00s  容器 {-134, 0, 115, 844}（hidden）· platter {-113,135,94,574}
@@ -363,133 +368,183 @@ static unsigned long long tb_modelMaxSuggestions(id self, SEL _cmd) {
 //     ② 错的是这 0.2 秒里「Dock 先以 iPad 左侧竖排形态出现、再变形到底部」这个过程；
 //     ③ 不是单个图标飞错 —— 是**整体**先竖着闪一下再飞（图标 Δ 只有 18，容器 Δ 是 477）。
 //
-// 两个开关，用户自己 A/B，选效果好的留下：
-//   A「整体扶正」：hook -[SBFloatingDockView setFrame:]，
-//      收到「竖长条」（高 > 宽 × 2）就换成底部横条矩形。容器从一开始就是 390×77，
-//      platter 按横排布局 → 既没有竖排闪一下，也没有 477pt 的飞行。其余矩形一律原样转调。
-//      ※ 只 hook setFrame:。如果系统改的是 setBounds:/setCenter:，这条就不会触发，
-//        日志里不会出现「扶正」那几行 —— 那时再补，不先猜。
-//   B「转场期间先压住」：完全不动几何。hook -setHidden:，
-//      当系统想把它放出来、而它此刻还是「竖长条」时，先不让它出现；
-//      0.5 秒后一次性放出（那时系统已经把它摆到 767）。看到的效果是「没有闪、直接出现在底部」。
+// ★ 1.9.14：A / B 都无效，原因不是「修法错」，而是「钩子没接上」。两份真机日志：
+//   · 08:35（A 开）：+0.05s 仍 {13,0,115,844}，与 1.9.12 的 {-2,0,115,844} 同一形态
+//     → setFrame: 从未拿到这条矩形（模型是逐帧被驱动的，不走 UIView 的 frame）；
+//   · 08:39（B 开）：+0.05s 仍然可见（a1.00，无 H），与 1.9.12 一致
+//     → 显示不是通过 -[SBFloatingDockView setHidden:] 打开的（很可能直接写 layer.hidden，
+//       或者每轮新建视图、新建时 hidden 本来就是 NO）。
+//   两个 hook 都装上了（attached=17），日志里却连一行「扶正 / 压住」都没有 —— 这就是证据。
 //
-// 两者都不写 ivar、不碰 layoutSubviews、不建常驻定时器、不加任何新的类扫描；
-// 开关关着时两个 hook 都只多一次函数调用，几何与显示完全走系统原样。
+// 所以这一版不再 hook 视图的任何 setter，改为对**整棵 Dock 所在的窗口**做一次短暂隐藏：
+//   窗口是这条链路上唯一稳定、且两份日志里全程没被系统改过 hidden 的对象
+//   （4 个视图全程 归属=SBFloatingDockWindowh0，窗口 a1.00 且无 H）。
+//
+// 只在「此刻 Dock 已经是竖排形态」时才动手 —— 这是唯一的触发条件：
+//   竖屏从 App 回桌面：Dock 是 {0,857,390,86}（横条、屏外）→ 不触发，与 1.9.12 完全一致；
+//   横屏 App 回桌面：Dock 是 {-134,0,115,844}（竖排、屏外）→ 这才是要藏的那 0.2 秒。
+//   判据沿用真机数据：高 > 宽 × 2 且宽 < 200（竖排 115×844 命中；底部 390×77 / 844×77 都不命中）。
+//
+// 一次触发最多影响约 1 秒：0.46 秒时若已经变回横条就放出，仍是竖排则 0.75 秒再试，
+// 1.05 秒无条件放出。全过程 @try，最坏结果是「Dock 晚 0.4 秒出现」，不会卡死、不会注销。
+static unsigned int gTBDockSideGateGen = 0;
+static BOOL gTBDockSideGateActive = NO;
+static CFAbsoluteTime gTBDockSideGateLastAt = 0;
+static NSInteger gTBDockSideGateLogs = 0;
+static CFAbsoluteTime gTBDockSideGateNoteAt = 0;   // 「本次不动」这类说明自身的节流（5 秒）
 
-// 位掩码：1 = A 扶正，2 = B 压住。0.5 秒缓存（这两个方法在转场里会被连续调用）。
-static unsigned int TBDockFixFlags(void) {
-    static unsigned int cached = 0;
+// 开关：系统版 + 这条修法都开着才动手（0.5 秒缓存 —— 这个判断在手势热路径上）。
+static BOOL TBDockSideGateWanted(void) {
+    static BOOL cached = NO;
     static CFAbsoluteTime cachedAt = 0;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     if (cachedAt > 0 && (now - cachedAt) < 0.5) return cached;
-    unsigned int flags = 0;
-    if (TBSystemFloatingDockOn()) {
-        if (TBool(kFixDockSnap)) flags |= 1u;
-        if (TBool(kFixDockDeferShow)) flags |= 2u;
-    }
-    cached = flags;
+    cached = (TBSystemFloatingDockOn() && TBool(kFixDockDeferShow));
     cachedAt = now;
-    return flags;
+    return cached;
 }
 
 // 「iPad 左侧竖排」的几何判据。真机数据：115 × 844（高 / 宽 = 7.3）。
 // 底部横条在竖屏是 390 × 77（比值 0.20）、横屏是 844 × 77（比值 0.09），
-// 所以「高 > 宽 × 2 且宽 < 200」这一条只会命中竖排形态，不会碰到正常 Dock。
+// 所以「高 > 宽 × 2 且宽 < 200」只会命中竖排形态，不会碰到正常 Dock。
 static BOOL TBDockRectIsSideShaped(CGRect rect) {
     if (rect.size.width <= 0.0 || rect.size.height <= 0.0) return NO;
     return (rect.size.height > rect.size.width * 2.0) && (rect.size.width < 200.0);
 }
 
-// 底部横条矩形：整宽、贴底、高 77（真机静止态 SBFloatingDockView{0,767,390,77}）。
-// 拿不到窗口尺寸就返回 CGRectZero，调用方据此放弃改写（绝不瞎猜一个矩形）。
-static CGRect TBDockBottomRectForView(UIView *view) {
-    CGRect host = CGRectZero;
-    UIWindow *window = view.window;
-    if (window) {
-        host = window.bounds;
-    } else if (view.superview) {
-        host = view.superview.bounds;
-    }
-    if (host.size.width <= 0.0 || host.size.height <= 0.0) return CGRectZero;
-    const CGFloat h = 77.0;
-    return CGRectMake(0.0, host.size.height - h, host.size.width, h);
-}
-
-// 「扶正」只在头几次写日志（够证明它有没有触发，又不会刷日志）。
-static NSInteger gTBDockSnapLogs = 0;
-
-static void (*tb_orig_dockViewSetFrame)(id, SEL, CGRect);
-static void tb_dockViewSetFrame(id self, SEL _cmd, CGRect rect) {
-    if (TBDockFixFlags() & 1u) {
-        @try {
-            if (TBDockRectIsSideShaped(rect)) {
-                CGRect fixed = TBDockBottomRectForView((UIView *)self);
-                if (!CGRectIsEmpty(fixed)) {
-                    if (gTBDockSnapLogs < 3) {
-                        gTBDockSnapLogs++;
-                        TBLog(@"dock", @"Dock 扶正[A]：{%.0f,%.0f,%.0f,%.0f} → {%.0f,%.0f,%.0f,%.0f}",
-                              rect.origin.x, rect.origin.y, rect.size.width, rect.size.height,
-                              fixed.origin.x, fixed.origin.y, fixed.size.width, fixed.size.height);
-                    }
-                    rect = fixed;
-                }
-            }
-        } @catch (__unused NSException *e) {}
-    }
-    if (tb_orig_dockViewSetFrame) tb_orig_dockViewSetFrame(self, _cmd, rect);
-}
-
-// B：被压住的那一个视图（ARC 强引用，最多留 0.6 秒）。
-static void (*tb_orig_dockViewSetHidden)(id, SEL, BOOL);
-static UIView *gTBDockDeferredView = nil;
-static NSUInteger gTBDockDeferGeneration = 0;
-static NSInteger gTBDockDeferLogs = 0;
-
-static void TBDockDeferRelease(void) {
-    UIView *view = gTBDockDeferredView;
-    gTBDockDeferredView = nil;
-    if (!view) return;
+// 当前所有窗口（与取证那段同一套枚举方式，不新增任何系统调用）。
+static NSArray<UIWindow *> *TBDockAllWindows(void) {
+    NSMutableArray<UIWindow *> *windows = [NSMutableArray array];
     @try {
-        // 直接走原始 setHidden:，不经过我们自己的 hook（否则关掉开关时会绕一圈）。
-        if (tb_orig_dockViewSetHidden) {
-            tb_orig_dockViewSetHidden(view, sel_registerName("setHidden:"), NO);
+        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+            for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+                if (window) [windows addObject:window];
+            }
         }
-        TBLog(@"dock", @"Dock 压住结束[B]：已放出");
+    } @catch (__unused NSException *e) {}
+    return windows;
+}
+
+// 在 Dock 窗口的子树里找一个「竖排形态」的视图。深度与节点预算都卡死，
+// 这是一次性调用（只在手势那一刻走一次），不是周期遍历。
+static UIView *TBDockFindSideShaped(UIView *view, NSInteger depth, NSInteger *budget) {
+    if (!view || depth > 9 || *budget <= 0) return nil;
+    (*budget)--;
+    if (![view isKindOfClass:[UIWindow class]] && TBDockRectIsSideShaped(view.frame)) {
+        return view;
+    }
+    for (UIView *sub in view.subviews) {
+        UIView *hit = TBDockFindSideShaped(sub, depth + 1, budget);
+        if (hit) return hit;
+    }
+    return nil;
+}
+
+static void TBDockSideGateHide(UIWindow *window) {
+    @try {
+        if (window && !window.hidden) window.hidden = YES;
     } @catch (__unused NSException *e) {}
 }
 
-static void tb_dockViewSetHidden(id self, SEL _cmd, BOOL hidden) {
-    if (!hidden && (TBDockFixFlags() & 2u)) {
-        @try {
-            UIView *view = (UIView *)self;
-            if (TBDockRectIsSideShaped(view.frame)) {
-                // 系统此刻想放它出来，但它还是竖长条 —— 先压住，等位置摆正再显示。
-                gTBDockDeferredView = view;
-                if (gTBDockDeferLogs < 3) {
-                    gTBDockDeferLogs++;
-                    TBLog(@"dock", @"Dock 压住[B]：此刻是 {%.0f,%.0f,%.0f,%.0f}，0.5 秒后再放",
-                          view.frame.origin.x, view.frame.origin.y,
-                          view.frame.size.width, view.frame.size.height);
-                }
-                gTBDockDeferGeneration++;
-                NSUInteger generation = gTBDockDeferGeneration;
-                // 一次性延时（不是常驻定时器）。同一轮里被重新压住时旧的块自行作废。
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
-                               dispatch_get_main_queue(), ^{
-                    if (generation != gTBDockDeferGeneration) return;
-                    TBDockDeferRelease();
-                });
-                return;                                  // 不转调 → 这一帧先不显示
+// 放出：先看形态是否已经变回横条。仍是竖排就再等一轮，最后无条件放出（宁可有一下，
+// 也不能让用户一直没有 Dock）。
+static void TBDockSideGateRelease(UIWindow *window, NSUInteger gen, NSInteger attempt) {
+    if (gen != gTBDockSideGateGen) return;              // 新一轮已经接管，旧块作废
+    @try {
+        NSInteger budget = 400;
+        UIView *side = TBDockFindSideShaped(window, 0, &budget);
+        if (side && attempt < 2) {
+            if (gTBDockSideGateLogs < 14) {
+                gTBDockSideGateLogs++;
+                TBLog(@"dock", @"侧边修法：仍是竖排 %@{%.0f,%.0f,%.0f,%.0f}，再等 0.29 秒",
+                      NSStringFromClass(object_getClass(side)),
+                      side.frame.origin.x, side.frame.origin.y,
+                      side.frame.size.width, side.frame.size.height);
             }
-            // 位置已经摆正、系统也要它显示 → 正常放行，同时把还挂着的「补显示」作废，
-            // 免得 0.5 秒后再打一行误导人的「已放出」。
-            if (!hidden && gTBDockDeferredView) {
-                gTBDockDeferGeneration++;
-                gTBDockDeferredView = nil;
-            }
-        } @catch (__unused NSException *e) {}
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.29 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                TBDockSideGateRelease(window, gen, attempt + 1);
+            });
+            return;
+        }
+        if (window && window.hidden) window.hidden = NO;
+        gTBDockSideGateActive = NO;
+        TBLog(@"dock", @"侧边修法：已放出（第 %ld 次，竖排形态=%@）",
+              (long)(attempt + 1), side ? @"仍在（已强制放出）" : @"已消失");
+    } @catch (__unused NSException *e) {
+        gTBDockSideGateActive = NO;
     }
-    if (tb_orig_dockViewSetHidden) tb_orig_dockViewSetHidden(self, _cmd, hidden);
+}
+
+// 手势判定里调用。没有 Dock 窗口、或 Dock 此刻不是竖排形态 —— 一律不动。
+static void TBDockSideGateArm(NSString *why) {
+    if (!TBDockSideGateWanted()) return;
+    if (gTBDockSideGateActive) return;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (gTBDockSideGateLastAt > 0 && (now - gTBDockSideGateLastAt) < 0.8) return;
+
+    @try {
+        UIWindow *dockWindow = nil;
+        for (UIWindow *window in TBDockAllWindows()) {
+            NSString *name = NSStringFromClass(object_getClass(window));
+            if ([name hasPrefix:@"SBFloatingDockWindow"]) { dockWindow = window; break; }
+        }
+        if (!dockWindow || dockWindow.hidden) {
+            // 只有「修法开关开着、却找不到窗口」才写一行，5 秒最多一行 ——
+            // 否则下一次日志又会变成「不知道是没触发还是没找到」。
+            if (now - gTBDockSideGateNoteAt > 5.0) {
+                gTBDockSideGateNoteAt = now;
+                TBLog(@"dock", @"侧边修法：没找到可用的 Dock 窗口（%@），本次跳过",
+                      dockWindow ? @"窗口 hidden" : @"类名不匹配");
+            }
+            return;
+        }
+
+        // 无论后面动不动手，都先记一次时间：手势判定里这条 getter 会被反复调用，
+        // 不这样挡一下，一次上滑会枚举几十遍窗口列表。
+        gTBDockSideGateLastAt = now;
+
+        NSInteger budget = 400;
+        UIView *side = TBDockFindSideShaped(dockWindow, 0, &budget);
+        if (!side) {
+            // 这一步是「竖屏那条路」：Dock 是底部横条，完全不动它。同样 5 秒最多一行。
+            if (now - gTBDockSideGateNoteAt > 5.0) {
+                gTBDockSideGateNoteAt = now;
+                TBLog(@"dock", @"侧边修法：本次 Dock 不是竖排形态，不动（窗口 %@）",
+                      NSStringFromClass(object_getClass(dockWindow)));
+            }
+            return;
+        }
+
+        gTBDockSideGateActive = YES;
+        NSUInteger gen = ++gTBDockSideGateGen;
+        if (gTBDockSideGateLogs < 6) {
+            gTBDockSideGateLogs++;
+            TBLog(@"dock", @"侧边修法[%@]：命中 %@{%.0f,%.0f,%.0f,%.0f}，先把 Dock 窗口藏起来",
+                  why, NSStringFromClass(object_getClass(side)),
+                  side.frame.origin.x, side.frame.origin.y,
+                  side.frame.size.width, side.frame.size.height);
+        }
+
+        // 立刻藏 + 头 0.28 秒补四次（系统若在这期间又把窗口显示出来，这里再压回去）。
+        // 全是一次性 dispatch_after，没有常驻定时器。
+        NSArray<NSNumber *> *hides = @[@0.0, @0.04, @0.10, @0.18, @0.28];
+        for (NSNumber *number in hides) {
+            double sec = number.doubleValue;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(sec * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                if (gen != gTBDockSideGateGen) return;
+                TBDockSideGateHide(dockWindow);
+            });
+        }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.46 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            TBDockSideGateRelease(dockWindow, gen, 0);
+        });
+    } @catch (__unused NSException *e) {
+        gTBDockSideGateActive = NO;
+    }
 }
 
 // 只装「无参 + 返回 BOOL」的 getter。返回 NO 时日志写清是哪一项没过，
@@ -971,20 +1026,13 @@ static void TBInstallSystemFloatingDockHooks(NSInteger *attached, NSInteger *tot
               viewCountOK ? @"已装" : @"未装", modelCountOK ? @"已装" : @"未装");
     }
 
-    // ---- 1.9.13：A / B 两个可选修法（默认关，只装在 SBFloatingDockView 上） ----
-    // A：setFrame: —— 把「左侧竖长条」矩形换成底部横条矩形。
-    // B：setHidden: —— 不动几何，只在它还是竖长条时先把「显示」压住，0.5 秒后放出。
-    // 都装不上也不影响别的功能：开关打开也只是没效果，不会改坏系统行为。
-    BOOL snapOK = TBInstallMethodGuarded("SBFloatingDockView", "setFrame:", 3, NO, "v",
-                                         (IMP)tb_dockViewSetFrame,
-                                         (IMP *)&tb_orig_dockViewSetFrame,
-                                         attached, total, @"setFrame:（A 整体扶正）");
-    BOOL deferOK = TBInstallMethodGuarded("SBFloatingDockView", "setHidden:", 3, NO, "v",
-                                          (IMP)tb_dockViewSetHidden,
-                                          (IMP *)&tb_orig_dockViewSetHidden,
-                                          attached, total, @"setHidden:（B 转场压住）");
-    TBLog(@"dock", @"系统浮动 Dock 修法：A 扶正=%@ B 压住=%@（默认都关，设置里分别打开做对比）",
-          snapOK ? @"已接管" : @"未接管", deferOK ? @"已接管" : @"未接管");
+    // ---- 1.9.14：侧边形态修法（**零新增 hook**）----
+    // 1.9.13 的 setFrame: / setHidden: 两条 hook 已删除：两份真机日志证明它们从未被调用
+    // （日志里连一行「扶正 / 压住」都没有，画面形态与 1.9.12 完全一致）。
+    // 新修法只借用已经装好的手势 getter 做一次「窗口级」隐藏，不 hook 任何 setter。
+    // 因此这一节的 hook 数回到 6 项（2 能力位 + 2 最近使用开关 + 2 数量 getter）。
+    TBLog(@"dock", @"系统浮动 Dock 修法：侧边形态窗口隐藏=%@（开关关着时只在手势里做一次空判断）",
+          TBDockSideGateWanted() ? @"开关已开" : @"开关关着");
 
     // 只读：把两个类的真实存在情况写一行，下一轮不用再猜。
     // 不调用任何方法、不装 hook，只问 objc_getClass 与 class_getInstanceMethod。
@@ -1775,10 +1823,12 @@ void TBIInstallSpringBoardHooks(void) {
     // 监听开关变更：透明 Dock / 手势横条改动后立即重画，不需要注销。
     TBStartVisualRefreshObserver();
 
-    // ★ 1.9.6：系统自带 iPad 浮动 Dock（实验）。1.9.13 起这里共 7 个 hook：
-    //   2 个能力位 getter、2 个最近使用开关、2 个数量 getter、2 个 A/B 修法
-    //   （`setFrame:` 扶正、`setHidden:` 压住）。全部只作用于 16.6.1 上确认存在的类，
-    //   开关关着时一律原样转调系统实现，行为与不装完全一致。
+    // ★ 1.9.6：系统自带 iPad 浮动 Dock（实验）。1.9.14 起这里共 6 个 hook：
+    //   2 个能力位 getter、2 个最近使用开关、2 个数量 getter。
+    //   1.9.13 那两条 setter hook（`setFrame:` / `setHidden:`）已删除：两份真机日志证明
+    //   它们一次都没被调用过（画面形态与 1.9.12 完全一致）。侧边形态的修法改为在已有的
+    //   手势 getter 里对 Dock 窗口做一次短暂隐藏，不新增任何 hook。
+    //   全部只作用于 16.6.1 上确认存在的类，开关关着时一律原样转调系统实现。
     //   装在这里（而不是开关打开时再装）是为了让「拨开关 → 下一次注销即生效」，
     //   不需要在运行时动态装 hook —— 那是 1.2.x 反复出事的做法。
     TBInstallSystemFloatingDockHooks(&attached, &total);

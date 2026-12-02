@@ -21,7 +21,7 @@
 // 不带 CFBundleShortVersionString，读不到就退到 1.1.0 —— 之前诊断页显示
 // 「插件版本 1.1.0」就是这么来的。改成一个唯一的编译期常量，主程序 / 设置页
 // / 诊断页都读它，不会再对不上。
-#define TB_VERSION_STRING @"1.9.13"
+#define TB_VERSION_STRING @"1.9.14"
 
 // 设置页要主动发出的一条 Darwin 通知：让桌面立刻重算一次「今天要不要响」。
 #define TB_NOTIFY_WORKDAY_SYNC    @"com.zengyong.ios16toolbox/workdaysync"
@@ -59,14 +59,14 @@
 //   与 kFloatingDock 互斥：两个都开时本开关优先，自绘那套不挂载。
 //   实现只有两条「返回 BOOL 的 getter」，不接管手势、不写 ivar、不碰排版。
 #define kSystemFloatingDock  @"SystemFloatingDock"
-// ★ 1.9.13：系统版「回桌面闪一下 / 飞一下」的两个可选修法，默认都关，用户自己 A/B。
-//   A kFixDockSnap      整体扶正：把 Dock 容器的「左侧竖长条」矩形换成底部横条矩形，
-//                       它从一开始就是横排形态，不存在竖排闪一下、也没有 477pt 的飞行。
-//   B kFixDockDeferShow 转场期间先压住：不动几何，只在它还是竖长条时不让它出现，
-//                       0.5 秒后一次性放出（那时系统已把位置摆到 767）。
-//   两者互不影响，都关 = 1.9.12 的行为。
-#define kFixDockSnap         @"FixDockSnap"
+// ★ 1.9.14：系统版「回桌面闪一下 / 飞一下」的修法（默认关）。
+//   kFixDockDeferShow 侧边形态期间先隐藏：只在 Dock 此刻是「iPad 左侧竖排」形态时，
+//                     把整个 Dock 窗口短暂藏起来（约 0.46 秒，最迟 1.05 秒必放出），
+//                     等系统把它摆成底部横条再显示。竖屏回桌面不受影响。
+//   1.9.13 的两个开关（FixDockSnap 改几何 / FixDockDeferShow 压 setHidden:）已作废：
+//   两份真机日志证明那两个 hook 从未被调用过，画面与 1.9.12 完全一致。
 #define kFixDockDeferShow    @"FixDockDeferShow"
+//   偏好 plist 里可能还留着 FixDockSnap 的旧值，但已经没有任何代码读它。
 // ★ 1.4.0：kFloatingDock / kRecentCount 已删除（浮动 Dock 与最近使用图标功能移除）。
 //   偏好 plist 里可能还留着旧值，但已经没有任何代码读它们，也不会影响系统。
 //   ↑ 1.9.0 重新启用了新的键名（FloatingDock / FloatingDockRecents），语义与旧键不同：
