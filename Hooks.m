@@ -346,6 +346,152 @@ static unsigned long long tb_modelMaxSuggestions(id self, SEL _cmd) {
     return tb_orig_modelMaxSuggestions ? tb_orig_modelMaxSuggestions(self, _cmd) : 0;
 }
 
+// ---- 1.9.13：A / B 两个可选修法（默认全关，互不影响） ----
+//
+// ★ 症状的真机证据（1.9.12 日志 2026-12-02 08:20，两轮 18 帧，摘录）：
+//   +0.00s  容器 {-134, 0, 115, 844}（hidden）· platter {-113,135,94,574}
+//           7 个图标竖排在 y = 152/229/306/383/478/555/632（步长 77）
+//   +0.05s  容器 {-2, 0, 115, 844}（已可见）· platter {-2,135,94,574}
+//           → **屏幕左边缘先出现一条竖直的 Dock**，这是「错位」的第一段
+//   +0.12s  容器直接变成 {0,767,390,77}（底部横条），但呈现层落后：
+//           Δ0,-477（容器）/ Δ108,0（platter）/ Δ18（每个图标）
+//           → **整条 Dock 从左侧竖排位置飞到底部**，这是第二段
+//   +0.45s 之后完全正确（Δ 归零），两轮落点与最高点一致。
+//
+//   由此可以确定三件事：
+//     ① 横向布局与最终位置都是对的，不用再改布局；
+//     ② 错的是这 0.2 秒里「Dock 先以 iPad 左侧竖排形态出现、再变形到底部」这个过程；
+//     ③ 不是单个图标飞错 —— 是**整体**先竖着闪一下再飞（图标 Δ 只有 18，容器 Δ 是 477）。
+//
+// 两个开关，用户自己 A/B，选效果好的留下：
+//   A「整体扶正」：hook -[SBFloatingDockView setFrame:]，
+//      收到「竖长条」（高 > 宽 × 2）就换成底部横条矩形。容器从一开始就是 390×77，
+//      platter 按横排布局 → 既没有竖排闪一下，也没有 477pt 的飞行。其余矩形一律原样转调。
+//      ※ 只 hook setFrame:。如果系统改的是 setBounds:/setCenter:，这条就不会触发，
+//        日志里不会出现「扶正」那几行 —— 那时再补，不先猜。
+//   B「转场期间先压住」：完全不动几何。hook -setHidden:，
+//      当系统想把它放出来、而它此刻还是「竖长条」时，先不让它出现；
+//      0.5 秒后一次性放出（那时系统已经把它摆到 767）。看到的效果是「没有闪、直接出现在底部」。
+//
+// 两者都不写 ivar、不碰 layoutSubviews、不建常驻定时器、不加任何新的类扫描；
+// 开关关着时两个 hook 都只多一次函数调用，几何与显示完全走系统原样。
+
+// 位掩码：1 = A 扶正，2 = B 压住。0.5 秒缓存（这两个方法在转场里会被连续调用）。
+static unsigned int TBDockFixFlags(void) {
+    static unsigned int cached = 0;
+    static CFAbsoluteTime cachedAt = 0;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (cachedAt > 0 && (now - cachedAt) < 0.5) return cached;
+    unsigned int flags = 0;
+    if (TBSystemFloatingDockOn()) {
+        if (TBool(kFixDockSnap)) flags |= 1u;
+        if (TBool(kFixDockDeferShow)) flags |= 2u;
+    }
+    cached = flags;
+    cachedAt = now;
+    return flags;
+}
+
+// 「iPad 左侧竖排」的几何判据。真机数据：115 × 844（高 / 宽 = 7.3）。
+// 底部横条在竖屏是 390 × 77（比值 0.20）、横屏是 844 × 77（比值 0.09），
+// 所以「高 > 宽 × 2 且宽 < 200」这一条只会命中竖排形态，不会碰到正常 Dock。
+static BOOL TBDockRectIsSideShaped(CGRect rect) {
+    if (rect.size.width <= 0.0 || rect.size.height <= 0.0) return NO;
+    return (rect.size.height > rect.size.width * 2.0) && (rect.size.width < 200.0);
+}
+
+// 底部横条矩形：整宽、贴底、高 77（真机静止态 SBFloatingDockView{0,767,390,77}）。
+// 拿不到窗口尺寸就返回 CGRectZero，调用方据此放弃改写（绝不瞎猜一个矩形）。
+static CGRect TBDockBottomRectForView(UIView *view) {
+    CGRect host = CGRectZero;
+    UIWindow *window = view.window;
+    if (window) {
+        host = window.bounds;
+    } else if (view.superview) {
+        host = view.superview.bounds;
+    }
+    if (host.size.width <= 0.0 || host.size.height <= 0.0) return CGRectZero;
+    const CGFloat h = 77.0;
+    return CGRectMake(0.0, host.size.height - h, host.size.width, h);
+}
+
+// 「扶正」只在头几次写日志（够证明它有没有触发，又不会刷日志）。
+static NSInteger gTBDockSnapLogs = 0;
+
+static void (*tb_orig_dockViewSetFrame)(id, SEL, CGRect);
+static void tb_dockViewSetFrame(id self, SEL _cmd, CGRect rect) {
+    if (TBDockFixFlags() & 1u) {
+        @try {
+            if (TBDockRectIsSideShaped(rect)) {
+                CGRect fixed = TBDockBottomRectForView((UIView *)self);
+                if (!CGRectIsEmpty(fixed)) {
+                    if (gTBDockSnapLogs < 3) {
+                        gTBDockSnapLogs++;
+                        TBLog(@"dock", @"Dock 扶正[A]：{%.0f,%.0f,%.0f,%.0f} → {%.0f,%.0f,%.0f,%.0f}",
+                              rect.origin.x, rect.origin.y, rect.size.width, rect.size.height,
+                              fixed.origin.x, fixed.origin.y, fixed.size.width, fixed.size.height);
+                    }
+                    rect = fixed;
+                }
+            }
+        } @catch (__unused NSException *e) {}
+    }
+    if (tb_orig_dockViewSetFrame) tb_orig_dockViewSetFrame(self, _cmd, rect);
+}
+
+// B：被压住的那一个视图（ARC 强引用，最多留 0.6 秒）。
+static void (*tb_orig_dockViewSetHidden)(id, SEL, BOOL);
+static UIView *gTBDockDeferredView = nil;
+static NSUInteger gTBDockDeferGeneration = 0;
+static NSInteger gTBDockDeferLogs = 0;
+
+static void TBDockDeferRelease(void) {
+    UIView *view = gTBDockDeferredView;
+    gTBDockDeferredView = nil;
+    if (!view) return;
+    @try {
+        // 直接走原始 setHidden:，不经过我们自己的 hook（否则关掉开关时会绕一圈）。
+        if (tb_orig_dockViewSetHidden) {
+            tb_orig_dockViewSetHidden(view, sel_registerName("setHidden:"), NO);
+        }
+        TBLog(@"dock", @"Dock 压住结束[B]：已放出");
+    } @catch (__unused NSException *e) {}
+}
+
+static void tb_dockViewSetHidden(id self, SEL _cmd, BOOL hidden) {
+    if (!hidden && (TBDockFixFlags() & 2u)) {
+        @try {
+            UIView *view = (UIView *)self;
+            if (TBDockRectIsSideShaped(view.frame)) {
+                // 系统此刻想放它出来，但它还是竖长条 —— 先压住，等位置摆正再显示。
+                gTBDockDeferredView = view;
+                if (gTBDockDeferLogs < 3) {
+                    gTBDockDeferLogs++;
+                    TBLog(@"dock", @"Dock 压住[B]：此刻是 {%.0f,%.0f,%.0f,%.0f}，0.5 秒后再放",
+                          view.frame.origin.x, view.frame.origin.y,
+                          view.frame.size.width, view.frame.size.height);
+                }
+                gTBDockDeferGeneration++;
+                NSUInteger generation = gTBDockDeferGeneration;
+                // 一次性延时（不是常驻定时器）。同一轮里被重新压住时旧的块自行作废。
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    if (generation != gTBDockDeferGeneration) return;
+                    TBDockDeferRelease();
+                });
+                return;                                  // 不转调 → 这一帧先不显示
+            }
+            // 位置已经摆正、系统也要它显示 → 正常放行，同时把还挂着的「补显示」作废，
+            // 免得 0.5 秒后再打一行误导人的「已放出」。
+            if (!hidden && gTBDockDeferredView) {
+                gTBDockDeferGeneration++;
+                gTBDockDeferredView = nil;
+            }
+        } @catch (__unused NSException *e) {}
+    }
+    if (tb_orig_dockViewSetHidden) tb_orig_dockViewSetHidden(self, _cmd, hidden);
+}
+
 // 只装「无参 + 返回 BOOL」的 getter。返回 NO 时日志写清是哪一项没过，
 // 这样真机上一眼能看出「是类没有、方法没有，还是签名不符」。
 static BOOL TBInstallBoolGetterGuarded(const char *clsName, const char *selName,
@@ -824,6 +970,21 @@ static void TBInstallSystemFloatingDockHooks(NSInteger *attached, NSInteger *tot
         TBLog(@"dock", @"系统浮动 Dock 最近使用：数量控制未启用（视图=%@ 模型=%@），两边都走系统默认",
               viewCountOK ? @"已装" : @"未装", modelCountOK ? @"已装" : @"未装");
     }
+
+    // ---- 1.9.13：A / B 两个可选修法（默认关，只装在 SBFloatingDockView 上） ----
+    // A：setFrame: —— 把「左侧竖长条」矩形换成底部横条矩形。
+    // B：setHidden: —— 不动几何，只在它还是竖长条时先把「显示」压住，0.5 秒后放出。
+    // 都装不上也不影响别的功能：开关打开也只是没效果，不会改坏系统行为。
+    BOOL snapOK = TBInstallMethodGuarded("SBFloatingDockView", "setFrame:", 3, NO, "v",
+                                         (IMP)tb_dockViewSetFrame,
+                                         (IMP *)&tb_orig_dockViewSetFrame,
+                                         attached, total, @"setFrame:（A 整体扶正）");
+    BOOL deferOK = TBInstallMethodGuarded("SBFloatingDockView", "setHidden:", 3, NO, "v",
+                                          (IMP)tb_dockViewSetHidden,
+                                          (IMP *)&tb_orig_dockViewSetHidden,
+                                          attached, total, @"setHidden:（B 转场压住）");
+    TBLog(@"dock", @"系统浮动 Dock 修法：A 扶正=%@ B 压住=%@（默认都关，设置里分别打开做对比）",
+          snapOK ? @"已接管" : @"未接管", deferOK ? @"已接管" : @"未接管");
 
     // 只读：把两个类的真实存在情况写一行，下一轮不用再猜。
     // 不调用任何方法、不装 hook，只问 objc_getClass 与 class_getInstanceMethod。
@@ -1614,8 +1775,10 @@ void TBIInstallSpringBoardHooks(void) {
     // 监听开关变更：透明 Dock / 手势横条改动后立即重画，不需要注销。
     TBStartVisualRefreshObserver();
 
-    // ★ 1.9.6：系统自带 iPad 浮动 Dock（实验）。两条「返回 BOOL」的 getter，
-    //   开关关着时原样转调系统实现，行为与不装完全一致。
+    // ★ 1.9.6：系统自带 iPad 浮动 Dock（实验）。1.9.13 起这里共 7 个 hook：
+    //   2 个能力位 getter、2 个最近使用开关、2 个数量 getter、2 个 A/B 修法
+    //   （`setFrame:` 扶正、`setHidden:` 压住）。全部只作用于 16.6.1 上确认存在的类，
+    //   开关关着时一律原样转调系统实现，行为与不装完全一致。
     //   装在这里（而不是开关打开时再装）是为了让「拨开关 → 下一次注销即生效」，
     //   不需要在运行时动态装 hook —— 那是 1.2.x 反复出事的做法。
     TBInstallSystemFloatingDockHooks(&attached, &total);
