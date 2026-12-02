@@ -279,8 +279,22 @@ static void (*tb_orig_setRecentsEnabled)(id, SEL, BOOL);
 static void tb_setRecentsEnabled(id self, SEL _cmd, BOOL value) {
     // 系统启动时会按「iPhone 不支持」把它设成 NO，那之后只改 getter 是没用的，
     // 必须让写入值也保持一致（照 FloatingDockXVI 的 %orig(YES)）。
-    if (TBSystemFloatingDockOn()) value = YES;
-    if (tb_orig_setRecentsEnabled) tb_orig_setRecentsEnabled(self, _cmd, value);
+    if (!TBSystemFloatingDockOn()) {
+        if (tb_orig_setRecentsEnabled) tb_orig_setRecentsEnabled(self, _cmd, value);
+        return;
+    }
+    if (!tb_orig_setRecentsEnabled) return;
+
+    // ★ 1.9.12：开关开着时，如果库里已经是 YES，就**不转调**。
+    //   依据是 1.9.11 的 8 轮帧数据：整个「回桌面」过程里横向一格都没动，
+    //   只有纵向在上浮回弹（模型层冲到 751、落点 767）。同一个值被反复写，
+    //   是唯一还可能让系统在动画中途再排一次版的入口 —— 这里直接把它堵掉。
+    //   读当前值用**原始 getter**（tb_orig_recentsEnabled），不会回到我们自己。
+    if (tb_orig_recentsEnabled) {
+        BOOL current = tb_orig_recentsEnabled(self, sel_registerName("recentsEnabled"));
+        if (current) return;                  // 已经是想要的値，再写只会多一次排版
+    }
+    tb_orig_setRecentsEnabled(self, _cmd, YES);
 }
 
 // ★ 1.9.9：数量控制整段停用（当时的判断）。
@@ -505,8 +519,16 @@ static void TBDockDumpClassMethodsOnce(void) {
 //      （类名 / 矩形 / hidden / alpha / windowLevel / 是否 key），
 //      并在每帧带上「这棵 Dock 属于哪个窗口、那个窗口 hidden 与否」。
 //
-// 图标从「最多 3 个」放宽到 8 个：4 个固定图标 + 最近使用，能直接看出
-// 建议块在这一帧到底有没有内容 —— 这是判断「胶囊宽度前后不一致」的唯一依据。
+// 图标从「最多 3 个」放宽到 10 个并**按指针去重**：4 个固定图标 + 最近使用，
+// 能直接看出建议块这一帧到底有几个 —— 1.9.11 的日志里第 8 条是重复的 x=22，
+// 这正是没去重造成的名额浪费。
+//
+// ★ 1.9.12 从 1.9.11 的 8 轮数据里得到的确定结论（写在这里免得以后重复推断）：
+//   · 横向**从不变化**：固定图标恒为 x=22/68/114/160，最近使用恒为 216/262/308；
+//   · 只有纵向在动：SBFloatingDockView 从 y=857（屏幕外、hidden）起，到 767 落定，
+//     中途模型层会冲到 751（比落点高 16pt），再回落 —— 是系统自己的上浮弹簧；
+//   · `Δ` 最大 88（+0.05s），说明呈现层比布局层落后最多 88pt。
+//   所以「错位」只可能是纵向的这一次上浮回弹，横向没有可修的东西。
 //
 // 每一条仍带 `Δdx,dy`（layer.frame vs presentationLayer.frame）：
 //   · 布局目标本身就错 → 每帧的 {} 都错、Δ 很小；
@@ -514,7 +536,7 @@ static void TBDockDumpClassMethodsOnce(void) {
 static NSInteger gTBDockProbeRuns = 0;          // 本会话最多采 8 轮（控日志体积：96KB 上限）
 static CFAbsoluteTime gTBDockProbeLastAt = 0;   // 1.5 秒节流，避免手势里连发
 static CFAbsoluteTime gTBDockProbeSkipAt = 0;   // 「跳过」这条日志自身的节流
-static BOOL gTBDockProbeWindowDumped = NO;      // 窗口清单每进程只打一次
+static BOOL gTBDockProbeWindowDumped = NO;      // 窗口清单每轮打一次（arm 里复位）
 
 static void TBDockCollectDockViews(UIView *view, NSMutableArray<UIView *> *out,
                                    NSInteger depth, NSInteger *budget) {
@@ -522,7 +544,9 @@ static void TBDockCollectDockViews(UIView *view, NSMutableArray<UIView *> *out,
     (*budget)--;
     NSString *name = NSStringFromClass(object_getClass(view));
     if ([name hasPrefix:@"SBFloatingDock"] || [name isEqualToString:@"SBDockView"]) {
-        [out addObject:view];
+        // 1.9.12：按指针去重。窗口自己也会命中前缀，而它的子树里又有同名视图，
+        // 不去重会让「命中」虚高、还会把图标名额挤掉。
+        if ([out indexOfObjectIdenticalTo:view] == NSNotFound) [out addObject:view];
     }
     for (UIView *sub in view.subviews) {
         TBDockCollectDockViews(sub, out, depth + 1, budget);
@@ -534,11 +558,13 @@ static void TBDockCollectDockViews(UIView *view, NSMutableArray<UIView *> *out,
 // 不遍历整个窗口 —— 桌面上的 App 图标有几十个，全扫既慢又没意义。
 static void TBDockCollectIconViews(UIView *view, NSMutableArray<UIView *> *out,
                                    NSInteger depth, NSInteger *budget) {
-    if (!view || depth > 8 || *budget <= 0 || out.count >= 8) return;
+    if (!view || depth > 8 || *budget <= 0 || out.count >= 10) return;
     (*budget)--;
     NSString *name = NSStringFromClass(object_getClass(view));
     if ([name containsString:@"IconView"] && ![name containsString:@"Image"]) {
-        [out addObject:view];
+        // 1.9.12：按指针去重。1.9.11 的日志里第 8 条又是 x=22 的那个图标，
+        // 说明同一个图标被重复收集了 —— 既浪费名额，也让人误判图标总数。
+        if ([out indexOfObjectIdenticalTo:view] == NSNotFound) [out addObject:view];
     }
     for (UIView *sub in view.subviews) {
         TBDockCollectIconViews(sub, out, depth + 1, budget);
@@ -581,8 +607,9 @@ static void TBDockSnapshotDockGeometry(NSString *stage) {
         }
         if (!key) key = windows.firstObject;
 
-        // 每进程只打一次：屏幕上到底有几个窗口、哪个是 key、谁 hidden。
-        // 1.9.10 的日志里 SBFloatingDockWindow 一直 hidden=YES，必须先弄清这件事。
+        // 每轮只打一次（1.9.12 从「每进程一次」改成每轮一次）：屏幕上到底有几个窗口、
+        // 哪个是 key、谁 hidden、谁正在动。关 App 那一侧到底有没有独立窗口在动，
+        // 只能靠这张清单看出来。
         if (windows.count && !gTBDockProbeWindowDumped) {
             gTBDockProbeWindowDumped = YES;
             NSMutableString *inventory = [NSMutableString string];
@@ -620,12 +647,12 @@ static void TBDockSnapshotDockGeometry(NSString *stage) {
             shown++;
         }
 
-        // 图标：从第一个「带图标子视图」的 Dock 视图里取，最多 8 个。
+        // 图标：从 Dock 子树里取，最多 10 个（去重后）。
         NSMutableArray<UIView *> *icons = [NSMutableArray array];
         for (UIView *view in views) {
-            NSInteger iconBudget = 200;
+            NSInteger iconBudget = 260;
             TBDockCollectIconViews(view, icons, 0, &iconBudget);
-            if (icons.count >= 8) break;
+            if (icons.count >= 10) break;
         }
         for (UIView *icon in icons) {
             TBDockAppendView(icon, key, detail);
@@ -633,12 +660,17 @@ static void TBDockSnapshotDockGeometry(NSString *stage) {
 
         // 这棵 Dock 到底挂在哪个窗口上、那个窗口是不是 hidden ——
         // 用来判断「我们量的这棵树」是不是屏幕上那一棵。
-        NSString *owner = @"-";
-        if (views.count) {
-            UIWindow *own = views.firstObject.window;
-            owner = own ? [NSString stringWithFormat:@"%@h%d",
-                           NSStringFromClass(object_getClass(own)), own.hidden ? 1 : 0]
-                        : @"(无窗口)";
+        // ★ 1.9.12：1.9.11 这里恒打「归属=(无窗口)」，是取错了对象 ——
+        //   views 的第一条就是 SBFloatingDockWindow 自己，而 UIWindow 的 -window 返回 nil。
+        //   改成取「第一个不是窗口的视图」的窗口。
+        NSString *owner = views.count ? @"(无窗口)" : @"-";
+        for (UIView *view in views) {
+            if ([view isKindOfClass:[UIWindow class]]) continue;
+            UIWindow *own = view.window;
+            if (!own) continue;
+            owner = [NSString stringWithFormat:@"%@h%d",
+                     NSStringFromClass(object_getClass(own)), own.hidden ? 1 : 0];
+            break;
         }
 
         TBLog(@"dock", @"取证几何[%@] 方向=%ld 窗口=%.0fx%.0f 透明Dock=%d 隐藏横条=%d 归属=%@ 命中=%lu 图标=%lu %@",
@@ -680,6 +712,7 @@ static void TBDockProbeArm(NSString *why) {
     }
     gTBDockProbeLastAt = now;
     gTBDockProbeRuns++;
+    gTBDockProbeWindowDumped = NO;      // 1.9.12：每轮第一帧重新打一次窗口清单
     TBLog(@"dock", @"取证开始[%@] 第 %ld 轮，共 9 帧",
           why, (long)gTBDockProbeRuns);
 
