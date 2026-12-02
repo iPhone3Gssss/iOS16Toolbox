@@ -371,7 +371,7 @@ static BOOL TBReadBoolPref(NSString *key) {
 - (PSSpecifier *)tb_specifierAtIndexPath:(NSIndexPath *)indexPath;
 - (void)tb_reloadRows;
 - (void)tb_ensureContent;
-- (PSSpecifier *)tb_button:(NSString *)title action:(NSString *)actionName id:(NSString *)identifier;
+- (PSSpecifier *)tb_button:(NSString *)title action:(NSString *)actionName id:(NSString *)identifier icon:(NSString *)iconName;
 - (void)tb_alert:(NSString *)message;
 - (void)tb_fetchHolidaysNow;
 - (void)tb_installRespringButton;
@@ -436,7 +436,7 @@ static NSString *TBRootRefreshStamp(void) {
     }
 }
 
-- (PSSpecifier *)tb_switch:(NSString *)title key:(NSString *)key {
+- (PSSpecifier *)tb_switch:(NSString *)title key:(NSString *)key icon:(NSString *)iconName {
     @try {
         // ★ set:/get: 必须给真实 selector —— 这是 1.0.6「开关灰色按不动」的根因。
         //   PSSwitchCell 在 set:/get: 都为 NULL 时（哪怕写了 defaults + key），
@@ -458,6 +458,8 @@ static NSString *TBRootRefreshStamp(void) {
         [specifier setProperty:@NO forKey:@"default"];
         [specifier setProperty:@YES forKey:@"enabled"];
         [specifier setProperty:TB_CHANGED forKey:@"PostNotification"];
+        // 1.9.21：行图标。名字为空就跳过，行为与旧版完全一致。
+        TBSetSpecifierIcon(specifier, iconName);
         return specifier;
     } @catch (__unused NSException *e) {
         return nil;
@@ -555,7 +557,7 @@ static NSString *TBRootRefreshStamp(void) {
     } @catch (__unused NSException *e) {}
 }
 
-- (PSSpecifier *)tb_button:(NSString *)title action:(NSString *)actionName id:(NSString *)identifier {
+- (PSSpecifier *)tb_button:(NSString *)title action:(NSString *)actionName id:(NSString *)identifier icon:(NSString *)iconName {
     @try {
         PSSpecifier *specifier = [PSSpecifier preferenceSpecifierNamed:title
                                                                 target:self
@@ -573,6 +575,7 @@ static NSString *TBRootRefreshStamp(void) {
         [specifier setTarget:self];
         [specifier setProperty:@YES forKey:@"enabled"];
         if (identifier.length) [specifier setProperty:identifier forKey:@"id"];
+        TBSetSpecifierIcon(specifier, iconName);
         return specifier;
     } @catch (__unused NSException *e) {
         return nil;
@@ -582,6 +585,29 @@ static NSString *TBRootRefreshStamp(void) {
 // 单项构建失败绝不能拖垮整页：addObject:nil 会直接崩，这里统一挡掉。
 static void TBAppend(NSMutableArray *array, id object) {
     if (array && object) [array addObject:object];
+}
+
+// 1.9.21：设置页行图标。
+//
+// 依据（不是猜的）：Theos 自带的 Preferences 私有头里
+//   $THEOS/vendor/include/Preferences/PSSpecifier.h
+//     FOUNDATION_EXPORT NSString *const PSIconImageKey;   // @"iconImage"
+//   $THEOS/vendor/include/Preferences/PSTableCell.h
+//     @property (nonatomic, retain) UIImage *icon;
+// 所以把 UIImage 挂到 specifier 的 "iconImage" 属性上即可，排版（标题左移、
+// 图标垂直居中）全部由 PSTableCell 自己做 —— 我们不插 imageView、不动 cell 布局。
+//
+// 资源在 bundle 根目录：tbicon_<name>@2x.png(58) / @3x.png(87)，对应 29pt 方块。
+// 找不到图就什么都不做，行照常显示，不会因为缺图而变成空白行。
+static void TBSetSpecifierIcon(PSSpecifier *specifier, NSString *name) {
+    if (!specifier || name.length == 0) return;
+    @try {
+        NSBundle *bundle = [NSBundle bundleForClass:[TBRootListController class]];
+        UIImage *image = [UIImage imageNamed:name
+                                    inBundle:bundle
+               compatibleWithTraitCollection:nil];
+        if (image) [specifier setProperty:image forKey:@"iconImage"];
+    } @catch (__unused NSException *e) {}
 }
 
 // 极简提示框：只用来告诉用户「刚才那一按做了什么 / 接下来该看哪里」。
@@ -777,19 +803,19 @@ static void TBAppend(NSMutableArray *array, id object) {
     // ---------- 桌面 ----------
     // ★ 1.4.0：移除「iPad 风格浮动 Dock」与「最近使用图标」两个功能。
     TBAppend(list, [self tb_group:@"桌面" footer:nil]);
-    TBAppend(list, [self tb_switch:@"禁用 App 资源库" key:kDisableAppLibrary]);
-    TBAppend(list, [self tb_switch:@"隐藏底部手势横条" key:kHideHomeBar]);
-    TBAppend(list, [self tb_switch:@"透明 Dock" key:kTransparentDock]);
-    TBAppend(list, [self tb_switch:@"隐藏图标文字" key:kHideIconLabels]);
+    TBAppend(list, [self tb_switch:@"禁用 App 资源库" key:kDisableAppLibrary icon:@"tbicon_applib"]);
+    TBAppend(list, [self tb_switch:@"隐藏底部手势横条" key:kHideHomeBar icon:@"tbicon_homebar"]);
+    TBAppend(list, [self tb_switch:@"透明 Dock" key:kTransparentDock icon:@"tbicon_dock"]);
+    TBAppend(list, [self tb_switch:@"隐藏图标文字" key:kHideIconLabels icon:@"tbicon_aa"]);
 
     // ---------- 控制中心 ----------
     TBAppend(list, [self tb_group:@"控制中心" footer:nil]);
-    TBAppend(list, [self tb_switch:@"真实关闭 Wi-Fi" key:kRealWiFi]);
-    TBAppend(list, [self tb_switch:@"真实关闭蓝牙" key:kRealBluetooth]);
+    TBAppend(list, [self tb_switch:@"真实关闭 Wi-Fi" key:kRealWiFi icon:@"tbicon_wifi"]);
+    TBAppend(list, [self tb_switch:@"真实关闭蓝牙" key:kRealBluetooth icon:@"tbicon_bt"]);
 
     // ---------- Safari ----------
     TBAppend(list, [self tb_group:@"Safari" footer:nil]);
-    TBAppend(list, [self tb_switch:@"禁用网址自动补全" key:kDisableAutoFill]);
+    TBAppend(list, [self tb_switch:@"禁用网址自动补全" key:kDisableAutoFill icon:@"tbicon_url"]);
 
     // ---------- 工作日（含调休）闹钟 ----------
     // 1.6.0：改成仿 iOS 27 的形态 —— 选项放在时钟 App 的「重复」里，
@@ -800,14 +826,14 @@ static void TBAppend(NSMutableArray *array, id object) {
     // ★ 这一组的 footer 保留：它不是介绍，是**当前状态**（今天上不上班、
     //   有几个闹钟在用、数据到哪一年）。删掉用户就没法确认功能有没有在跑。
     TBAppend(list, [self tb_group:@"工作日（含调休）闹钟" footer:[self tb_workdaySummary]]);
-    TBAppend(list, [self tb_switch:@"按法定节假日自动开关" key:kWorkdayAlarm]);
+    TBAppend(list, [self tb_switch:@"按法定节假日自动开关" key:kWorkdayAlarm icon:@"tbicon_cal"]);
     TBAppend(list, [self tb_button:(gTBRootFetching ? @"正在获取节假日数据…" : @"立即获取节假日数据")
-                            action:nil id:TBRowHolidayFetch]);
-    TBAppend(list, [self tb_button:@"节假日数据与数据源  ›" action:nil id:TBRowHolidayData]);
+                            action:nil id:TBRowHolidayFetch icon:@"tbicon_dl"]);
+    TBAppend(list, [self tb_button:@"节假日数据与数据源  ›" action:nil id:TBRowHolidayData icon:@"tbicon_db"]);
 
     // ---------- App 联网控制（国行「无线数据」） ----------
     TBAppend(list, [self tb_group:@"App 联网控制" footer:nil]);
-    TBAppend(list, [self tb_button:@"选择要断网的 App" action:nil id:TBRowNetworkApps]);
+    TBAppend(list, [self tb_button:@"选择要断网的 App" action:nil id:TBRowNetworkApps icon:@"tbicon_globe"]);
 
     // ---------- 电池 ----------
     // ★ 同样的理由：这一组的 footer 是电池健康状态（循环次数 / 最大容量），
@@ -817,7 +843,7 @@ static void TBAppend(NSMutableArray *array, id object) {
     // 注意：标题里刻意不写「未知部件 / 重要电池信息」这几个字面量。
     // 设置进程里挂着 UILabel 的兜底过滤（见 Hooks.m），如果本页标题恰好
     // 含那几个词，开关打开时自己这行标题也会被清空 —— 这个坑必须避开。
-    TBAppend(list, [self tb_switch:@"隐藏未验证部件与电池提示" key:kHideUnknownPart]);
+    TBAppend(list, [self tb_switch:@"隐藏未验证部件与电池提示" key:kHideUnknownPart icon:@"tbicon_batt"]);
 
     // ---------- 低电量模式（1.9.19） ----------
     // 两个开关互相独立：可以只自动开关、不静音提醒，反之亦然。
@@ -827,12 +853,12 @@ static void TBAppend(NSMutableArray *array, id object) {
                                   @"解锁时不会被动。\n"
                                   @"关掉「低电量提醒」后，20% 和 10% 的那个弹窗不再出现。\n"
                                   @"两个开关都立即生效，不用注销。"]);
-    TBAppend(list, [self tb_switch:@"锁屏自动开启、解锁自动关闭" key:kAutoLowPowerMode]);
-    TBAppend(list, [self tb_switch:@"关闭低电量提醒（20% / 10%）" key:kSilenceLowPowerAlert]);
+    TBAppend(list, [self tb_switch:@"锁屏自动开启、解锁自动关闭" key:kAutoLowPowerMode icon:@"tbicon_lpm"]);
+    TBAppend(list, [self tb_switch:@"关闭低电量提醒（20% / 10%）" key:kSilenceLowPowerAlert icon:@"tbicon_bell"]);
 
     // ---------- 性能 ----------
     TBAppend(list, [self tb_group:@"性能" footer:nil]);
-    TBAppend(list, [self tb_switch:@"禁止发热降亮度与降频" key:kAntiThermal]);
+    TBAppend(list, [self tb_switch:@"禁止发热降亮度与降频" key:kAntiThermal icon:@"tbicon_therm"]);
 
     // ---------- 页脚 ----------
     // ★ 1.9.20：日志与探针已整体删除，这一组只保留版本 / 免责说明。
