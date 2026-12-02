@@ -21,7 +21,7 @@
 // 不带 CFBundleShortVersionString，读不到就退到 1.1.0 —— 之前诊断页显示
 // 「插件版本 1.1.0」就是这么来的。改成一个唯一的编译期常量，主程序 / 设置页
 // / 诊断页都读它，不会再对不上。
-#define TB_VERSION_STRING @"1.9.17"
+#define TB_VERSION_STRING @"1.9.18"
 
 // 设置页要主动发出的一条 Darwin 通知：让桌面立刻重算一次「今天要不要响」。
 #define TB_NOTIFY_WORKDAY_SYNC    @"com.zengyong.ios16toolbox/workdaysync"
@@ -49,42 +49,8 @@
 //   Safari 的探针计数也不再往桌面报（那是每次开 Safari 几十条通知 + 几十次写盘的开销）。
 //   「插件状态」不受影响：它来自 TBWriteHookStatus，只在进程启动时写一次。
 #define kEnableLogging      @"EnableLogging"
-// ★ 1.9.0：仿 iPad 悬浮 Dock（独立自绘实现，默认关闭）。
-//   kFloatingDock        总开关
-//   kFloatingDockRecents 分隔线右侧显示几个最近应用（1~3，默认 3）
-//   注意：这两个键只有桌面与设置页读，不参与跨沙盒状态通道。
-#define kFloatingDock        @"FloatingDock"
-#define kFloatingDockRecents @"FloatingDockRecents"
-// ★ 1.9.6：改用「系统自带的 iPad 浮动 Dock」（实验，默认关闭）。
-//   与 kFloatingDock 互斥：两个都开时本开关优先，自绘那套不挂载。
-//   实现只有两条「返回 BOOL 的 getter」，不接管手势、不写 ivar、不碰排版。
-#define kSystemFloatingDock  @"SystemFloatingDock"
-// ★ 1.9.14：系统版「回桌面闪一下 / 飞一下」的修法（默认关）。
-//   kFixDockDeferShow 侧边形态期间压成透明：手势之后 1.1 秒内做 17 次采样，
-//                     只要看到 Dock 本体是「iPad 左侧竖排」就把它的 alpha 写 0；
-//                     一变回底部横条立刻恢复，1.10 秒还没恢复则无条件恢复。
-//                     竖屏回桌面：17 次采样全是底部横条，一次都不动。
-//   1.9.13 的两个开关（FixDockSnap 改几何 / FixDockDeferShow 压 setHidden:）已作废：
-//   两份真机日志证明那两个 hook 从未被调用过，画面与 1.9.12 完全一致。
-// ★ 1.9.15：只补取证 —— 1.9.14 回传的日志里 dock 一行都没有，分不清「开关没开」
-//   和「闸门没被调用」。现在手势 getter 里会无条件留一条 60 秒一次的
-//   「上滑判定到达（系统版=? 修法=?）」，启动 4 秒后还会写一次「系统浮动 Dock 自检」；
-//   诊断报告也新增了「悬浮 Dock」一节直接列出三个开关值。
-// ★ 1.9.16：判据修正。1.9.15 命中的是 1pt 宽的装饰细条（UIView{194,9,1,38}），
-//   不是 Dock 本体，于是竖屏回桌面也会触发，Dock 被白白藏 1.07 秒。
-//   现在要求「类名是 *FloatingDockView」且「高 > 宽 × 2」两条同时成立。
-// ★ 1.9.17：藏窗口这条路被两次实测否掉 —— 1.9.15 第 4 轮把窗口藏了 1.05 秒，
-//   SBFloatingDockView 就在 {0,0,115,844} 一动不动地停了一秒，放出来才归位；
-//   而 1.9.16 两轮什么都不藏，竖排只活 0.12 秒（可见部分 50~80ms）。
-//   结论：窗口 hidden 会冻住系统的归位流程。现在只压 Dock 本体的 alpha，
-//   不参与 layout、不参与转场编排。另外手势那一刻 Dock 一定还是底部横条
-//   （竖排 12ms 后才出现），所以也不能在那时就判断形态 —— 改成采样。
-#define kFixDockDeferShow    @"FixDockDeferShow"
-//   偏好 plist 里可能还留着 FixDockSnap 的旧值，但已经没有任何代码读它。
 // ★ 1.4.0：kFloatingDock / kRecentCount 已删除（浮动 Dock 与最近使用图标功能移除）。
 //   偏好 plist 里可能还留着旧值，但已经没有任何代码读它们，也不会影响系统。
-//   ↑ 1.9.0 重新启用了新的键名（FloatingDock / FloatingDockRecents），语义与旧键不同：
-//     旧键控制的是「改系统 suggestions 容量」，新键控制的是「挂一套自绘的 Dock」。
 
 // ---- 偏好读取 ----
 FOUNDATION_EXPORT BOOL TBool(NSString *key);
@@ -130,18 +96,12 @@ FOUNDATION_EXPORT BOOL TBHookIntegerGetterForced(Class cls, const char *selName,
 // ---- 功能实现 ----
 FOUNDATION_EXPORT void TBHandleConnectivityTap(id button, id fallbackTitle);
 FOUNDATION_EXPORT void TBDockApplyStyle(UIView *dockView);
+
 // ---- hook 安装入口 ----
 FOUNDATION_EXPORT void TBIInstallSpringBoardHooks(void);
 FOUNDATION_EXPORT void TBIInstallPreferencesHooks(void);
 FOUNDATION_EXPORT void TBIInstallSafariHooks(void);
 FOUNDATION_EXPORT void TBIInstallThermalHooks(void);
-
-// ---- 1.9.0：仿 iPad 悬浮 Dock（独立实现，见 dock/ 目录）----
-// 三个入口都在 dock/TBDockCoordinator.h 里声明，这里转一次，
-// 让 Hooks.m 不必额外包含子目录头文件。
-FOUNDATION_EXPORT void TBFloatingDockStart(void);
-FOUNDATION_EXPORT void TBFloatingDockDockViewAttached(UIView *dockView);
-FOUNDATION_EXPORT void TBFloatingDockPreferencesChanged(void);
 
 // ---- 诊断：记录本次进程成功挂载了多少 hook ----
 FOUNDATION_EXPORT void TBWriteHookStatus(NSString *process, NSInteger attached, NSInteger total);

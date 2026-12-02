@@ -265,62 +265,6 @@ static NSString *TBLogReadTail(NSString *path, NSUInteger limit) {
     [out appendString:@"\n"];
 
     // -----------------------------------------------------------------
-    // 悬浮 Dock（1.9.15）
-    //
-    // 这一节的理由和下面温控那一节一样：这个功能点一下看不出效果，
-    // 而它的日志又完全受「启用日志」总开关控制。1.9.14 回传的日志里
-    // dock 一行都没有，却看不出是「开关没开」「修法没跑」还是「导太早」——
-    // 所以把三个开关的实际值和 SpringBoard 接管数直接摆在这里。
-    // -----------------------------------------------------------------
-    [out appendString:@"--- 悬浮 Dock ---\n"];
-    @try {
-        NSString *prefPath = @"/var/mobile/Library/Preferences/com.zengyong.ios16toolbox.plist";
-        NSDictionary *dockPrefs = [NSDictionary dictionaryWithContentsOfFile:prefPath];
-        BOOL hasFile = [dockPrefs isKindOfClass:[NSDictionary class]];
-        BOOL drawOn = hasFile ? [dockPrefs[@"FloatingDock"] boolValue] : NO;
-        BOOL sysOn  = hasFile ? [dockPrefs[@"SystemFloatingDock"] boolValue] : NO;
-        BOOL fixOn  = hasFile ? [dockPrefs[@"FixDockDeferShow"] boolValue] : NO;
-        id logRaw = hasFile ? dockPrefs[@"EnableLogging"] : nil;
-        BOOL logOn = [logRaw isKindOfClass:[NSNumber class]] ? [logRaw boolValue] : YES;
-
-        if (hasFile) {
-            [out appendFormat:@"配置文件：%@\n", prefPath];
-        } else {
-            [out appendString:@"配置文件：不存在 —— 所有开关都按代码默认（全关）。\n"
-                            @"  到设置里重新打开需要的项即可，这不是故障。\n"];
-        }
-        [out appendFormat:@"自绘=%d · 系统版=%d · 侧边修法=%d\n",
-         drawOn ? 1 : 0, sysOn ? 1 : 0, fixOn ? 1 : 0];
-        [out appendFormat:@"日志总开关：%@\n", logOn
-         ? @"开"
-         : @"关 —— 主日志以及所有工作日志都会是空的，这是开关的效果，不是故障"];
-
-        NSDictionary *dockStatus = [NSDictionary dictionaryWithContentsOfFile:TB_STATUS_LOG];
-        NSDictionary *sb = [dockStatus isKindOfClass:[NSDictionary class]] ? dockStatus[@"SpringBoard"] : nil;
-        if ([sb isKindOfClass:[NSDictionary class]]) {
-            [out appendFormat:@"SpringBoard 接管：%ld / %ld 项\n",
-             (long)[sb[@"attached"] integerValue], (long)[sb[@"total"] integerValue]];
-        } else {
-            [out appendString:@"SpringBoard 接管：还没有记录（重启桌面后再看）\n"];
-        }
-
-        if (!sysOn) {
-            [out appendString:@"→ 系统版关着：侧边修法不会运行（它只借用系统版的闸门），\n"
-                            @"  现在生效的是自绘 Dock 或系统原生 Dock。\n"];
-        } else if (!fixOn) {
-            [out appendString:@"→ 系统版开着、侧边修法关着：回桌面仍会出现「左侧竖排闪一下」。\n"
-                            @"  要验证修法，请把侧边修法也打开，然后注销一次。\n"];
-        } else {
-            [out appendString:@"→ 两项都开着。注销一次后，横屏 App 回桌面复现，\n"
-                            @"  再看下面「主日志」里有没有「侧边修法」开头的行：\n"
-                            @"  有「上滑判定到达」= 闸门接上了；有「命中 …{115,844}」= 真的藏了。\n"];
-        }
-    } @catch (__unused NSException *e) {
-        [out appendString:@"读取失败\n"];
-    }
-    [out appendString:@"\n"];
-
-    // -----------------------------------------------------------------
     // 温控（1.7.0）
     //
     // 这一节存在的唯一理由是：这个功能平时看不出来（冬天不热，永远不会

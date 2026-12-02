@@ -213,7 +213,8 @@ fi
 #   · 若那个目录就是 /var/mobile/Library/Preferences 本身（符号链接 / bind），
 #     [ "$d" -ef /var/mobile/Library/Preferences ] 为真，直接跳过 ——
 #     绝不碰用户的真实设置，所以升级也不会丢配置；
-#   · 若它是独立目录（以前某次越狱会话留下的），按写死的 16 个文件名删掉，
+#   · 若它是独立目录（以前某次越狱会话留下的），按写死的 16 个文件名删掉
+#     （最后 3 个 dock* 是 1.9.x 已删除功能留下的状态文件，装了老版本才会有），
 #     别人的文件一个不碰。
 # 这段升级时也执行，因为它只清「多出来的副本」，不清真实配置。
 CLONE_FILES='com.zengyong.ios16toolbox.plist
@@ -275,6 +276,21 @@ PREF_DIR=/var/mobile/Library/Preferences
 PREF_FILE="$PREF_DIR/com.zengyong.ios16toolbox.plist"
 CFG_FILE="$PREF_DIR/com.zengyong.ios16toolbox.cfgver"
 
+# ---------------------------------------------------------------- 3.45) 清掉已删除功能的状态文件
+# ★ 1.9.18：1.9.x 的「仿 iPad 悬浮 Dock」已整体删除（源码目录 dock/ 一并删掉），
+#   它在真实偏好目录里留下过 3 个自己的状态文件。留着不影响任何功能（新版本不再读它们），
+#   这里顺手删掉，避免用户以为「功能还在、只是开关藏起来了」。
+#   · 只删这 3 个写死名字，别人的文件一个不碰；
+#   · 这些文件由插件直接写盘，不经过 cfprefsd，所以不需要再踢一次 cfprefsd；
+#   · 删失败也继续（set +e 已开），不影响安装。
+for f in com.zengyong.ios16toolbox.dockrecents.plist \
+         com.zengyong.ios16toolbox.dockguard.plist \
+         com.zengyong.ios16toolbox.dockapproval.plist; do
+    if [ -e "$PREF_DIR/$f" ]; then
+        rm -f "$PREF_DIR/$f" 2>/dev/null
+    fi
+done
+
 NEED_RESET=0
 [ -s "$PREF_FILE" ] || NEED_RESET=1
 [ "$(cat "$CFG_FILE" 2>/dev/null)" = "$CFG_VER" ] || NEED_RESET=1
@@ -286,10 +302,10 @@ if [ "$NEED_RESET" = "1" ]; then
         [ -d "$d" ] && rm -f "$d/com.zengyong.ios16toolbox.plist" 2>/dev/null
     done
 
-    # 十三个开关全部写成 false。键名必须与 Toolbox.h / TBRootListController.m 逐字一致：
-    #   桌面 4 项 / 控制中心 2 项 / Safari 1 项 / 工作日 1 项 / 电池 1 项 / 性能 1 项
-    #   / 诊断 1 项 / 悬浮 Dock 3 项（自绘、系统版、侧边修法都关）
-    #   （「启用日志」也是关的 —— 用户要求全部关闭，需要看诊断时自己去打开它）。
+    # 十个开关全部写成 false。键名必须与 Toolbox.h / TBRootListController.m 逐字一致：
+    #   桌面 3 项 / 控制中心 2 项 / Safari 1 项 / 工作日 1 项 / 电池 1 项 / 性能 1 项
+    #   / 诊断 1 项（「启用日志」也是关的 —— 用户要求全部关闭，
+    #   需要看诊断时自己去打开它）。
     TMP="$PREF_FILE.new"
     cat > "$TMP" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -316,14 +332,6 @@ if [ "$NEED_RESET" = "1" ]; then
 	<false/>
 	<key>EnableLogging</key>
 	<false/>
-	<key>FloatingDock</key>
-	<false/>
-	<key>SystemFloatingDock</key>
-	<false/>
-	<key>FixDockDeferShow</key>
-	<false/>
-	<key>FloatingDockRecents</key>
-	<integer>3</integer>
 </dict>
 </plist>
 PLIST
@@ -345,7 +353,7 @@ PLIST
             printf '%s' "$CFG_VER" > "$CFG_FILE" 2>/dev/null
             [ -n "$CHOWN" ] && "$CHOWN" mobile:mobile "$CFG_FILE" 2>/dev/null
             chmod 644 "$CFG_FILE" 2>/dev/null
-            echo "已复位到默认值（十三个开关全部关闭），配置版本 $CFG_VER"
+            echo "已复位到默认值（十个开关全部关闭），配置版本 $CFG_VER"
         else
             rm -f "$PREF_FILE" 2>/dev/null
             echo "写默认值失败（改不回 mobile 属主），已删除，改用代码默认值"

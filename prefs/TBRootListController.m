@@ -61,13 +61,6 @@ extern char **environ;
 #define kHideUnknownPart    @"HideUnknownPart"
 // 1.0.8 新增
 #define kAntiThermal        @"AntiThermalDim"     // 禁止发热降亮度 / 降温控
-// 1.9.0 新增：仿 iPad 悬浮 Dock
-#define kFloatingDock        @"FloatingDock"
-#define kFloatingDockRecents @"FloatingDockRecents"
-// 1.9.6 新增：改用系统自带的 iPad 浮动 Dock（实验，与上面那条互斥）
-#define kSystemFloatingDock  @"SystemFloatingDock"
-// 1.9.14：系统版「回桌面闪一下 / 飞一下」的修法（默认关）
-#define kFixDockDeferShow    @"FixDockDeferShow"
 
 // 行标识：didSelect 靠它认行，和界面文案完全解耦（改文案也不会点错行）
 // ★ 1.8.0：删掉 TBRowRespring / TBRowRefreshBatt —— 对应的两行已经移除。
@@ -77,7 +70,6 @@ extern char **environ;
 // 1.6.1：「立即检查一次」改成真的联网取数据；另开一页管数据源
 #define TBRowHolidayFetch @"tb_row_holidayfetch"
 #define TBRowHolidayData  @"tb_row_holidaydata"
-#define TBRowDockRecents  @"tb_row_dockrecents"
 
 #pragma mark - 偏好读写（1.2.1 重写）
 
@@ -143,28 +135,6 @@ static void TBWritePrefValue(NSString *key, id value) {
     } @catch (__unused NSException *e) {}
     TBWritePrefFileValue(key, value);
     TBPostPrefsChanged();
-}
-
-// 1.9.0：最近应用数量（1~3，默认 3）。和开关一样，先读 plist 文件再退回 CFPreferences。
-static NSInteger TBDockRecentsSetting(void) {
-    NSInteger value = 0;
-    BOOL found = NO;
-    @try {
-        id raw = TBReadPrefFileValue(kFloatingDockRecents);
-        if (!raw) {
-            CFPreferencesAppSynchronize((__bridge CFStringRef)TB_DOMAIN);
-            raw = (__bridge_transfer id)CFPreferencesCopyAppValue(
-                (__bridge CFStringRef)kFloatingDockRecents, (__bridge CFStringRef)TB_DOMAIN);
-        }
-        if ([raw isKindOfClass:[NSNumber class]]) {
-            value = [(NSNumber *)raw integerValue];
-            found = YES;
-        }
-    } @catch (__unused NSException *e) {}
-    if (!found) value = 3;
-    if (value < 1) value = 1;
-    if (value > 3) value = 3;
-    return value;
 }
 
 // Preferences.framework 的单元格类型枚举（值必须与系统一致，不能猜）：
@@ -783,17 +753,6 @@ static void TBAppend(NSMutableArray *array, id object) {
             } @catch (__unused NSException *e) {}
             return;
         }
-        if ([identifier isEqualToString:TBRowDockRecents]) {
-            // 点一次 +1，1 → 2 → 3 → 1 循环。只改我们自己的数据数组长度，
-            // 不碰系统建议块的任何容量。
-            @try {
-                NSInteger next = TBDockRecentsSetting() + 1;
-                if (next > 3) next = 1;
-                TBWritePrefValue(kFloatingDockRecents, @(next));
-                dispatch_async(dispatch_get_main_queue(), ^{ [self tb_reloadRows]; });
-            } @catch (__unused NSException *e) {}
-            return;
-        }
     }
 
     // 其它行交回框架（例如系统自己的链接行）。
@@ -886,24 +845,6 @@ static void TBAppend(NSMutableArray *array, id object) {
     TBAppend(list, [self tb_switch:@"禁用 App 资源库" key:kDisableAppLibrary]);
     TBAppend(list, [self tb_switch:@"隐藏底部手势横条" key:kHideHomeBar]);
     TBAppend(list, [self tb_switch:@"透明 Dock" key:kTransparentDock]);
-
-    // ---------- 悬浮 Dock（1.9.0）----------
-    // 独立自绘的一套 Dock：底板 + 固定应用区 + 分隔线 + 最近应用区。
-    // 不接管系统 Dock 的任何容量或布局，关掉立刻回到系统原生 Dock。
-    // ★ 1.9.3：不再因为「暂时算不出几何」而锁死自己。
-    //   1.9.1 要求先关→开拿到批准；1.9.2 虽然改成开机自动尝试，但位置复核仍把
-    //   「App 在前台、桌面没显示、正在转场」当成真失败，连续三次就写安全锁 → 用户看到
-    //   「开关是开的、桌面没变化」。现在这类状态一律按「环境未就绪」跳过，不撤除、
-    //   不计数、不写盘；只有坐标真的算错才停本次会话，重启即恢复。
-    // ★ 1.9.4：点图标改走系统自己的图标点击入口（毫秒级、不卡桌面），
-    //   「最近使用」补了一条不依赖通知的来源（运行中的应用按最后激活时间排序）。
-    TBAppend(list, [self tb_group:@"悬浮 Dock"
-                           footer:@"两条路二选一，都开时下面那条（系统版）优先，「仿 iPad 悬浮 Dock」不会挂载。\n① 仿 iPad 悬浮 Dock：自绘胶囊，常驻在桌面底部。不需要手动关开；点图标走系统原生启动，回桌面不会跳位。它不响应系统 Dock 的长按菜单与拖拽。\n② 系统自带：只打开系统自己的能力位，让 iPad 那套 Dock 自己跑（App 内从底部上滑叫出）。不接管手势、不写任何系统字段，关掉即恢复。\n「最近应用数量」两条路都生效。① 走自绘那套；② 走系统自己的两个容量方法（1.9.10 起，真机取证拿到真名后接上）。\n★ 系统版「回桌面闪一下 / 飞一下」：1.9.12 的帧数据拍到了真身 —— Dock 先以 iPad 左侧竖排形态出现在屏幕左边缘，再变形成底部横条；真实可见的部分只有 50~80 毫秒。此前试过的改几何、压 setHidden:、藏窗口三条路都不行：前两条真机一次都没被调用，藏窗口则会**冻住系统把它摆回底部的那一步**（1.9.15 实测：藏 1.05 秒，Dock 就在原位停了一整秒，放出来才归位，比不藏更难看）。1.9.17 换第五条路：不藏窗口、不改位置、不碰排版，**只把 Dock 本体的透明度压成 0**，并在一变成底部横条时立刻恢复。打开后请注销一次（右上角）。\n★ 1.9.17 的具体节奏：手势之后 1.1 秒内连做 17 次采样（0 / 0.02 / 0.04 / 0.06 / 0.09 / 0.12 / 0.16 / 0.20 / 0.25 / 0.30 / 0.36 / 0.44 / 0.54 / 0.66 / 0.80 / 0.95 / 1.10 秒）。看到竖排就压住，看到已经变回底部横条就立刻恢复，1.10 秒还没恢复则无条件恢复（宁可露一下，也不会让 Dock 一直看不见）。竖屏回桌面全程只看到底部横条，一次都不会动。\n★ 日志判读：有「侧边修法：竖排出现 …（+0.02s），压成透明」+「侧边修法：已恢复（+0.12s 时已是底部横条）」= 这条链完整跑通了；只有「本次没出现竖排形态，一次都没动」= 这一次没触发（竖屏属正常）；出现「1.10 秒仍是竖排，强制恢复」= 系统没归位。\n★ 系统版是实验功能：切换开关后请注销一次（右上角）；如果出现异常，把开关关掉再注销就回到原样。\n★ 系统版改数量后请注销一次才生效 —— 运行中把槽位说小会让列表里留下孤儿图标（1.2.13 的老坑），所以数量在进程启动时定死。"]);
-    TBAppend(list, [self tb_switch:@"仿 iPad 悬浮 Dock" key:kFloatingDock]);
-    TBAppend(list, [self tb_switch:@"改用系统自带 iPad Dock（实验）" key:kSystemFloatingDock]);
-    TBAppend(list, [self tb_switch:@"修法：左侧竖排时先隐藏 Dock 窗口（实验）" key:kFixDockDeferShow]);
-    TBAppend(list, [self tb_button:[NSString stringWithFormat:@"最近应用数量：%ld 个", (long)TBDockRecentsSetting()]
-                            action:nil id:TBRowDockRecents]);
 
     // ---------- 控制中心 ----------
     TBAppend(list, [self tb_group:@"控制中心" footer:nil]);
