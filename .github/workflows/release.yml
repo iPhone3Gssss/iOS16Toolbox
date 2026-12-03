@@ -1,0 +1,71 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'control'
+      - 'packages/*.deb'
+      - '.github/workflows/release.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Read version from control
+        id: meta
+        run: |
+          set -euo pipefail
+          VERSION="$(awk -F': ' '/^Version:/{print $2; exit}' control)"
+          test -n "$VERSION"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "deb=packages/com.zengyong.ios16toolbox_${VERSION}_iphoneos-arm64.deb" >> "$GITHUB_OUTPUT"
+
+      - name: Check the package exists
+        id: guard
+        run: |
+          set -euo pipefail
+          if [ -f "${{ steps.meta.outputs.deb }}" ]; then
+            echo "have=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "have=0" >> "$GITHUB_OUTPUT"
+            echo "::notice::packages/ 中没有 ${{ steps.meta.outputs.version }} 的安装包，跳过发布。"
+          fi
+
+      - name: Create or update the release
+        if: steps.guard.outputs.have == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          DEB: ${{ steps.meta.outputs.deb }}
+        run: |
+          set -euo pipefail
+          TAG="v$VERSION"
+          NOTES=".github/release-notes/$VERSION.md"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG 已存在，更新附件。"
+            gh release upload "$TAG" "$DEB" --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            if ! git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+              git tag "$TAG"
+              git push origin "refs/tags/$TAG"
+            fi
+            if [ -f "$NOTES" ]; then
+              gh release create "$TAG" "$DEB" --repo "$GITHUB_REPOSITORY" --title "$VERSION" --notes-file "$NOTES"
+            else
+              gh release create "$TAG" "$DEB" --repo "$GITHUB_REPOSITORY" --title "$VERSION" --generate-notes
+            fi
+          fi
