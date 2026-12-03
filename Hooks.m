@@ -106,6 +106,90 @@ static void tb_homeGrabberLayout(id self, SEL _cmd) {
     } @catch (__unused NSException *e) {}
 }
 
+#pragma mark - 锁屏底部手势横条（CoverSheet）
+
+// ★ 1.9.24：锁屏那条横条不是 SBHomeGrabberView。
+//
+//   桌面和应用内用的是 SpringBoard 的 SBHomeGrabberView（应用场景外层还包一层
+//   SBHomeGrabberRotationView）；锁屏用的是 CoverSheet.framework 自己的
+//   CSHomeAffordanceView，由 CSHomeAffordanceViewController 承载
+//   （该类的 -_canShowWhileLocked 返回 YES，就是锁屏专用）。
+//
+//   两个类是不同框架里的独立实现、互不继承，所以上面那两条 hook 永远碰不到锁屏。
+//   依据（可复核）：
+//     · iOS 16.4 SDK 的 CoverSheet.tbd 导出 CSHomeAffordanceView /
+//       CSHomeAffordanceViewController / CSHomeAffordanceComponent；
+//       SpringBoard.tbd 导出 SBHomeGrabberView 与 SBDashBoardHomeAffordanceController。
+//     · 运行时头里 CSHomeAffordanceView : UIView，内部用 MTStaticColorPillView /
+//       MTLumaDodgePillView 自己画横条，走的不是 grabber 那条路。
+//
+//   这里按和桌面完全相同的规则再装一份，只做一件事：开关打开时把 alpha 压成 0。
+//     · 不写 ivar、不改 frame、不调任何排版方法；
+//     · 不碰手势：上滑解锁是 SBDashBoardHomeAffordanceController 的
+//       screenEdgePanGesture，不在这个视图上，视图只是视觉；
+//     · 视图留在层级里，只改透明度（与桌面横条同一做法，手势不受影响）。
+static const void *kTBLockBarHiddenKey = &kTBLockBarHiddenKey;
+
+static void (*tb_orig_lockBarSetAlpha)(id, SEL, CGFloat);
+static void (*tb_orig_lockBarDidMoveToWindow)(id, SEL);
+
+static NSHashTable *gTBLockBarViews = nil;   // 弱引用表，只用于「关开关时还原」
+
+static void TBRegisterLockBarView(UIView *view) {
+    if (!view) return;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        gTBLockBarViews = [NSHashTable weakObjectsHashTable];
+    });
+    @synchronized (gTBLockBarViews) {
+        [gTBLockBarViews addObject:view];
+    }
+}
+
+static void TBApplyLockBar(UIView *view, BOOL hide) {
+    if (!view) return;
+    @try {
+        if (hide) {
+            view.alpha = 0.0;
+            objc_setAssociatedObject(view, kTBLockBarHiddenKey, @YES,
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            TBRegisterLockBarView(view);
+        } else if (objc_getAssociatedObject(view, kTBLockBarHiddenKey)) {
+            // 只还原「我们自己藏起来的」，系统自己在某些状态下收起的不要动。
+            view.alpha = 1.0;
+            objc_setAssociatedObject(view, kTBLockBarHiddenKey, nil,
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    } @catch (__unused NSException *e) {}
+}
+
+static void tb_lockBarSetAlpha(id self, SEL _cmd, CGFloat alpha) {
+    BOOL hide = NO;
+    @try { hide = TBool(kHideHomeBar); } @catch (__unused NSException *e) { hide = NO; }
+
+    CGFloat finalAlpha = hide ? 0.0 : alpha;
+    if (tb_orig_lockBarSetAlpha) tb_orig_lockBarSetAlpha(self, _cmd, finalAlpha);
+
+    @try {
+        if (hide) {
+            objc_setAssociatedObject(self, kTBLockBarHiddenKey, @YES,
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            TBRegisterLockBarView((UIView *)self);
+        } else if (objc_getAssociatedObject(self, kTBLockBarHiddenKey)) {
+            objc_setAssociatedObject(self, kTBLockBarHiddenKey, nil,
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    } @catch (__unused NSException *e) {}
+}
+
+static void tb_lockBarDidMoveToWindow(id self, SEL _cmd) {
+    if (tb_orig_lockBarDidMoveToWindow) tb_orig_lockBarDidMoveToWindow(self, _cmd);
+    @try {
+        // 挂到窗口时先压一次，避免第一帧闪出来；之后的淡入淡出由 setAlpha: 拦。
+        if (TBool(kHideHomeBar)) TBApplyLockBar((UIView *)self, YES);
+    } @catch (__unused NSException *e) {}
+}
+
 #pragma mark - Dock
 
 // ---- 透明 Dock：只在「挂载到窗口」时应用，绝不挂在排版回调里 ----
@@ -728,6 +812,63 @@ static BOOL TBDockVisualsNeedRefresh(BOOL *labelsChanged) {
     return changed || labelChanged;
 }
 
+// 1.9.24：锁屏横条的「立即生效」。两个来源都走一遍：
+//   ① 挂载时登记过的弱引用表（正常路径）；
+//   ② 当前窗口树里现场找 —— 覆盖「dylib 在锁屏视图已经建好之后才注入」的情况。
+// 只在开关变化时跑一次，不轮询、不常驻。
+static void TBCollectLockBars(UIView *root, Class cls, NSMutableArray *out) {
+    if (!root || !cls || !out) return;
+    if ([root isKindOfClass:cls]) [out addObject:root];
+    for (UIView *sub in root.subviews) TBCollectLockBars(sub, cls, out);
+}
+
+static void TBRefreshLockScreenBar(void) {
+    Class cls = objc_getClass("CSHomeAffordanceView");
+    if (!cls) return;
+
+    // 读不到偏好（通道 0）时不动：那个 NO 不能当成「用户关掉了」，
+    // 否则「设置刚写完、plist 还没落地」的一瞬间会把已经藏好的横条放出来。
+    if (TBPreferencesChannel() == 0) return;
+
+    BOOL hide = TBool(kHideHomeBar);
+
+    NSMutableArray *targets = [NSMutableArray array];
+    @try {
+        if (gTBLockBarViews) {
+            @synchronized (gTBLockBarViews) {
+                [targets addObjectsFromArray:gTBLockBarViews.allObjects];
+            }
+        }
+    } @catch (__unused NSException *e) {}
+
+    @try {
+        UIApplication *app = [UIApplication sharedApplication];
+        NSMutableArray *roots = [NSMutableArray array];
+
+        // 不用 app.windows（iOS 15 起弃用，编译直接报错）。
+        id scenes = [app valueForKey:@"connectedScenes"];
+        if ([scenes isKindOfClass:[NSSet class]]) {
+            for (id scene in (NSSet *)scenes) {
+                if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+                for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+                    [roots addObject:window];
+                }
+            }
+        }
+        // KVC 这条路始终再走一遍并去重：锁屏窗口不一定挂在 connectedScenes 下，
+        // 两条都取才能保证覆盖到。
+        id windows = [app valueForKey:@"windows"];
+        if ([windows isKindOfClass:[NSArray class]]) {
+            for (UIWindow *window in (NSArray *)windows) {
+                if (![roots containsObject:window]) [roots addObject:window];
+            }
+        }
+        for (UIView *root in roots) TBCollectLockBars(root, cls, targets);
+    } @catch (__unused NSException *e) {}
+
+    for (UIView *view in targets) TBApplyLockBar(view, hide);
+}
+
 static void TBRefreshSpringBoardVisuals(BOOL refreshLabels) {
     @try {
         Class dockClass = objc_getClass("SBDockView");
@@ -784,6 +925,9 @@ static void TBRefreshSpringBoardVisuals(BOOL refreshLabels) {
                                          OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             }
         }
+
+        // 1.9.24：锁屏那条横条是 CoverSheet 的 CSHomeAffordanceView（另一个类）。
+        TBRefreshLockScreenBar();
 
         // 图标文字：只调系统自己的 setLabelHidden:（=把当前偏好值传进去），
         // 不直接改 ivar、不碰布局。开关打开时 _shouldShowLabel 也会返回 NO，
@@ -1192,6 +1336,52 @@ static void tb_activateAlertItemAnimated(id self, SEL _cmd, id item, BOOL animat
 
 #pragma mark - 安装入口
 
+// 1.9.24：锁屏横条（CoverSheet 的 CSHomeAffordanceView）。
+//
+// 这个类属于 CoverSheet.framework。SpringBoard 自己就用它的控制器
+// （SpringBoard.tbd 里的 SBDashBoardHomeAffordanceController 实现
+// CSHomeAffordanceControlling 协议），所以正常时机下 objc_getClass 立刻能拿到。
+// 万一注入发生得更早，做有限次退避重试（最多 5 次、每次 1 秒），
+// 不是常驻定时器，也不会无限重试。
+static BOOL gTBLockBarAlphaHooked = NO;
+static BOOL gTBLockBarWindowHooked = NO;
+static int  gTBLockBarRetry = 0;
+
+static void TBTryInstallLockScreenBarHooks(void);
+
+static void TBScheduleLockScreenBarRetry(void) {
+    if ((gTBLockBarAlphaHooked && gTBLockBarWindowHooked) || gTBLockBarRetry >= 5) return;
+    gTBLockBarRetry++;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        TBTryInstallLockScreenBarHooks();
+    });
+}
+
+static void TBTryInstallLockScreenBarHooks(void) {
+    if (gTBLockBarAlphaHooked && gTBLockBarWindowHooked) return;
+
+    Class cls = objc_getClass("CSHomeAffordanceView");
+    if (!cls) { TBScheduleLockScreenBarRetry(); return; }
+
+    if (!gTBLockBarAlphaHooked) {
+        // setAlpha: 来自 UIView（继承），在这里装等于给这个类加一个覆写，
+        // 只影响这一个类，不改 UIView 本身。
+        if (TBInstallHook(cls, "setAlpha:", 3, (IMP)tb_lockBarSetAlpha,
+                          (IMP *)&tb_orig_lockBarSetAlpha, NO)) {
+            gTBLockBarAlphaHooked = YES;
+        }
+    }
+    if (!gTBLockBarWindowHooked) {
+        if (TBInstallHook(cls, "didMoveToWindow", 2, (IMP)tb_lockBarDidMoveToWindow,
+                          (IMP *)&tb_orig_lockBarDidMoveToWindow, NO)) {
+            gTBLockBarWindowHooked = YES;
+        }
+    }
+
+    if (!(gTBLockBarAlphaHooked && gTBLockBarWindowHooked)) TBScheduleLockScreenBarRetry();
+}
+
 #define TB_TRY_HOOK(clsVar, clsName, selName, args, repl, origPtr, isClass) \
     do { \
         clsVar = objc_getClass(clsName); \
@@ -1222,6 +1412,10 @@ void TBIInstallSpringBoardHooks(void) {
 
     TB_TRY_HOOK(cls, "SBHomeGrabberView", "setAlpha:", 3, tb_homeGrabberSetAlpha, &tb_orig_homeGrabberSetAlpha, NO);
     TB_TRY_HOOK(cls, "SBHomeGrabberView", "layoutSubviews", 2, tb_homeGrabberLayout, &tb_orig_homeGrabberLayout, NO);
+
+    // 1.9.24：锁屏那条横条是 CoverSheet 的 CSHomeAffordanceView，与上面不是同一个类，
+    // 必须单独装（依据见「锁屏底部手势横条」一节的注释）。
+    TBTryInstallLockScreenBarHooks();
 
     // ★ 1.9.20：隐藏桌面图标文字。
     //   只接管「这个图标要不要显示名字」这一个返回值，不改排版、不写 ivar：

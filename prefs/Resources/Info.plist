@@ -15,9 +15,9 @@
 	<key>CFBundlePackageType</key>
 	<string>BNDL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.9.23</string>
+	<string>1.9.24</string>
 	<key>CFBundleVersion</key>
-	<string>1.9.23</string>
+	<string>1.9.24</string>
 	<key>NSPrincipalClass</key>
 	<string>TBRootListController</string>
 </dict>
