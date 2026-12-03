@@ -17,6 +17,8 @@ static void TBInitialize(void) {
         @try {
             if (TBIsSpringBoard()) {
                 TBIInstallSpringBoardHooks();
+                // 1.10.0：让控制中心扫到我们的 4G / 5G / VPN 模块。
+                TBCCInstallHooks();
                 // 1.5.0：工作日（含调休）闹钟。只在桌面里跑 —— 只有它自带
                 // com.apple.private.mobiletimerd 权限，能安全地开关系统闹钟。
                 TBWorkdayStart();
@@ -31,6 +33,10 @@ static void TBInitialize(void) {
                 // 现在 hook 一定在，是否真的过滤由回调里实时读开关决定：
                 // 开关关着时就是一次原样返回，不改任何东西。
                 TBIInstallPreferencesHooks();
+
+                // 1.10.0：设置 → 控制中心 的「更多控制」列表也来自同一个仓库，
+                // 这个进程里同样要放开目录与白名单，模块才会出现在可添加列表里。
+                TBCCInstallHooks();
             } else if (TBIsClockApp()) {
                 // 1.6.0：时钟里的「工作日（含调休）」重复选项。
                 // 只改 UITableView 的数据源方法，不碰布局与生命周期。

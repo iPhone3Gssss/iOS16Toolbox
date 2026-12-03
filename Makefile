@@ -13,7 +13,7 @@ include $(THEOS)/makefiles/common.mk
 TWEAK_NAME = iOS16Toolbox iOS16ToolboxThermal
 # 全部手写 hook，不用 Logos，因此也不链接 CydiaSubstrate：
 # 只依赖系统库，Dopamine/ellekit 上加载成功率最高。
-iOS16Toolbox_FILES = Tweak.m Toolbox.m Hooks.m HooksClock.m
+iOS16Toolbox_FILES = Tweak.m Toolbox.m Hooks.m HooksClock.m HooksCC.m
 iOS16Toolbox_CFLAGS = -fobjc-arc
 iOS16Toolbox_FRAMEWORKS = Foundation UIKit IOKit
 iOS16Toolbox_LIBRARIES =
@@ -51,7 +51,7 @@ include $(THEOS_MAKE_PATH)/tweak.mk
 #   2. specifier 必须给 set:/get: 真实 selector，否则开关会被渲染成灰色不可点；
 #   3. 空结果绝不能缓存，否则第二次进入就是空白页。
 # ---------------------------------------------------------------------------
-SUBPROJECTS += prefs netd
+SUBPROJECTS += prefs netd cc/cellular4g cc/cellular5g cc/vpn
 include $(THEOS_MAKE_PATH)/aggregate.mk
 
 after-install::
@@ -107,6 +107,18 @@ after-stage::
 		ldid -S"$(THEOS_PROJECT_DIR)/netd/entitlements.plist" "$(THEOS_STAGING_DIR)/usr/libexec/ios16toolbox/tbnetd" || \
 		ldid -S "$(THEOS_STAGING_DIR)/usr/libexec/ios16toolbox/tbnetd"; \
 	fi
+	@# 1.10.0：控制中心模块 bundle 里的 Mach-O。它们是 bundle 主二进制
+	@# （文件名没有 .dylib 后缀），会被上面「统一 644」那步降权 —— 必须改回 755
+	@# 并签名，否则 SpringBoard 加载模块时直接失败（表现是磁贴点了没反应）。
+	@for b in TB4GModule TB5GModule TBVPNModule; do \
+	  for f in "$(THEOS_STAGING_DIR)/var/jb/Library/ControlCenter/Bundles/$$b.bundle/$$b" \
+	           "$(THEOS_STAGING_DIR)/Library/ControlCenter/Bundles/$$b.bundle/$$b"; do \
+	    if [ -f "$$f" ]; then \
+	      chmod 755 "$$f"; \
+	      ldid -S "$$f"; \
+	    fi; \
+	  done; \
+	done
 	@# 只保留 Mach-O 内嵌签名，删掉 bundle 级的资源封条：
 	@# 后续 Info.plist 会被转成二进制，封条一旦对不上反而可能让 bundle 加载失败。
 	@find "$(THEOS_STAGING_DIR)" -type d -name "_CodeSignature" -exec rm -rf {} + 2>/dev/null || true

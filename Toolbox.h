@@ -21,7 +21,7 @@
 // 不带 CFBundleShortVersionString，读不到就退到 1.1.0 —— 之前诊断页显示
 // 「插件版本 1.1.0」就是这么来的。改成一个唯一的编译期常量，主程序 / 设置页
 // / 诊断页都读它，不会再对不上。
-#define TB_VERSION_STRING @"1.9.24"
+#define TB_VERSION_STRING @"1.10.0"
 
 // 设置页要主动发出的一条 Darwin 通知：让桌面立刻重算一次「今天要不要响」。
 #define TB_NOTIFY_WORKDAY_SYNC    @"com.zengyong.ios16toolbox/workdaysync"
@@ -103,6 +103,10 @@ FOUNDATION_EXPORT void TBDockApplyStyle(UIView *dockView);
 // ---- hook 安装入口 ----
 FOUNDATION_EXPORT void TBIInstallSpringBoardHooks(void);
 FOUNDATION_EXPORT void TBIInstallPreferencesHooks(void);
+
+// 1.10.0：让系统扫到 /var/jb/Library/ControlCenter/Bundles 里的第三方控制中心模块。
+// 桌面与设置两个进程都要装（前者绘制控制中心，后者列出「更多控制」）。
+FOUNDATION_EXPORT void TBCCInstallHooks(void);
 FOUNDATION_EXPORT void TBIInstallSafariHooks(void);
 FOUNDATION_EXPORT void TBIInstallThermalHooks(void);
 
